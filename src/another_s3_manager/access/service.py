@@ -476,17 +476,13 @@ def start_oidc_login(return_to: str, transaction_cookies):
 async def complete_oidc_login(query, transaction_cookies):
     # All blocking networking/SQLite is confined to a worker, outside the event loop.
 
-    from .oidc.transactions import CookieOperation, OidcCompletion
+    from .oidc.transactions import CookieOperation, OidcCompletion, transaction_cookie_name
 
     try:
         return await asyncio.to_thread(_complete_oidc_login, dict(query), dict(transaction_cookies))
     except Exception:
-        state = query.get("state", "")
-        operations = (
-            (CookieOperation("oidc_tx_" + state[:8]),)
-            if isinstance(state, str) and state and all(c.isascii() and (c.isalnum() or c in "-_") for c in state)
-            else ()
-        )
+        name = transaction_cookie_name(query.get("state", ""), max_length=None)
+        operations = (CookieOperation(name),) if name else ()
         logger.warning("OIDC outcome=refused category=internal_failure")
         return OidcCompletion("/login?sso_error=other", operations, code="other")
 

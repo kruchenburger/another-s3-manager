@@ -117,7 +117,6 @@ def map_web_auth_error(
 # trusted networks) keeps the historical names and paths.
 _HOST_PREFIX = "__Host-"
 _LEGACY_SESSION_COOKIE = "access_token"
-_OIDC_TX_PREFIX = "oidc_tx_"
 _OIDC_TX_LEGACY_PATH = "/api/auth/oidc/"
 _logger = logging.getLogger(__name__)
 
@@ -166,7 +165,7 @@ def oidc_transaction_cookies(request: Request) -> Dict[str, str]:
     return {
         name[len(prefix) :]: value
         for name, value in request.cookies.items()
-        if name.startswith(prefix + _OIDC_TX_PREFIX)
+        if name.startswith(prefix + access.TX_COOKIE_PREFIX)
     }
 
 

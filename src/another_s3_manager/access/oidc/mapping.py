@@ -47,7 +47,11 @@ USER_EDITABLE_CLAIMS = frozenset(
 
 
 def groups_claim_allowed(groups_claim):
-    return isinstance(groups_claim, str) and groups_claim.split(".")[0] not in USER_EDITABLE_CLAIMS
+    if not isinstance(groups_claim, str):
+        return False
+    # OIDC language-tagged variants (`name#ja-Kana-JP`) are as editable as the base claim.
+    root = groups_claim.split(".")[0].split("#")[0]
+    return root not in USER_EDITABLE_CLAIMS
 
 
 def rule_claim_allowed(claim, groups_claim="groups"):

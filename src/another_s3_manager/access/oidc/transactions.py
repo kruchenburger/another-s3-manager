@@ -21,6 +21,22 @@ from another_s3_manager.models import OidcLoginTransaction
 logger = logging.getLogger(__name__)
 # Unauthenticated starts write one row each; above this many live rows a start is refused.
 MAX_LIVE_TRANSACTIONS = 10_000
+TX_COOKIE_PREFIX = "oidc_tx_"
+
+
+def transaction_cookie_name(state, *, max_length: int | None = 128) -> str | None:
+    """The transaction cookie for a callback state; None when the state is unacceptable.
+
+    max_length=None skips the size limit, for cleanup after a failed callback.
+    """
+    if (
+        not isinstance(state, str)
+        or not state
+        or (max_length is not None and len(state) > max_length)
+        or not all(c.isascii() and (c.isalnum() or c in "-_") for c in state)
+    ):
+        return None
+    return TX_COOKIE_PREFIX + state[:8]
 
 
 @dataclass(frozen=True)
@@ -92,7 +108,7 @@ def new_transaction(return_to, cookies, settings, metadata):
     existing = []
     operations = []
     for name, value in cookies.items():
-        if name.startswith("oidc_tx_"):
+        if name.startswith(TX_COOKIE_PREFIX):
             tx = decode_transaction(value)
             if tx:
                 existing.append((tx.get("iat", 0), name))
@@ -104,7 +120,7 @@ def new_transaction(return_to, cookies, settings, metadata):
         logger.warning("OIDC outcome=refused category=ledger_full")
         return OidcStart("/login", code="OIDC_UNAVAILABLE")
     operations.append(
-        CookieOperation("oidc_tx_" + state[:8], jwt.encode(payload, transaction_key(), algorithm="HS256"), 600)
+        CookieOperation(transaction_cookie_name(state), jwt.encode(payload, transaction_key(), algorithm="HS256"), 600)
     )
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
     query = urlencode(
@@ -125,14 +141,9 @@ def new_transaction(return_to, cookies, settings, metadata):
 
 def consume_transaction(query, cookies):
     state = query.get("state", "")
-    if (
-        not isinstance(state, str)
-        or not state
-        or len(state) > 128
-        or not all(c.isascii() and (c.isalnum() or c in "-_") for c in state)
-    ):
+    name = transaction_cookie_name(state)
+    if name is None:
         return None, ()
-    name = "oidc_tx_" + state[:8]
     operations = (CookieOperation(name),)
     tx = decode_transaction(cookies.get(name, ""))
     if tx is None or not secrets.compare_digest(state, tx["state"]) or not consume_login_transaction(state):

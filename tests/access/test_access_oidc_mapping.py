@@ -106,6 +106,8 @@ def test_mapping_never_grants_unconfigured_role(groups):
         ("preferred_username", "preferred_username", False),
         ("upn", "upn", False),
         ("address.groups", "address.groups", False),
+        ("nickname#en", "nickname#en", False),
+        ("name#ja-Kana-JP", "name#ja-Kana-JP", False),
         (None, "groups", False),
     ],
 )
@@ -115,7 +117,16 @@ def test_rule_claim_allowlist(claim, groups_claim, allowed):
 
 @pytest.mark.parametrize(
     "groups_claim,allowed",
-    [("groups", True), ("groups_flat", True), ("cognito:groups", True), ("name", False), ("email.groups", False)],
+    [
+        ("groups", True),
+        ("groups_flat", True),
+        ("cognito:groups", True),
+        ("name", False),
+        ("email.groups", False),
+        ("nickname#en", False),
+        ("name#ja-Kana-JP", False),
+        ("address#en.groups", False),
+    ],
 )
 def test_groups_claim_allowed(groups_claim, allowed):
     assert groups_claim_allowed(groups_claim) is allowed

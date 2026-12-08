@@ -448,7 +448,19 @@ def test_access_rules_on_other_claims_name_the_rule_and_the_claim(claim):
 
 @pytest.mark.parametrize(
     "groups_claim",
-    ["preferred_username", "name", "email", "email_verified", "hd", "upn", "unique_name", "address.groups"],
+    [
+        "preferred_username",
+        "name",
+        "email",
+        "email_verified",
+        "hd",
+        "upn",
+        "unique_name",
+        "address.groups",
+        "nickname#en",
+        "name#ja-Kana-JP",
+        "address#en.groups",
+    ],
 )
 def test_groups_claim_cannot_name_a_user_editable_claim(groups_claim):
     with pytest.raises(ValueError, match=r"^auth\.oidc\.groups_claim '.+' is not allowed: the user may"):
