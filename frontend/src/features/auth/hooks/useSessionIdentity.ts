@@ -1,6 +1,7 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { QueryClient, useQueryClient } from "@tanstack/react-query";
 import { fetchMe } from "@/features/auth/api/authApi";
+import { ApiError } from "@/utils/apiError";
 import { clearCsrfToken, getCsrfToken, setCsrfToken } from "@/utils/csrf";
 import type { MeResponse } from "@/types/api";
 
@@ -189,14 +190,23 @@ export class SessionIdentity {
    * browser still holds the same session. Ask quietly first: the same session
    * keeps the page and its data (only the CSRF token is refreshed); a different
    * or missing session takes the full replacement path in refresh().
+   *
+   * `passive` is set only for focus/pageshow, where nothing says the session
+   * changed: a transient failure (network blip, 5xx during a deploy) keeps the
+   * page and in-flight actions; only a 401 or a different identity invalidates.
+   * A destructive request still carries the old CSRF token, which the server
+   * binds to the session cookie, so a replaced cookie refuses it. The cross-tab
+   * signal does say the session may have changed and stays fail-closed.
    */
-  recheck = async (): Promise<void> => {
+  recheck = async (passive = false): Promise<void> => {
     if (this.pending || this.blocked || !this.identity) return this.refresh();
     const generation = this.generation;
     let me: MeResponse;
     try {
       me = await fetchMe();
-    } catch {
+    } catch (error) {
+      if (passive && !(error instanceof ApiError && error.isAuthError()))
+        return;
       return this.refresh();
     }
     if (this.pending || generation !== this.generation) return;
@@ -238,10 +248,10 @@ export function useSessionIdentity() {
   );
   useEffect(() => {
     const refresh = () => {
-      void coordinator.recheck();
+      void coordinator.recheck(true);
     };
     const signal = (event: StorageEvent) => {
-      if (event.key === signalKey) refresh();
+      if (event.key === signalKey) void coordinator.recheck();
     };
     window.addEventListener("focus", refresh);
     window.addEventListener("pageshow", refresh);

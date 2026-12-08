@@ -5,6 +5,7 @@ import { fetchMe } from "@/features/auth/api/authApi";
 import { getCsrfToken, setCsrfToken } from "@/utils/csrf";
 import type { MeResponse } from "@/types/api";
 import { deleteFile } from "@/features/files/api/filesApi";
+import { ApiError } from "@/utils/apiError";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -195,7 +196,7 @@ it("test_focus_with_the_same_session_keeps_the_page_and_its_data", async () => {
     ...account("a"),
     csrf_token: "csrf-a-2",
   });
-  await coordinator.recheck();
+  await coordinator.recheck(true);
   // No loader, no wiped cache: returning to the window is not a page reload.
   expect(states).toEqual([]);
   expect(client.getQueryData(["buckets", "role"])).toEqual(["bucket-1"]);
@@ -212,7 +213,7 @@ it("test_focus_with_another_session_replaces_it_and_drops_old_data", async () =>
   await coordinator.accept(account("a"), coordinator.generation);
   client.setQueryData(["buckets", "role"], ["bucket-of-a"]);
   vi.mocked(fetchMe).mockResolvedValue(account("b"));
-  await coordinator.recheck();
+  await coordinator.recheck(true);
   expect(client.getQueryData(["buckets", "role"])).toBeUndefined();
   expect(getCsrfToken()).toBe("csrf-b");
   expect(coordinator.blocked).toBe(false);
@@ -225,9 +226,58 @@ it("test_focus_after_the_session_is_gone_takes_the_full_path", async () => {
   const coordinator = new SessionIdentity(client);
   await coordinator.accept(account("a"), coordinator.generation);
   client.setQueryData(["buckets", "role"], ["bucket-of-a"]);
-  vi.mocked(fetchMe).mockRejectedValue(new Error("401"));
-  await coordinator.recheck();
+  const batch = coordinator.beginAction();
+  vi.mocked(fetchMe).mockRejectedValue(new ApiError(401, "Not authenticated"));
+  await coordinator.recheck(true);
+  expect(batch.signal.aborted).toBe(true);
   expect(client.getQueryData(["buckets", "role"])).toBeUndefined();
   expect(getCsrfToken()).toBeNull();
+  client.clear();
+});
+
+it.each([
+  ["network failure", new TypeError("Failed to fetch")],
+  ["502 during a deploy", new ApiError(502, "Bad Gateway")],
+  ["503 during a deploy", new ApiError(503, "Service Unavailable")],
+])(
+  "test_focus_with_transient_%s_keeps_actions_and_page",
+  async (_label, failure) => {
+    vi.mocked(fetchMe).mockReset();
+    const client = new QueryClient();
+    const coordinator = new SessionIdentity(client);
+    await coordinator.accept(account("a"), coordinator.generation);
+    client.setQueryData(["buckets", "role"], ["bucket-1"]);
+    const batch = coordinator.beginAction();
+    const states: boolean[] = [];
+    const unsubscribe = coordinator.subscribe(() =>
+      states.push(coordinator.blocked),
+    );
+    vi.mocked(fetchMe).mockRejectedValueOnce(failure);
+    await coordinator.recheck(true);
+    // The upload / bulk delete keeps running and AuthGuard never blocks.
+    expect(batch.signal.aborted).toBe(false);
+    expect(batch.isCurrent()).toBe(true);
+    expect(states).toEqual([]);
+    expect(coordinator.blocked).toBe(false);
+    expect(getCsrfToken()).toBe("csrf-a");
+    expect(client.getQueryData(["buckets", "role"])).toEqual(["bucket-1"]);
+    expect(fetchMe).toHaveBeenCalledTimes(1);
+    unsubscribe();
+    client.clear();
+  },
+);
+
+it("test_cross_tab_signal_with_transient_error_stays_fail_closed", async () => {
+  vi.mocked(fetchMe).mockReset();
+  const client = new QueryClient();
+  const coordinator = new SessionIdentity(client);
+  await coordinator.accept(account("a"), coordinator.generation);
+  const batch = coordinator.beginAction();
+  vi.mocked(fetchMe).mockRejectedValue(new ApiError(503, "Unavailable"));
+  // The storage signal path: no passive flag.
+  await coordinator.recheck();
+  expect(batch.signal.aborted).toBe(true);
+  expect(getCsrfToken()).toBeNull();
+  expect(() => coordinator.beginAction()).toThrow();
   client.clear();
 });
