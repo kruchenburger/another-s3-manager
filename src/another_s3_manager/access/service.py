@@ -475,11 +475,15 @@ def start_oidc_login(return_to: str, transaction_cookies):
 
 async def complete_oidc_login(query, transaction_cookies):
     # All blocking networking/SQLite is confined to a worker, outside the event loop.
+    from another_s3_manager.config import ConfigInvalid
 
     from .oidc.transactions import CookieOperation, OidcCompletion, transaction_cookie_name
 
     try:
         return await asyncio.to_thread(_complete_oidc_login, dict(query), dict(transaction_cookies))
+    except ConfigInvalid:
+        # Reaches the web handler, which answers 503 with the reason.
+        raise
     except Exception:
         name = transaction_cookie_name(query.get("state", ""), max_length=None)
         operations = (CookieOperation(name),) if name else ()

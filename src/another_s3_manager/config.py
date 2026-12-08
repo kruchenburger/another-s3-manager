@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 
 
 class ConfigInvalid(ValueError):
-    """The config file was refused on (re)load; the last valid snapshot stays in use."""
+    """The config file was refused on (re)load; it is never applied and every read raises until it is fixed."""
 
 
 # Global cache for configuration
@@ -86,7 +86,7 @@ def load_config(force_reload: bool = False) -> Dict[str, Any]:
         # so migration completes before anything becomes visible to readers.
         # The file is authoritative on reload: no omission-preserving merge, so a key
         # deleted from the file (rules, the auth block, mode) takes effect exactly as
-        # on restart. Invalid content raises ConfigInvalid and the last-good snapshot stays.
+        # on restart. Invalid content raises ConfigInvalid and is never published to the cache.
         try:
             with open(CONFIG_FILE, "r", encoding="utf-8") as f:
                 new_config = json.load(f)

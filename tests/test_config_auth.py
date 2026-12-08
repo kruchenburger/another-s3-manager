@@ -387,11 +387,26 @@ def test_invalid_config_file_answers_with_its_reason_not_a_generic_500(app_clien
     response = app_client.get("/api/config")
     assert response.status_code == 503
     detail = response.json()["detail"]
-    assert detail.startswith("config.json is invalid, the last valid configuration is still in use: ")
+    assert detail.startswith("config.json is invalid and was not applied; fix the file: ")
     assert "rules[0]: claim 'preferred_username' is not allowed" in detail
     assert config._config_cache == previous
     config.CONFIG_FILE.write_text(json.dumps(previous))
     assert app_client.get("/api/config").status_code == 200
+
+
+@pytest.mark.parametrize(
+    "method,url",
+    [("post", "/api/login"), ("get", "/api/auth/oidc/login"), ("get", "/api/auth/oidc/callback?state=x&code=y")],
+)
+def test_sign_in_answers_503_with_the_reason_while_the_config_file_is_invalid(app_client, method, url):
+    config.load_config()
+    config.CONFIG_FILE.write_text("{broken")
+    kwargs = {"data": {"username": "admin", "password": "x"}} if method == "post" else {}
+    response = app_client.request(method.upper(), url, follow_redirects=False, **kwargs)
+    assert response.status_code == 503
+    detail = response.json()["detail"]
+    assert detail.startswith("config.json is invalid and was not applied; fix the file: ")
+    assert "line 1 column 2" in detail
 
 
 def mapping_config(*claims, groups_claim=None):

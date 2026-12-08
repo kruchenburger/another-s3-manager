@@ -580,10 +580,10 @@ async def http_exception_handler(request: Request, exc: HTTPException):
 
 @app.exception_handler(config_module.ConfigInvalid)
 async def config_invalid_handler(request: Request, exc: config_module.ConfigInvalid):
-    # The edited config file was refused; the last valid configuration stays in use.
+    # The edited config file is never applied; requests that read it are refused until it is fixed.
     return JSONResponse(
         status_code=503,
-        content={"detail": f"config.json is invalid, the last valid configuration is still in use: {exc}"},
+        content={"detail": f"config.json is invalid and was not applied; fix the file: {exc}"},
     )
 
 
@@ -891,7 +891,7 @@ async def login(
         set_session_cookie(response, access_token, lifetime * 60)
 
         return {"user": {"username": username, "is_admin": user.get("is_admin", False)}}
-    except HTTPException:
+    except (HTTPException, config_module.ConfigInvalid):
         raise
     except Exception:
         # Log the full exception server-side; never echo str(e) back to the client

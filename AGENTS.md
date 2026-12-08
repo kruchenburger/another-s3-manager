@@ -40,9 +40,12 @@ from the workspace root when shared tooling is required.
   Disabled callbacks and callbacks after console local recovery mutate nothing.
 - All config publishers and callback commits use lock order role_grants_lock →
   config lock → BEGIN IMMEDIATE. No network/hash work under publication locks.
-  Invalid runtime reload refuses its triggering operation and retains last-good
-  config. Returned snapshots cannot mutate the shared cache. Partial nested saves
-  preserve security settings; runtime auth fields never belong in save payloads.
+  An invalid config file is never applied, and every operation that reads config,
+  including sign-in, is refused until it is fixed. Sign-in answers 503 with the
+  reason, as do routes that let `ConfigInvalid` reach its handler; some storage
+  routes and `/mcp` report their own error status instead. Returned snapshots
+  cannot mutate the shared cache. Partial nested saves preserve security
+  settings; runtime auth fields never belong in save payloads.
 - Console recovery grammar: legacy `[PASSWORD] [--yes]` resets/recreates built-in
   local admin; an OIDC admin requires explicit `--local`. `--enable USER [--yes]`
   only clears disabled, accepts no password and never renews freshness/epoch.
