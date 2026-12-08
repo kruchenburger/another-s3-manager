@@ -73,7 +73,36 @@ def test_keycloak_id_token_groups_include_full_path_and_flat_examples():
     assert realm["users"][1]["groups"] == ["/data-team", "/team/sub"]
     rules = read_json("docker/sso/asm/config.json")["auth"]["oidc"]["role_mapping"]["rules"]
     assert {"claim": "groups", "value": "/team/sub", "roles": ["reader"]} in rules
-    assert {"claim": "groups_flat", "value": "data-team", "roles": ["reader"]} in rules
+    # The flat mapper stays in the realm, but a rule on it needs groups_claim="groups_flat".
+    assert all(rule["claim"] == "groups" for rule in rules)
+
+
+@pytest.fixture
+def no_oidc_env(monkeypatch):
+    for name in ("OIDC_ISSUER", "OIDC_CLIENT_ID", "PUBLIC_URL", "LOCAL_LOGIN", "OIDC_ALLOWED_PRIVATE_ORIGINS"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_shipped_fixture_config_passes_the_real_validator(no_oidc_env):
+    from another_s3_manager import access
+
+    cfg = read_json("docker/sso/asm/config.json")
+    settings = access.oidc_settings(cfg)
+    assert (settings.groups_claim, settings.mode) == ("groups", "sync")
+
+
+def test_a_groups_flat_rule_needs_groups_claim_groups_flat(no_oidc_env):
+    from another_s3_manager import access
+
+    cfg = read_json("docker/sso/asm/config.json")
+    cfg["auth"]["oidc"]["role_mapping"]["rules"].append(
+        {"claim": "groups_flat", "value": "data-team", "roles": ["reader"]}
+    )
+    index = len(cfg["auth"]["oidc"]["role_mapping"]["rules"]) - 1
+    with pytest.raises(ValueError, match=rf"rules\[{index}\]: claim 'groups_flat' is not allowed"):
+        access.oidc_settings(cfg)
+    cfg["auth"]["oidc"]["groups_claim"] = "groups_flat"
+    access.oidc_settings(cfg)
 
 
 def test_authentik_id_token_group_scope_matches_documented_rules():

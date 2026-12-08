@@ -24,8 +24,11 @@ they do not change an existing deployment's infrastructure.
    A user in nested group `team/sub` then carries literal `/team/sub`.
    A flat mapper (Full group path **Off**) instead emits `data-team`.
    These are distinct values: configure separate ASM rules, never strip slashes.
-   For the fixture, a second flat mapper emits `groups_flat`; its rule explicitly
-   names that claim. **UserInfo-only groups do not work:** ASM 1.3.2 reads the
+   The smoke realm also ships a second flat mapper that emits `groups_flat`.
+   The shipped fixture does not use it; to map on it instead, set
+   `"groups_claim": "groups_flat"` and write the rules on `groups_flat`
+   (see [Which claims a rule may use](#which-claims-a-rule-may-use)).
+   **UserInfo-only groups do not work:** ASM 1.3.2 reads the
    ID token and has no UserInfo fallback.
 5. Supply `OIDC_CLIENT_ID=asm` and the client secret through runtime
    `OIDC_CLIENT_SECRET` or `OIDC_CLIENT_SECRET_FILE`. The file wins, including
@@ -52,8 +55,7 @@ read-only credentials: enforce object-write restrictions in the storage policy.
         "rules": [
           { "claim": "groups", "value": "/s3-admins", "admin": true },
           { "claim": "groups", "value": "/team/sub", "roles": ["reader"] },
-          { "claim": "groups", "value": "data-team", "roles": ["reader"] },
-          { "claim": "groups_flat", "value": "data-team", "roles": ["reader"] }
+          { "claim": "groups", "value": "data-team", "roles": ["reader"] }
         ]
       }
     }
@@ -65,8 +67,34 @@ Choose the rules for your actual ID-token claim shape; a flat `groups` mapper
 needs `s3-admins` instead of `/s3-admins` for its explicit admin rule. Matching
 is exact and case-sensitive. Rules union their existing roles, and only an
 explicit `admin: true` grants administrator status. A rule granting only missing
-roles does not qualify. `groups_claim` is descriptive configuration, not a
-provider-specific rewrite of rule claim paths.
+roles does not qualify.
+
+### Which claims a rule may use
+
+A rule may only name a claim the identity provider controls, so that a user
+cannot grant themselves access by editing their own profile. The allowed claims
+are:
+
+- `sub`;
+- `email` and `hd` (both only with `email_verified: true` in the ID token);
+- `groups` and `roles`;
+- `realm_access.roles` and `resource_access.<client>.roles` (Keycloak role claims);
+- exactly the claim named in `auth.oidc.groups_claim`.
+
+`groups_claim` (default `groups`) is how you allow a custom group claim, for
+example `"groups_claim": "groups_flat"` for the smoke realm's flat mapper or
+`"groups_claim": "cognito:groups"` for Amazon Cognito; then write the rules on
+that same claim. It does not rewrite rule claim paths. `groups_claim` cannot
+name a user-editable standard claim (`name`, `given_name`, `family_name`,
+`nickname`, `preferred_username`, `profile`, `picture`, `website`, `email`,
+`phone_number`, `address`, …) or Entra's mutable `upn` / `unique_name`.
+
+Any other claim, such as `preferred_username`, `name` or a custom attribute like
+`department`, is refused when the configuration is loaded, saved through the
+admin API or reloaded from disk; the last valid configuration stays in use. The
+error names the rule by its zero-based position, for example
+`auth.oidc.role_mapping.rules[2]: claim 'department' is not allowed`.
+`username_claim` only names new accounts and is not an access rule.
 
 ### Mapping, freshness and sessions
 
@@ -135,9 +163,10 @@ login records are pending, but it has no per-IP rate limit: put
 Rules on identity claims are only as trustworthy as the IdP that asserts them.
 A rule on `email` (like one on `hd`) qualifies only when the ID token carries
 `email_verified: true`; ASM also builds a JIT username from `email` only when it
-is verified. Rules on `preferred_username` are rejected when the configuration
-is loaded or saved: many IdPs let users choose or change that name. Use a group
-or app-role claim for access instead.
+is verified. Rules on any claim outside the allowlist above, including
+`preferred_username` (many IdPs let users choose or change it), are rejected
+when the configuration is loaded or saved. Use a group or app-role claim for
+access instead.
 Reverse proxies must redact `code`, `state`, `token`, `id_token_hint`,
 `client_secret`, `code_verifier`, `refresh_token` and cookies. Application
 redaction does not sanitize browser traces; do not collect authentication traces,

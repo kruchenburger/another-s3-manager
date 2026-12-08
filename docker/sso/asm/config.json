@@ -68,13 +68,6 @@
             "roles": [
               "reader"
             ]
-          },
-          {
-            "claim": "groups_flat",
-            "value": "data-team",
-            "roles": [
-              "reader"
-            ]
           }
         ]
       }
