@@ -2,7 +2,7 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from another_s3_manager.access.oidc.mapping import evaluate_mapping
+from another_s3_manager.access.oidc.mapping import evaluate_mapping, groups_claim_allowed, rule_claim_allowed
 
 
 def configured(claim="groups", value="/team/sub", roles=None, admin=False):
@@ -81,3 +81,69 @@ def test_mapping_never_grants_unconfigured_role(groups):
     result = evaluate_mapping({"groups": groups}, configured())
     assert set(result.roles) <= {"read"}
     assert result.admin is False
+
+
+@pytest.mark.parametrize(
+    "claim,groups_claim,allowed",
+    [
+        ("sub", "groups", True),
+        ("email", "groups", True),
+        ("hd", "groups", True),
+        ("groups", "groups", True),
+        ("roles", "groups", True),
+        ("realm_access.roles", "groups", True),
+        ("resource_access.asm.roles", "groups", True),
+        ("groups_flat", "groups_flat", True),
+        ("cognito:groups", "cognito:groups", True),
+        ("groups_flat", "groups", False),
+        ("preferred_username", "groups", False),
+        ("name", "groups", False),
+        ("nickname", "groups", False),
+        ("department", "groups", False),
+        ("email.x", "groups", False),
+        ("resource_access.a.b.roles", "groups", False),
+        ("resource_access..roles", "groups", False),
+        ("preferred_username", "preferred_username", False),
+        ("upn", "upn", False),
+        ("address.groups", "address.groups", False),
+        (None, "groups", False),
+    ],
+)
+def test_rule_claim_allowlist(claim, groups_claim, allowed):
+    assert rule_claim_allowed(claim, groups_claim) is allowed
+
+
+@pytest.mark.parametrize(
+    "groups_claim,allowed",
+    [("groups", True), ("groups_flat", True), ("cognito:groups", True), ("name", False), ("email.groups", False)],
+)
+def test_groups_claim_allowed(groups_claim, allowed):
+    assert groups_claim_allowed(groups_claim) is allowed
+
+
+@pytest.mark.parametrize(
+    "claim,claims",
+    [
+        ("preferred_username", {"preferred_username": "boss"}),
+        ("nickname", {"nickname": "boss"}),
+        ("department", {"department": "boss"}),
+        ("resource_access.a.b.roles", {"resource_access": {"a": {"b": {"roles": ["boss"]}}}}),
+    ],
+)
+def test_unvalidated_rule_on_a_disallowed_claim_never_grants(claim, claims, caplog):
+    # evaluate_mapping is only reached with validated config; it still fails closed on its own.
+    result = evaluate_mapping(claims, configured(claim, "boss", admin=True))
+    assert (result.eligible, result.admin, result.matched_rules) == (False, False, 0)
+    assert "disallowed claim" in caplog.text
+
+
+def test_custom_groups_claim_grants_only_when_configured():
+    cfg = configured("groups_flat", "data-team")
+    claims = {"groups_flat": ["data-team"]}
+    assert not evaluate_mapping(claims, cfg).eligible
+    cfg["auth"]["oidc"]["groups_claim"] = "groups_flat"
+    assert evaluate_mapping(claims, cfg).roles == ("read",)
+    # A user-editable groups_claim never unlocks its own rule.
+    cfg = configured("nickname", "data-team")
+    cfg["auth"]["oidc"]["groups_claim"] = "nickname"
+    assert not evaluate_mapping({"nickname": "data-team"}, cfg).eligible

@@ -61,8 +61,15 @@ from the workspace root when shared tooling is required.
   `access_token` is not a session. `COOKIE_SECURE=false` keeps the old names and
   logs a startup warning. The client secret is read at code exchange (live
   rotation; only SSO fails if unreadable) and checked once at startup. Plain
-  `http://` IdP origins must be in `OIDC_ALLOWED_PRIVATE_ORIGINS`. `email` rules
-  need `email_verified: true`; `preferred_username` rules are rejected. File reload
+  `http://` IdP origins must be in `OIDC_ALLOWED_PRIVATE_ORIGINS`. Rule claims are
+  a fail-closed allowlist with one home in `access/oidc/mapping.py`
+  (`rule_claim_allowed`, used by settings validation and again by
+  `evaluate_mapping`): `sub`, `email`, `hd`, `groups`, `roles`,
+  `realm_access.roles`, `resource_access.<client>.roles` and the exact
+  `groups_claim`; `groups_claim` cannot be rooted in a user-editable standard
+  claim or `upn`/`unique_name`. Errors name `rules[i]` (zero-based) and the
+  claim, never the value. `email`/`hd` rules need `email_verified: true`;
+  `username_claim` is not an access rule. File reload
   is authoritative (no omission merge). At most 10,000 live login transactions.
 - Logout clears ASM's cookie only: it neither ends the IdP session nor revokes a
   copied cookie. Disable prevents JIT recreation; Delete does not. No linking,

@@ -9,6 +9,8 @@ from urllib.parse import urlsplit
 from another_s3_manager.access.sessions import validate_lifetime_minutes
 from another_s3_manager.constants import parse_cookie_secure
 
+from .mapping import ACCESS_RULE_CLAIMS_TEXT, groups_claim_allowed, rule_claim_allowed
+
 
 def env_boolean(name, default=False):
     raw = os.environ.get(name)
@@ -132,10 +134,19 @@ def oidc_settings(config):
         raise ValueError("Invalid mapping mode")
     if mapping.get("require_match", True) is not True:
         raise ValueError("require_match must be true")
+    for name in ("display_name", "username_claim", "groups_claim"):
+        if name in oidc and (not isinstance(oidc[name], str) or not oidc[name] or len(oidc[name]) > 255):
+            raise ValueError("Invalid OIDC label or claim")
+    groups_claim = oidc.get("groups_claim", "groups")
+    if not groups_claim_allowed(groups_claim):
+        raise ValueError(
+            f"auth.oidc.groups_claim '{groups_claim}' is not allowed: the user may be able to set it "
+            "themselves. Name the IdP-controlled group claim, for example groups or cognito:groups."
+        )
     rules = mapping.get("rules", [])
     if type(rules) is not list:
         raise ValueError("rules must be an array")
-    for rule in rules:
+    for index, rule in enumerate(rules):
         if type(rule) is not dict or set(rule) - {"claim", "value", "roles", "admin"}:
             raise ValueError("Invalid mapping rule")
         if not isinstance(rule.get("claim"), str) or not re.fullmatch(r"[^.\s]+(?:\.[^.\s]+)*", rule["claim"]):
@@ -150,10 +161,10 @@ def oidc_settings(config):
             raise ValueError("Invalid rule grant")
         if not rule.get("admin", False) and not rule.get("roles", []):
             raise ValueError("Empty mapping rule")
-        if rule["claim"] == "preferred_username":
+        if not rule_claim_allowed(rule["claim"], groups_claim):
             raise ValueError(
-                "Rules on preferred_username are not allowed: the IdP user can often change it. "
-                "Use a group or app-role claim."
+                f"auth.oidc.role_mapping.rules[{index}]: claim '{rule['claim']}' is not allowed, "
+                f"the user may be able to set it themselves. Allowed: {ACCESS_RULE_CLAIMS_TEXT}."
             )
     scopes = oidc.get("scopes", ["openid", "profile", "email"])
     if (
@@ -162,9 +173,6 @@ def oidc_settings(config):
         or any(not isinstance(s, str) or not s or any(c.isspace() for c in s) for s in scopes)
     ):
         raise ValueError("Invalid OIDC scopes")
-    for name in ("display_name", "username_claim", "groups_claim"):
-        if name in oidc and (not isinstance(oidc[name], str) or not oidc[name] or len(oidc[name]) > 255):
-            raise ValueError("Invalid OIDC label or claim")
     ttl = validate_lifetime_minutes(oidc.get("session_max_minutes"))
     issuer = os.environ.get("OIDC_ISSUER", "")
     public = os.environ.get("PUBLIC_URL", "")

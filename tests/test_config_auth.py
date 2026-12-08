@@ -151,8 +151,13 @@ def test_oidc_origin_secret_precedence_and_secure_cookie_validation(monkeypatch,
             access.oidc_settings({})
 
 
+ALLOWED_CLAIMS_TEXT = (
+    "Allowed: sub, email, hd, groups, roles, realm_access.roles, resource_access.<client>.roles "
+    "or the claim named by auth.oidc.groups_claim."
+)
 PREFERRED_USERNAME_DETAIL = (
-    "Rules on preferred_username are not allowed: the IdP user can often change it. Use a group or app-role claim."
+    "auth.oidc.role_mapping.rules[0]: claim 'preferred_username' is not allowed, "
+    "the user may be able to set it themselves. " + ALLOWED_CLAIMS_TEXT
 )
 
 
@@ -165,6 +170,25 @@ PREFERRED_USERNAME_DETAIL = (
         (
             {"oidc": {"role_mapping": {"rules": [{"claim": "preferred_username", "value": "boss", "admin": True}]}}},
             PREFERRED_USERNAME_DETAIL,
+        ),
+        (
+            {
+                "oidc": {
+                    "role_mapping": {
+                        "rules": [
+                            {"claim": "groups", "value": "readers", "roles": ["Default"]},
+                            {"claim": "department", "value": "private-input-canary", "admin": True},
+                        ]
+                    }
+                }
+            },
+            "auth.oidc.role_mapping.rules[1]: claim 'department' is not allowed, "
+            "the user may be able to set it themselves. " + ALLOWED_CLAIMS_TEXT,
+        ),
+        (
+            {"oidc": {"groups_claim": "preferred_username"}},
+            "auth.oidc.groups_claim 'preferred_username' is not allowed: the user may be able to set it "
+            "themselves. Name the IdP-controlled group claim, for example groups or cognito:groups.",
         ),
     ],
 )
@@ -198,9 +222,9 @@ def test_preferred_username_rule_in_the_file_is_refused_and_last_good_kept():
         },
     }
     config.CONFIG_FILE.write_text(json.dumps(bad))
-    with pytest.raises(ValueError, match="Rules on preferred_username are not allowed"):
+    with pytest.raises(ValueError, match=r"rules\[0\]: claim 'preferred_username' is not allowed"):
         config.load_config(force_reload=True)
-    with pytest.raises(ValueError, match="Use a group or app-role claim"):
+    with pytest.raises(ValueError, match="the user may be able to set it themselves"):
         config.load_config()
     assert config._config_cache == previous
     # Other claims, including nested ones, stay valid.
@@ -364,7 +388,90 @@ def test_invalid_config_file_answers_with_its_reason_not_a_generic_500(app_clien
     assert response.status_code == 503
     detail = response.json()["detail"]
     assert detail.startswith("config.json is invalid, the last valid configuration is still in use: ")
-    assert "Rules on preferred_username are not allowed" in detail
+    assert "rules[0]: claim 'preferred_username' is not allowed" in detail
     assert config._config_cache == previous
     config.CONFIG_FILE.write_text(json.dumps(previous))
     assert app_client.get("/api/config").status_code == 200
+
+
+def mapping_config(*claims, groups_claim=None):
+    oidc = {"role_mapping": {"rules": [{"claim": claim, "value": "v", "admin": True} for claim in claims]}}
+    if groups_claim is not None:
+        oidc["groups_claim"] = groups_claim
+    return {"auth": {"oidc": oidc}}
+
+
+@pytest.mark.parametrize(
+    "claim,groups_claim",
+    [
+        ("sub", None),
+        ("email", None),
+        ("hd", None),
+        ("groups", None),
+        ("roles", None),
+        ("realm_access.roles", None),
+        ("resource_access.asm.roles", None),
+        ("groups_flat", "groups_flat"),
+        ("cognito:groups", "cognito:groups"),
+        ("custom.team_groups", "custom.team_groups"),
+        ("groups", "groups_flat"),
+    ],
+)
+def test_access_rules_accept_only_idp_controlled_claims(claim, groups_claim):
+    access.oidc_settings(mapping_config(claim, groups_claim=groups_claim))
+
+
+@pytest.mark.parametrize(
+    "claim",
+    [
+        "preferred_username",
+        "name",
+        "nickname",
+        "department",
+        "email.x",
+        "resource_access.a.b.roles",
+        "resource_access.a.groups",
+        "resource_access.roles",
+        "realm_access.groups",
+        "groups_flat",
+        "upn",
+    ],
+)
+def test_access_rules_on_other_claims_name_the_rule_and_the_claim(claim):
+    with pytest.raises(ValueError) as error:
+        access.oidc_settings(mapping_config("groups", "sub", claim))
+    message = str(error.value)
+    assert message.startswith(f"auth.oidc.role_mapping.rules[2]: claim '{claim}' is not allowed, ")
+    assert "the user may be able to set it themselves" in message
+    assert message.endswith(ALLOWED_CLAIMS_TEXT)
+
+
+@pytest.mark.parametrize(
+    "groups_claim",
+    ["preferred_username", "name", "email", "email_verified", "hd", "upn", "unique_name", "address.groups"],
+)
+def test_groups_claim_cannot_name_a_user_editable_claim(groups_claim):
+    with pytest.raises(ValueError, match=r"^auth\.oidc\.groups_claim '.+' is not allowed: the user may"):
+        access.oidc_settings(mapping_config("groups", groups_claim=groups_claim))
+    # Even without any rule, the setting itself is refused.
+    with pytest.raises(ValueError, match="groups_claim"):
+        access.oidc_settings({"auth": {"oidc": {"groups_claim": groups_claim}}})
+
+
+@pytest.mark.parametrize(
+    "oidc",
+    [
+        {"role_mapping": {"rules": [{"claim": "nickname", "value": "boss", "admin": True}]}},
+        {"groups_claim": "preferred_username"},
+    ],
+)
+def test_disallowed_claim_in_the_file_is_refused_and_last_good_kept(oidc):
+    import json
+
+    previous = config.load_config()
+    config.CONFIG_FILE.write_text(json.dumps({**previous, "auth": {"oidc": oidc}}))
+    with pytest.raises(ValueError, match="is not allowed"):
+        config.load_config(force_reload=True)
+    with pytest.raises(ValueError, match="is not allowed"):
+        config.load_config()
+    assert config._config_cache == previous

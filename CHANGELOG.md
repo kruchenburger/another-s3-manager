@@ -54,8 +54,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   restart; an unreadable secret blocks SSO only, never local sign-in.
 - Plain `http://` identity provider origins must be listed in
   `OIDC_ALLOWED_PRIVATE_ORIGINS`; `OIDC_ALLOW_INSECURE_HTTP` logs a warning.
-- Mapping rules on `email` need `email_verified: true` (as rules on `hd` do);
-  rules on `preferred_username` are rejected, use group or app-role claims.
+- Mapping rules may only name claims the identity provider controls: `sub`,
+  `email`, `hd`, `groups`, `roles`, `realm_access.roles`,
+  `resource_access.<client>.roles`, or the claim named in
+  `auth.oidc.groups_claim` (for a custom group claim such as `cognito:groups`).
+  Any other claim, such as `preferred_username`, `name` or a custom attribute
+  the user may be able to edit, is refused when the configuration is loaded or
+  saved, and the error names the rule (zero-based index) and the claim.
+  `groups_claim` cannot name a user-editable profile claim (`name`,
+  `preferred_username`, `email`, `upn` and so on). Rules on `email` and `hd`
+  need `email_verified: true`.
 - SSO account names never become `.`, `..` or `admin` (they get `sso-user` or a
   `-sso` suffix), and new SSO sign-ins pause while 10,000 are pending.
 - Editing `config.json` on disk now applies deletions on reload exactly as on
@@ -63,9 +71,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
-- Nothing changes until `OIDC_ISSUER` is set, except the cookie rename above:
-  on HTTPS everyone signs in once more. Signing out of ASM does not sign you out
-  of the identity provider.
+- **Breaking change: on HTTPS everyone signs in once after upgrading.** With
+  `COOKIE_SECURE=true` (the default) the session cookie is renamed to
+  `__Host-access_token` and the old `access_token` cookie is no longer
+  accepted, so every existing web session ends at the upgrade, whether or not
+  SSO is configured. MCP tokens keep working. Plain-HTTP setups
+  (`COOKIE_SECURE=false`) keep the old cookie name.
+- Apart from that, nothing changes until `OIDC_ISSUER` is set. Signing out of
+  ASM does not sign you out of the identity provider.
 
 ## [1.3.1] - 2026-11-13
 

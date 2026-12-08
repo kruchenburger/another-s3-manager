@@ -206,7 +206,14 @@ outage never re-enables local login; `off` without configured OIDC is invalid.
 Session lifetime is a strict integer 1–10080 minutes, default effective 180;
 `null` inherits `JWT_ACCESS_TOKEN_EXPIRE_MINUTES` within the same bounds.
 Mapping matches literal ID-token claims; `/team/data` is different from `data`.
-Use the actual dotted claim path in rules when changing `groups_claim`.
+Rules may only name claims the IdP controls: `sub`, `email`, `hd`, `groups`,
+`roles`, `realm_access.roles`, `resource_access.<client>.roles`, or exactly the
+claim set in `groups_claim` (how a custom group claim such as `cognito:groups`
+is allowed). Any other claim, e.g. `preferred_username`, `name` or a custom
+attribute the user may edit, is refused at config load with the rule index
+(zero-based) and the claim. `groups_claim` cannot name a user-editable profile
+claim (`name`, `preferred_username`, `email`, `upn`, …). `email` and `hd` rules
+also need `email_verified: true`.
 No effective mapping match denies login in both modes. `sync` replaces grants at
 accepted login; `initial` preserves existing manual grants but still checks
 eligibility. A mode switch applies per account at its next accepted SSO login.

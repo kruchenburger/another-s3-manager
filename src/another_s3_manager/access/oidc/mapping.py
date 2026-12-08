@@ -9,6 +9,58 @@ logger = logging.getLogger(__name__)
 # Claims an IdP may assert without verification; they qualify only with email_verified.
 VERIFIED_EMAIL_CLAIMS = frozenset({"hd", "email"})
 
+# Access rules may only name claims the IdP controls. Everything else is refused (fail closed).
+ACCESS_RULE_CLAIMS = frozenset({"sub", "email", "hd", "groups", "roles", "realm_access.roles"})
+ACCESS_RULE_CLAIMS_TEXT = (
+    "sub, email, hd, groups, roles, realm_access.roles, resource_access.<client>.roles "
+    "or the claim named by auth.oidc.groups_claim"
+)
+
+# Standard OIDC profile claims (and Entra's mutable upn/unique_name) the user may be able
+# to edit themselves; a groups_claim rooted in one of them would bypass the allowlist.
+USER_EDITABLE_CLAIMS = frozenset(
+    {
+        "name",
+        "given_name",
+        "family_name",
+        "middle_name",
+        "nickname",
+        "preferred_username",
+        "profile",
+        "picture",
+        "website",
+        "gender",
+        "birthdate",
+        "zoneinfo",
+        "locale",
+        "updated_at",
+        "address",
+        "phone_number",
+        "phone_number_verified",
+        "email",
+        "email_verified",
+        "hd",
+        "upn",
+        "unique_name",
+    }
+)
+
+
+def groups_claim_allowed(groups_claim):
+    return isinstance(groups_claim, str) and groups_claim.split(".")[0] not in USER_EDITABLE_CLAIMS
+
+
+def rule_claim_allowed(claim, groups_claim="groups"):
+    """The single allowlist for claims an access rule may name."""
+    if not isinstance(claim, str):
+        return False
+    if claim in ACCESS_RULE_CLAIMS:
+        return True
+    if groups_claim_allowed(groups_claim) and claim == groups_claim:
+        return True
+    parts = claim.split(".")
+    return len(parts) == 3 and parts[0] == "resource_access" and bool(parts[1]) and parts[2] == "roles"
+
 
 def verified_email(claims):
     return claims.get("email_verified") is True
@@ -41,9 +93,14 @@ def evaluate_mapping(claims, config):
     overage = isinstance(claims.get("_claim_names"), dict) and "groups" in claims["_claim_names"]
     if overage:
         logger.warning("OIDC group overage; use filtered groups or app roles")
+    groups_claim = settings.get("groups_claim", "groups")
     roles, admin, count, unknown = set(), False, 0, False
     for rule in rules:
-        if overage and rule["claim"] == settings.get("groups_claim", "groups"):
+        # Settings validation refuses such rules; skipping here keeps any other path fail closed.
+        if not rule_claim_allowed(rule.get("claim"), groups_claim):
+            logger.warning("OIDC mapping rule on a disallowed claim skipped")
+            continue
+        if overage and rule["claim"] == groups_claim:
             continue
         value = claim_at(claims, rule["claim"])
         matches = (
