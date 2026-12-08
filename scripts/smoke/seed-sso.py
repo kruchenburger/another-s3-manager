@@ -330,7 +330,7 @@ def main():
             if not args.verify_only:
                 seed_authentik(client, env)
             wait_for(lambda: verify_authentik(client, env), "authentik-seed")
-        print("PASS keycloak-seed authentik-seed; login flows still require owner smoke")
+        print("PASS keycloak-seed authentik-seed; login flows are not checked by this script")
         return 0
     except SmokeFailure as exc:
         print("FAIL " + str(exc), file=sys.stderr)

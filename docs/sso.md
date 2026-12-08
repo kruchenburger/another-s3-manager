@@ -203,6 +203,10 @@ config, the fallback policy is minimum 8 characters, one uppercase, lowercase an
 digit, and zero required special characters. A callback after console local
 recovery cannot restore OIDC source or grants.
 
+An invalid `config.json` is never applied. Until the file is fixed, ASM refuses
+sign-in, including local break-glass, with a 503 that names the reason. A console
+reset does not lift that refusal: fix the file first.
+
 Disable prevents SSO login/JIT recreation and invalidates sessions; Enable does
 not revive old web sessions or renew freshness. Delete allows JIT recreation
 when the IdP still qualifies. Identities are `(issuer, subject)`: no email/name
@@ -312,8 +316,7 @@ Reserve several GiB of Docker RAM (start with at least 4 GiB available), image/D
 disk space and time for two IdPs to initialize. These are planning allowances,
 not measured limits; observe actual usage. Existing MinIO seeding uploads over
 10,000 tiny pagination/virtualization objects. Avoid heavy concurrent local work.
-Only the owner starts services for final release smoke. Offline tests do not
-prove that the stand has booted or login works.
+Offline tests do not prove that the stand has booted or login works.
 
 ### Pins and provider formats
 
@@ -332,8 +335,10 @@ Redis. This OIDC stand needs no Docker socket/outpost. Source contracts:
 [bootstrap env](https://docs.goauthentik.io/install-config/automated-install/),
 [create-only blueprint entries](https://docs.goauthentik.io/customize/blueprints/v1/structure/),
 [Keycloak native import](https://www.keycloak.org/server/importExport).
-Pins/native formats are source-checked; runtime compatibility, seed convergence
-and login are still unobserved until the owner runs them.
+Pins/native formats are source-checked. On 2026-12-08, Keycloak 26.8.2 and
+Authentik 2026.8.5 login, mapping, logout, cookies, break-glass and secret
+rotation were exercised with Playwright, with ASM run from source over HTTPS.
+Image mode was not exercised.
 
 ### Canonical names, ports and data
 
@@ -507,7 +512,7 @@ DATA_DIR. Leave Vite and IdPs running. To reuse image-mode runtime for source
 mode, change only PUBLIC_URL to `http://localhost:5173`, keeping original secrets.
 Stop native servers with Ctrl-C and Compose services with `sso stop`.
 
-### Readiness and owner acceptance
+### Readiness and acceptance
 
 Runtime checker never starts containers. It checks healthy MinIO, both IdPs,
 PostgreSQL and worker; completed seed/init; exact discovery issuer, client and
@@ -520,7 +525,7 @@ expects local-login all and the original local admin password; intentional
 owner policy/password changes may fail it during acceptance. Never reset those
 changes just to make readiness green.
 
-Owner smoke after all 1.3.2 PRs, on **each** provider:
+Release smoke checklist, on **each** provider:
 
 - Log in as both users in isolated sessions. Check explicit admin vs reader
   visibility and current MinIO `e2e-test` access.
@@ -531,7 +536,7 @@ Owner smoke after all 1.3.2 PRs, on **each** provider:
 - Log out of ASM; retained IdP session is expected. Use an isolated session or IdP
   sign-out to test the other user.
 - PAT's seven-day boundary is covered by existing controlled-clock Access tests;
-  the owner need not wait a week or edit real timestamps.
+  no need to wait a week or edit real timestamps.
 
 Record only observations. Missing component means **incomplete stand**, with
 affected flows blocked; fixture tests are not IdP startup evidence. No

@@ -172,7 +172,7 @@ def readiness(args):
         if "e2e-test" not in names:
             raise RuntimeError("minio-seeded-bucket")
         request(client, "minio-seeded-objects", "GET", public + "/api/buckets/e2e-test/files?role=admin&client_load=1")
-    print("PASS full-stand-readiness; owner login/mapping/logout smoke remains pending")
+    print("PASS full-stand-readiness; login/mapping/logout are not checked by this script")
     return 0
 
 
