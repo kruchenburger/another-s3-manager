@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.2] - 2026-12-09
+
 ### Added
 
 - Single sign-on through any OpenID Connect provider (authorization code with
@@ -67,7 +69,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - SSO account names never become `.`, `..` or `admin` (they get `sso-user` or a
   `-sso` suffix), and new SSO sign-ins pause while 10,000 are pending.
 - Editing `config.json` on disk now applies deletions on reload exactly as on
-  restart.
+  restart. While the file is invalid it is not applied, and sign-in and other
+  requests that read it are refused until it is fixed.
 
 ### Upgrade notes
 
@@ -971,7 +974,8 @@ in _s3_clients_cache` before indexing into it — two separate,
 - CSRF protection
 - Login attempt rate limiting
 
-[Unreleased]: https://github.com/kruchenburger/another-s3-manager/compare/v1.3.1...HEAD
+[Unreleased]: https://github.com/kruchenburger/another-s3-manager/compare/v1.3.2...HEAD
+[1.3.2]: https://github.com/kruchenburger/another-s3-manager/compare/v1.3.1...v1.3.2
 [1.3.1]: https://github.com/kruchenburger/another-s3-manager/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/kruchenburger/another-s3-manager/compare/v1.2.2...v1.3.0
 [1.2.2]: https://github.com/kruchenburger/another-s3-manager/compare/v1.2.1...v1.2.2
