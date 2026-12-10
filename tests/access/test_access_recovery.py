@@ -45,3 +45,16 @@ def test_recovery_target_identity_and_replacement():
         access.recover_local_account("target", enable=True, expected_identity=identity)
     assert error.value.code == "ACCOUNT_REPLACED"
     assert users.get_user_by_id(user["id"]) == before
+
+
+def test_local_recovery_uses_the_fallback_policy_while_the_config_file_is_invalid():
+    from another_s3_manager import access, config, users
+
+    users.create_user("target", "hash", allowed_roles=["Default"])
+    config.load_config()
+    config.CONFIG_FILE.write_text("{broken")
+    # Fallback: minimum 8, one upper/lower/digit — a short password is refused, a fitting one accepted.
+    with pytest.raises(access.AccessDenied):
+        access.recover_local_account("target", password="Short1")
+    access.recover_local_account("target", password="Recovered1")
+    assert access.verify_password("Recovered1", users.get_user_by_username("target")["password_hash"])

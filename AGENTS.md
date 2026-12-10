@@ -41,9 +41,10 @@ from the workspace root when shared tooling is required.
 - All config publishers and callback commits use lock order role_grants_lock →
   config lock → BEGIN IMMEDIATE. No network/hash work under publication locks.
   An invalid config file is never applied, and every operation that reads config,
-  including sign-in, is refused until it is fixed. Sign-in answers 503 with the
-  reason, as do routes that let `ConfigInvalid` reach its handler; some storage
-  routes and `/mcp` report their own error status instead. Returned snapshots
+  including sign-in, is refused until it is fixed. Every web route and every `/mcp`
+  request answers 503 with the reason; an MCP tool that reads it fails with
+  `CONFIG_INVALID` and the same reason. `ConfigInvalid` is not a `ValueError`, and
+  adapter catch-alls call `config.reraise_config_invalid` first. Returned snapshots
   cannot mutate the shared cache. Partial nested saves preserve security
   settings; runtime auth fields never belong in save payloads.
 - Console recovery grammar: legacy `[PASSWORD] [--yes]` resets/recreates built-in

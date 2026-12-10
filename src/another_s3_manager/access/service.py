@@ -581,11 +581,11 @@ def recover_local_account(username, *, password=None, enable=False, expected_ide
     expected_identity = expected_identity or account_identity(snapshot)
     new_hash = None
     if not enable:
-        from another_s3_manager.config import load_config
+        from another_s3_manager.config import ConfigInvalid, load_config
 
         try:
             policy = load_config(force_reload=True)
-        except (ValueError, OSError):
+        except (ConfigInvalid, ValueError, OSError):
             policy = {
                 "password_min_length": 8,
                 "password_min_uppercase": 1,

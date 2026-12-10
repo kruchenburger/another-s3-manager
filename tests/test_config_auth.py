@@ -98,14 +98,14 @@ def test_invalid_reload_and_internal_save_never_publish_defaults(force):
     path = config.CONFIG_FILE
     bad = {**previous, "auth": {"oidc": {"role_mapping": {"mode": "wrong"}}}}
     path.write_text(json.dumps(bad))
-    with pytest.raises(ValueError):
+    with pytest.raises(config.ConfigInvalid):
         config.load_config(force_reload=force)
     assert config._config_cache == previous
     with pytest.raises(ValueError):
         config._save_config_internal(bad)
     assert config._config_cache == previous
     config._config_cache = {}
-    with pytest.raises(ValueError):
+    with pytest.raises(config.ConfigInvalid):
         config.load_config(force_reload=True)
 
 
@@ -222,9 +222,9 @@ def test_preferred_username_rule_in_the_file_is_refused_and_last_good_kept():
         },
     }
     config.CONFIG_FILE.write_text(json.dumps(bad))
-    with pytest.raises(ValueError, match=r"rules\[0\]: claim 'preferred_username' is not allowed"):
+    with pytest.raises(config.ConfigInvalid, match=r"rules\[0\]: claim 'preferred_username' is not allowed"):
         config.load_config(force_reload=True)
-    with pytest.raises(ValueError, match="the user may be able to set it themselves"):
+    with pytest.raises(config.ConfigInvalid, match="the user may be able to set it themselves"):
         config.load_config()
     assert config._config_cache == previous
     # Other claims, including nested ones, stay valid.
@@ -497,8 +497,8 @@ def test_disallowed_claim_in_the_file_is_refused_and_last_good_kept(oidc):
 
     previous = config.load_config()
     config.CONFIG_FILE.write_text(json.dumps({**previous, "auth": {"oidc": oidc}}))
-    with pytest.raises(ValueError, match="is not allowed"):
+    with pytest.raises(config.ConfigInvalid, match="is not allowed"):
         config.load_config(force_reload=True)
-    with pytest.raises(ValueError, match="is not allowed"):
+    with pytest.raises(config.ConfigInvalid, match="is not allowed"):
         config.load_config()
     assert config._config_cache == previous
