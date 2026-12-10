@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.3] - 2026-12-10
+
 ### Fixed
 
 - An invalid `config.json` now answers 503 with the reason on every web route,
@@ -989,7 +991,8 @@ in _s3_clients_cache` before indexing into it — two separate,
 - CSRF protection
 - Login attempt rate limiting
 
-[Unreleased]: https://github.com/kruchenburger/another-s3-manager/compare/v1.3.2...HEAD
+[Unreleased]: https://github.com/kruchenburger/another-s3-manager/compare/v1.3.3...HEAD
+[1.3.3]: https://github.com/kruchenburger/another-s3-manager/compare/v1.3.2...v1.3.3
 [1.3.2]: https://github.com/kruchenburger/another-s3-manager/compare/v1.3.1...v1.3.2
 [1.3.1]: https://github.com/kruchenburger/another-s3-manager/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/kruchenburger/another-s3-manager/compare/v1.2.2...v1.3.0
