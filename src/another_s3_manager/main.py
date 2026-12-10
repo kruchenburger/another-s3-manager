@@ -581,10 +581,7 @@ async def http_exception_handler(request: Request, exc: HTTPException):
 @app.exception_handler(config_module.ConfigInvalid)
 async def config_invalid_handler(request: Request, exc: config_module.ConfigInvalid):
     # The edited config file is never applied; requests that read it are refused until it is fixed.
-    return JSONResponse(
-        status_code=503,
-        content={"detail": f"config.json is invalid and was not applied; fix the file: {exc}"},
-    )
+    return JSONResponse(status_code=503, content={"detail": exc.public_message()})
 
 
 class _MoveBodyGuard:
@@ -713,6 +710,18 @@ async def _mcp_kill_switch(request: Request, call_next):
                 status_code=503,
             )
     return await call_next(request)
+
+
+# Registered LAST, so it is the outermost middleware. Route exceptions reach
+# config_invalid_handler, but an invalid config read by a middleware (upload/MCP
+# body guards, the MCP kill-switch, which also covers every /mcp request before
+# its bearer auth) would otherwise escape to the generic 500. Same 503 and reason.
+@app.middleware("http")
+async def _config_invalid_guard(request: Request, call_next):
+    try:
+        return await call_next(request)
+    except config_module.ConfigInvalid as exc:
+        return await config_invalid_handler(request, exc)
 
 
 def _check_metrics_auth(request: Request) -> None:
@@ -2150,6 +2159,7 @@ async def update_config(
         except HTTPException:
             raise
         except Exception as e:
+            config_module.reraise_config_invalid(e)
             logger.exception("Unexpected error in update_config")
             raise HTTPException(
                 status_code=500,
@@ -2267,6 +2277,7 @@ async def list_buckets(
     except S3OperationError as e:
         raise _s3_error_to_http(e) from e
     except Exception as e:
+        config_module.reraise_config_invalid(e)
         logger.exception("Unexpected error in list_buckets")
         raise HTTPException(
             status_code=500,
@@ -2401,6 +2412,7 @@ async def list_files(
     except S3OperationError as e:
         raise _s3_error_to_http(e) from e
     except Exception as e:
+        config_module.reraise_config_invalid(e)
         logger.exception("Unexpected error in list_files")
         raise HTTPException(
             status_code=500,
@@ -2543,6 +2555,7 @@ async def upload_file(
     except S3OperationError as e:
         raise _s3_error_to_http(e) from e
     except Exception as e:
+        config_module.reraise_config_invalid(e)
         # Log error details for debugging (without credentials)
         logger.exception(
             "File upload failed (unexpected error)",
@@ -2649,6 +2662,7 @@ async def download_file(
     except S3OperationError as e:
         raise _s3_error_to_http(e) from e
     except Exception as e:
+        config_module.reraise_config_invalid(e)
         logger.exception("Unexpected error in download_file")
         raise HTTPException(
             status_code=500,
@@ -2743,6 +2757,7 @@ async def get_presigned_url(
     except S3OperationError as e:
         raise _s3_error_to_http(e) from e
     except Exception as e:
+        config_module.reraise_config_invalid(e)
         logger.exception("Unexpected error in get_presigned_url")
         raise HTTPException(
             status_code=500,
@@ -2836,6 +2851,7 @@ async def delete_file(
     except S3OperationError as e:
         raise _s3_error_to_http(e) from e
     except Exception as e:
+        config_module.reraise_config_invalid(e)
         logger.exception("Unexpected error in delete_file")
         raise HTTPException(
             status_code=500,
@@ -2936,6 +2952,7 @@ async def _move_call(function, *args):
     try:
         return await run_in_threadpool(function, *args)
     except Exception as error:
+        config_module.reraise_config_invalid(error)
         safe = safe_move_error(error, "request")
         raise HTTPException(safe.http_status, detail=safe.detail()) from None
 

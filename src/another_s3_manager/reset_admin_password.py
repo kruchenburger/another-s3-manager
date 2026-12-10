@@ -45,6 +45,31 @@ EXIT_ERROR = 1
 EXIT_USAGE = 2
 
 
+def _windows_console(stream) -> bool:
+    """True only when the stream's OS handle is a real Windows console."""
+    import ctypes
+    import msvcrt
+
+    mode = ctypes.c_uint32()
+    handle = msvcrt.get_osfhandle(stream.fileno())
+    return bool(ctypes.windll.kernel32.GetConsoleMode(handle, ctypes.byref(mode)))
+
+
+def _stdin_is_interactive() -> bool:
+    """Whether prompting cannot hang: one rule for every prompt in this tool.
+
+    On native Windows `isatty()` is also True for the NUL device (`< NUL`), which would
+    make input() read EOF or getpass() wait; only a handle GetConsoleMode accepts counts
+    there. Any failure of either probe means not interactive.
+    """
+    try:
+        if not sys.stdin.isatty():
+            return False
+        return os.name != "nt" or _windows_console(sys.stdin)
+    except Exception:  # noqa: BLE001 - a failed probe must fail closed, never prompt
+        return False
+
+
 def _fail(message: str, code: int = EXIT_ERROR) -> NoReturn:
     print(f"error: {message}", file=sys.stderr)
     raise SystemExit(code)
@@ -54,7 +79,7 @@ def _resolve_password(arg_password: str | None) -> str:
     """The positional argument wins; otherwise prompt (TTY only; hidden input, asked twice)."""
     if arg_password is not None:
         return arg_password
-    if not sys.stdin.isatty():
+    if not _stdin_is_interactive():
         _fail(
             "no password argument and stdin is not a TTY — pass the new password as an argument, e.g. "
             "docker compose exec -T app python -m another_s3_manager.reset_admin_password 'NewPassword1' --yes",
@@ -90,7 +115,7 @@ def _check_policy(password: str) -> None:
 def _confirm_or_abort(assume_yes: bool) -> None:
     if assume_yes:
         return
-    if not sys.stdin.isatty():
+    if not _stdin_is_interactive():
         # Never call input() without a TTY — it would block forever under
         # `docker compose exec -T` or in a CI pipeline.
         _fail("refusing to run without confirmation in a non-interactive session — pass --yes", EXIT_USAGE)
@@ -159,7 +184,7 @@ def main(argv: list[str] | None = None) -> int:
         if identity is None:
             _fail("target user does not exist")
         if not args.yes:
-            if not sys.stdin.isatty():
+            if not _stdin_is_interactive():
                 _fail("non-interactive recovery requires --yes", EXIT_USAGE)
             action = "Enable" if args.enable else "Recover local password for"
             if input(f"{action} user '{target}'? [y/N]: ").strip().lower() not in ("y", "yes"):

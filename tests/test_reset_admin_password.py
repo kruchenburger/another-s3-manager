@@ -52,6 +52,17 @@ class _FakeNonTtyStdin:
         return False
 
 
+@pytest.fixture(autouse=True)
+def _fake_ttys_are_consoles(monkeypatch):
+    """The fake TTY stdins below stand in for a real console on native Windows too.
+
+    The Windows console probe itself is covered by the explicit tests at the end of this file.
+    """
+    from another_s3_manager import reset_admin_password
+
+    monkeypatch.setattr(reset_admin_password, "_windows_console", lambda stream: True)
+
+
 @pytest.mark.parametrize(
     "arguments",
     [
@@ -527,3 +538,63 @@ def test_cli_recovery_missing_target_uses_access(monkeypatch, capsys):
         main(["--enable", "missing", "--yes"])
     assert error.value.code == 1
     assert "target user does not exist" in capsys.readouterr().err
+
+
+# --- interactive-stdin rule (native Windows: NUL claims to be a TTY) ---------
+
+
+class _RaisingStdin:
+    def isatty(self) -> bool:
+        raise ValueError("I/O operation on closed file")
+
+
+@pytest.mark.parametrize(
+    "platform,stdin,console,expected",
+    [
+        ("posix", _FakeNonTtyStdin(), True, False),
+        ("posix", _FakeTtyStdin(), False, True),
+        ("nt", _FakeNonTtyStdin(), True, False),
+        ("nt", _FakeTtyStdin(), True, True),
+        ("nt", _FakeTtyStdin(), False, False),
+        ("nt", _FakeTtyStdin(), OSError("invalid handle"), False),
+        ("posix", _RaisingStdin(), True, False),
+    ],
+)
+def test_stdin_is_interactive_requires_a_console_on_windows(monkeypatch, platform, stdin, console, expected):
+    from another_s3_manager import reset_admin_password
+
+    def probe(stream):
+        if isinstance(console, Exception):
+            raise console
+        return console
+
+    monkeypatch.setattr(reset_admin_password, "_windows_console", probe)
+    monkeypatch.setattr(sys, "stdin", stdin)
+    monkeypatch.setattr(reset_admin_password.os, "name", platform)
+    assert reset_admin_password._stdin_is_interactive() is expected
+
+
+def test_nul_stdin_on_windows_never_prompts(monkeypatch, capsys):
+    from another_s3_manager import reset_admin_password
+
+    _seed_admin("OldPassword1")
+    monkeypatch.setattr(reset_admin_password, "_windows_console", lambda stream: False)
+    monkeypatch.setattr(sys, "stdin", _FakeTtyStdin())
+    monkeypatch.setattr(reset_admin_password.os, "name", "nt")
+    monkeypatch.setattr("builtins.input", lambda *a: pytest.fail("prompted without a console"))
+    monkeypatch.setattr("getpass.getpass", lambda *a: pytest.fail("prompted without a console"))
+    with pytest.raises(SystemExit) as error:
+        reset_admin_password.main([])
+    assert error.value.code == 2
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="real GetConsoleMode probe exists only on Windows")
+def test_real_windows_probe_rejects_the_nul_device(monkeypatch):
+    import os
+
+    monkeypatch.undo()  # drop the autouse stand-in: this test exercises the real probe
+    from another_s3_manager.reset_admin_password import _windows_console
+
+    with open(os.devnull) as nul:
+        assert nul.isatty() is True
+        assert _windows_console(nul) is False

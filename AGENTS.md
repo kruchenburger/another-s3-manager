@@ -41,9 +41,10 @@ from the workspace root when shared tooling is required.
 - All config publishers and callback commits use lock order role_grants_lock →
   config lock → BEGIN IMMEDIATE. No network/hash work under publication locks.
   An invalid config file is never applied, and every operation that reads config,
-  including sign-in, is refused until it is fixed. Sign-in answers 503 with the
-  reason, as do routes that let `ConfigInvalid` reach its handler; some storage
-  routes and `/mcp` report their own error status instead. Returned snapshots
+  including sign-in, is refused until it is fixed. Every web route and every `/mcp`
+  request answers 503 with the reason; an MCP tool that reads it fails with
+  `CONFIG_INVALID` and the same reason. `ConfigInvalid` is not a `ValueError`, and
+  adapter catch-alls call `config.reraise_config_invalid` first. Returned snapshots
   cannot mutate the shared cache. Partial nested saves preserve security
   settings; runtime auth fields never belong in save payloads.
 - Console recovery grammar: legacy `[PASSWORD] [--yes]` resets/recreates built-in
@@ -214,9 +215,10 @@ uv run python scripts/smoke/check-sso.py --check-compose-bindings
 Require Compose >=2.24.4 for MinIO `ports: !override`; the checker validates
 fully merged JSON in memory without printing env/secrets. If manager-supplied
 `docker/sso/.env.example` is absent, skip env-dependent checks explicitly and
-report them pending. Fixture pytest does not prove running IdPs. Only the owner
-starts the complete stand and accepts both-provider release flows; full suites,
-builds and fake-OP browser validation remain remote CI obligations.
+report them pending. Fixture pytest does not prove running IdPs. Agents may start
+the isolated SSO stand for a self-smoke when the task allows it; the owner accepts
+both-provider release flows. Full suites, builds and fake-OP browser validation
+remain remote CI obligations.
 
 ### Native development
 

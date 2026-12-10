@@ -78,6 +78,35 @@ describe("LoginPage parity additions", () => {
     },
   );
 
+  it("explains a rejected SSO client secret and keeps local sign-in", () => {
+    useAppInfoMock.mockReturnValue({
+      data: {
+        app_name: "ASM",
+        auth: {
+          oidc_enabled: true,
+          oidc_available: true,
+          oidc_display_name: "Company SSO",
+          local_login: "all",
+        },
+      },
+    });
+    render(
+      <MantineProvider>
+        <MemoryRouter
+          initialEntries={["/login?sso_error=OIDC_CLIENT_REJECTED"]}
+        >
+          <LoginPage />
+        </MemoryRouter>
+      </MantineProvider>,
+    );
+    expect(
+      screen.getByText(
+        "Single sign-on is misconfigured. Ask your administrator to check the SSO client secret.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText("Username")).toBeInTheDocument();
+  });
+
   it("does not expose a local form before effective policy arrives", () => {
     renderLogin();
     expect(screen.queryByLabelText("Username")).not.toBeInTheDocument();

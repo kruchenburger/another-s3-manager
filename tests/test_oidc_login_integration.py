@@ -390,3 +390,50 @@ def test_unreadable_secret_file_fails_startup(live_op):
     live_op.secret_file.unlink()
     with pytest.raises(ValueError, match="Cannot read OIDC client secret file"):
         access.oidc_startup(config.load_config())
+
+
+@pytest.mark.parametrize(
+    "status,body,code",
+    [
+        (401, b'{"error":"invalid_client"}', "OIDC_CLIENT_REJECTED"),
+        (400, b'{"error":"invalid_client","error_description":"secret mismatch"}', "OIDC_CLIENT_REJECTED"),
+        (401, b"not json", "OIDC_CLIENT_REJECTED"),
+        (500, b'{"error":"invalid_client"}', "OIDC_CLIENT_REJECTED"),
+        (500, b'{"error":"server_error"}', "idp_unavailable"),
+        (400, b'{"error":"invalid_grant"}', "idp_unavailable"),
+        (400, b"[]", "idp_unavailable"),
+    ],
+)
+def test_token_endpoint_rejecting_the_client_is_reported_as_misconfiguration(oidc, caplog, status, body, code):
+    from another_s3_manager.access.oidc import discovery
+
+    query, cookies = begin(oidc)
+
+    def token_refused(request):
+        if request.url.path == "/token":
+            return httpx.Response(status, content=body, headers={"content-type": "application/json"})
+        return oidc.handle(request)
+
+    discovery._discovery.outbound.transport = httpx.MockTransport(token_refused)
+    caplog.set_level("INFO")
+    result = asyncio.run(access.complete_oidc_login(query, cookies))
+
+    assert result.code == code and result.session is None
+    assert result.redirect == "/login?sso_error=" + code
+    rejected = "OIDC outcome=refused category=client_rejected hint=check OIDC_CLIENT_SECRET or OIDC_CLIENT_SECRET_FILE"
+    assert (rejected in caplog.text) is (code == "OIDC_CLIENT_REJECTED")
+    assert query["code"] not in caplog.text
+    assert "secret mismatch" not in caplog.text
+
+
+def test_discovery_failure_with_invalid_client_keeps_the_outage_answer(oidc):
+    from another_s3_manager.access.oidc import discovery
+
+    query, cookies = begin(oidc)
+    discovery._discovery.snapshot = None
+
+    def refuse_everything(request):
+        return httpx.Response(401, content=b'{"error":"invalid_client"}')
+
+    discovery._discovery.outbound.transport = httpx.MockTransport(refuse_everything)
+    assert asyncio.run(access.complete_oidc_login(query, cookies)).code == "idp_unavailable"

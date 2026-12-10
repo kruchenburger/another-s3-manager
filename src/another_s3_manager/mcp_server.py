@@ -140,6 +140,15 @@ class McpError(Exception):
         return " ".join([f"{self.code}: {message}", *suffix])
 
 
+def _unexpected_tool_error(tool: str, error: Exception) -> McpError:
+    """Translate a tool's catch-all once: an invalid config is CONFIG_INVALID, anything else INTERNAL_ERROR."""
+    if isinstance(error, _config_module.ConfigInvalid):
+        logger.warning("mcp.%s.config_invalid", tool)
+        return McpError("CONFIG_INVALID", error.public_message())
+    logger.exception("mcp.%s.error", tool)
+    return McpError("INTERNAL_ERROR", "Internal server error")
+
+
 # ---------------------------------------------------------------------------
 # Write-gate
 # ---------------------------------------------------------------------------
@@ -620,10 +629,10 @@ async def list_roles() -> dict:
         error_code = "S3_OPERATION_ERROR"
         logger.warning("mcp.list_roles.s3_operation_error", extra={"boto_code": e.code})
         raise McpError("S3_OPERATION_ERROR", str(e), {"boto_code": e.code})
-    except Exception:
-        error_code = "INTERNAL_ERROR"
-        logger.exception("mcp.list_roles.error")
-        raise McpError("INTERNAL_ERROR", "Internal server error")
+    except Exception as error:
+        unexpected = _unexpected_tool_error("list_roles", error)
+        error_code = unexpected.code
+        raise unexpected
     finally:
         mcp_tool_calls_total.labels(tool="list_roles", error_code=error_code).inc()
         mcp_tool_duration_seconds.labels(tool="list_roles").observe(time.perf_counter() - start)
@@ -680,10 +689,10 @@ async def list_buckets(role: RoleParam) -> dict:
         error_code = "S3_OPERATION_ERROR"
         logger.warning("mcp.list_buckets.s3_operation_error", extra={"boto_code": e.code})
         raise McpError("S3_OPERATION_ERROR", str(e), {"boto_code": e.code})
-    except Exception:
-        error_code = "INTERNAL_ERROR"
-        logger.exception("mcp.list_buckets.error")
-        raise McpError("INTERNAL_ERROR", "Internal server error")
+    except Exception as error:
+        unexpected = _unexpected_tool_error("list_buckets", error)
+        error_code = unexpected.code
+        raise unexpected
     finally:
         mcp_tool_calls_total.labels(tool="list_buckets", error_code=error_code).inc()
         mcp_tool_duration_seconds.labels(tool="list_buckets").observe(time.perf_counter() - start)
@@ -915,10 +924,10 @@ async def list_files(
         error_code = "S3_OPERATION_ERROR"
         logger.warning("mcp.list_files.s3_operation_error", extra={"boto_code": e.code})
         raise McpError("S3_OPERATION_ERROR", str(e), {"boto_code": e.code})
-    except Exception:
-        error_code = "INTERNAL_ERROR"
-        logger.exception("mcp.list_files.error")
-        raise McpError("INTERNAL_ERROR", "Internal server error")
+    except Exception as error:
+        unexpected = _unexpected_tool_error("list_files", error)
+        error_code = unexpected.code
+        raise unexpected
     finally:
         mcp_tool_calls_total.labels(tool="list_files", error_code=error_code).inc()
         mcp_tool_duration_seconds.labels(tool="list_files").observe(time.perf_counter() - start)
@@ -1030,10 +1039,10 @@ async def bucket_summary(
         error_code = "S3_OPERATION_ERROR"
         logger.warning("mcp.bucket_summary.s3_operation_error", extra={"boto_code": e.code})
         raise McpError("S3_OPERATION_ERROR", str(e), {"boto_code": e.code})
-    except Exception:
-        error_code = "INTERNAL_ERROR"
-        logger.exception("mcp.bucket_summary.error")
-        raise McpError("INTERNAL_ERROR", "Internal server error")
+    except Exception as error:
+        unexpected = _unexpected_tool_error("bucket_summary", error)
+        error_code = unexpected.code
+        raise unexpected
     finally:
         mcp_tool_calls_total.labels(tool="bucket_summary", error_code=error_code).inc()
         mcp_tool_duration_seconds.labels(tool="bucket_summary").observe(time.perf_counter() - start)
@@ -1187,10 +1196,10 @@ async def upload_file(
         error_code = "S3_OPERATION_ERROR"
         logger.warning("mcp.upload_file.s3_operation_error", extra={"boto_code": e.code})
         raise McpError("S3_OPERATION_ERROR", str(e), {"boto_code": e.code})
-    except Exception:
-        error_code = "INTERNAL_ERROR"
-        logger.exception("mcp.upload_file.error")
-        raise McpError("INTERNAL_ERROR", "Internal server error")
+    except Exception as error:
+        unexpected = _unexpected_tool_error("upload_file", error)
+        error_code = unexpected.code
+        raise unexpected
     finally:
         mcp_tool_calls_total.labels(tool="upload_file", error_code=error_code).inc()
         mcp_tool_duration_seconds.labels(tool="upload_file").observe(time.perf_counter() - start)
@@ -1261,10 +1270,10 @@ async def delete_file(
         error_code = mapped.code
         logger.warning("mcp.delete_file.s3_operation_error", extra={"boto_code": e.code})
         raise mapped from None
-    except Exception:
-        error_code = "INTERNAL_ERROR"
-        logger.exception("mcp.delete_file.error")
-        raise McpError("INTERNAL_ERROR", "Internal server error")
+    except Exception as error:
+        unexpected = _unexpected_tool_error("delete_file", error)
+        error_code = unexpected.code
+        raise unexpected
     finally:
         mcp_tool_calls_total.labels(tool="delete_file", error_code=error_code).inc()
         mcp_tool_duration_seconds.labels(tool="delete_file").observe(time.perf_counter() - start)
@@ -1462,10 +1471,10 @@ async def read_file(
         error_code = "S3_OPERATION_ERROR"
         logger.warning("mcp.read_file.s3_operation_error", extra={"boto_code": e.code})
         raise McpError("S3_OPERATION_ERROR", str(e), {"boto_code": e.code})
-    except Exception:
-        error_code = "INTERNAL_ERROR"
-        logger.exception("mcp.read_file.error")
-        raise McpError("INTERNAL_ERROR", "Internal server error")
+    except Exception as error:
+        unexpected = _unexpected_tool_error("read_file", error)
+        error_code = unexpected.code
+        raise unexpected
     finally:
         mcp_tool_calls_total.labels(tool="read_file", error_code=error_code).inc()
         mcp_tool_duration_seconds.labels(tool="read_file").observe(time.perf_counter() - start_t)
@@ -1630,10 +1639,10 @@ async def copy_object(
         error_code = "S3_OPERATION_ERROR"
         logger.warning("mcp.copy_object.s3_operation_error", extra={"boto_code": e.code})
         raise McpError("S3_OPERATION_ERROR", str(e), {"boto_code": e.code})
-    except Exception:
-        error_code = "INTERNAL_ERROR"
-        logger.exception("mcp.copy_object.error")
-        raise McpError("INTERNAL_ERROR", "Internal server error")
+    except Exception as error:
+        unexpected = _unexpected_tool_error("copy_object", error)
+        error_code = unexpected.code
+        raise unexpected
     finally:
         mcp_tool_calls_total.labels(tool="copy_object", error_code=error_code).inc()
         mcp_tool_duration_seconds.labels(tool="copy_object").observe(time.perf_counter() - start)
@@ -1700,10 +1709,10 @@ async def get_object_metadata(
         error_code = "S3_OPERATION_ERROR"
         logger.warning("mcp.get_object_metadata.s3_operation_error", extra={"boto_code": e.code})
         raise McpError("S3_OPERATION_ERROR", str(e), {"boto_code": e.code})
-    except Exception:
-        error_code = "INTERNAL_ERROR"
-        logger.exception("mcp.get_object_metadata.error")
-        raise McpError("INTERNAL_ERROR", "Internal server error")
+    except Exception as error:
+        unexpected = _unexpected_tool_error("get_object_metadata", error)
+        error_code = unexpected.code
+        raise unexpected
     finally:
         mcp_tool_calls_total.labels(tool="get_object_metadata", error_code=error_code).inc()
         mcp_tool_duration_seconds.labels(tool="get_object_metadata").observe(time.perf_counter() - start)
@@ -1789,10 +1798,10 @@ async def presigned_url(
         error_code = "S3_OPERATION_ERROR"
         logger.warning("mcp.presigned_url.s3_operation_error", extra={"boto_code": e.code})
         raise McpError("S3_OPERATION_ERROR", str(e), {"boto_code": e.code})
-    except Exception:
-        error_code = "INTERNAL_ERROR"
-        logger.exception("mcp.presigned_url.error")
-        raise McpError("INTERNAL_ERROR", "Internal server error")
+    except Exception as error:
+        unexpected = _unexpected_tool_error("presigned_url", error)
+        error_code = unexpected.code
+        raise unexpected
     finally:
         mcp_tool_calls_total.labels(tool="presigned_url", error_code=error_code).inc()
         mcp_tool_duration_seconds.labels(tool="presigned_url").observe(time.perf_counter() - start)

@@ -18,8 +18,23 @@ from another_s3_manager.constants import CONFIG_FILE
 logger = logging.getLogger(__name__)
 
 
-class ConfigInvalid(ValueError):
-    """The config file was refused on (re)load; it is never applied and every read raises until it is fixed."""
+class ConfigInvalid(Exception):
+    """The config file was refused on (re)load; it is never applied and every read raises until it is fixed.
+
+    Deliberately NOT a ValueError: adapters translate ValueError into 400 / tool
+    errors, and an invalid config must never be mistaken for a bad request. Web
+    answers 503 and MCP tools CONFIG_INVALID, both with `public_message()`.
+    """
+
+    def public_message(self) -> str:
+        """The one operator-facing reason, shared by every adapter."""
+        return f"config.json is invalid and was not applied; fix the file: {self}"
+
+
+def reraise_config_invalid(error: BaseException) -> None:
+    """First line of every adapter catch-all: an invalid config is never folded into a generic error."""
+    if isinstance(error, ConfigInvalid):
+        raise error
 
 
 # Global cache for configuration

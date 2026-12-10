@@ -254,6 +254,14 @@ or production schema downgrade. Recovery is a **forward-fix**, or restoration
 of a consistent **pre-release backup including config**, explicitly losing
 subsequent changes. Older code cannot enforce new controls even if it starts.
 
+### Troubleshooting
+
+- "Single sign-on is misconfigured. Ask your administrator to check the SSO client
+  secret." means the IdP token endpoint rejected ASM's client credentials
+  (`invalid_client` or HTTP 401), usually a secret rotated only at the IdP: update
+  `OIDC_CLIENT_SECRET` or `OIDC_CLIENT_SECRET_FILE`. The log shows
+  `category=client_rejected`; local sign-in stays available per policy.
+
 ## Authentik
 
 1. Use an isolated instance/tenant (brand). Create an OAuth2/OpenID Provider and

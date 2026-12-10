@@ -55,6 +55,24 @@ class OidcUnavailable(Exception):
     """Sanitized upstream failure; never carries response bodies or credentials."""
 
 
+class UpstreamStatus(OidcUnavailable):
+    """A non-200 answer: only its HTTP status and whether the OAuth error is `invalid_client`."""
+
+    def __init__(self, status_code, invalid_client):
+        super().__init__("upstream_status")
+        self.status_code = status_code
+        self.invalid_client = invalid_client
+
+
+def _is_invalid_client(data):
+    """Read only the OAuth `error` field of an already size-capped body; anything unparsable is False."""
+    try:
+        body = json.loads(data)
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(body, dict) and body.get("error") == "invalid_client"
+
+
 def normalized_ip(value):
     address = ipaddress.ip_address(value.split("%", 1)[0])
     return address.ipv4_mapped if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped else address
@@ -217,7 +235,7 @@ class Outbound:
                             raise OidcUnavailable("response_limit")
                         data.extend(chunk)
                     if response.status_code != 200:
-                        raise OidcUnavailable("upstream_status")
+                        raise UpstreamStatus(response.status_code, _is_invalid_client(data))
                     result = json.loads(data)
                     if not isinstance(result, dict):
                         raise OidcUnavailable("invalid_json")
