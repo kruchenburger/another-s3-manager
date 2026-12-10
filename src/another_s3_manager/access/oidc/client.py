@@ -11,7 +11,7 @@ from authlib.jose.errors import BadSignatureError, JoseError
 from authlib.oidc.core import CodeIDToken
 from joserfc.errors import JoseError as ClaimsError
 
-from .discovery import OidcUnavailable
+from .discovery import OidcUnavailable, UpstreamStatus
 
 ALGORITHMS = frozenset({"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512"})
 
@@ -22,6 +22,10 @@ class InvalidIdToken(Exception):
 
 class UntrustedSigningKey(InvalidIdToken):
     pass
+
+
+class OidcClientRejected(OidcUnavailable):
+    """The token endpoint refused ASM's client credentials (rotated or wrong client secret)."""
 
 
 def validate_id_token(token, snapshot, settings, nonce):
@@ -106,7 +110,13 @@ def exchange_code(discovery, snapshot, settings, code, transaction, client_secre
         auth = (quote_plus(settings.client_id), quote_plus(client_secret))
     else:
         data["client_id"] = settings.client_id
-    response = discovery.outbound.json("POST", snapshot.metadata["token_endpoint"], data=data, auth=auth)
+    try:
+        response = discovery.outbound.json("POST", snapshot.metadata["token_endpoint"], data=data, auth=auth)
+    except UpstreamStatus as error:
+        # Token exchange only: discovery/JWKS failures keep their generic outage answer.
+        if error.invalid_client or error.status_code == 401:
+            raise OidcClientRejected("client_rejected") from None
+        raise
     token = response.get("id_token")
     try:
         return validate_id_token(token, snapshot, settings, transaction["nonce"])

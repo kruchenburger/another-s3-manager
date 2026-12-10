@@ -45,6 +45,8 @@ const SSO_ERRORS: Record<string, string> = {
   access_denied:
     "Your identity provider declined this sign-in. Start again if this was unexpected.",
   login_required: "Your identity provider requires a new sign-in. Try again.",
+  OIDC_CLIENT_REJECTED:
+    "Single sign-on is misconfigured. Ask your administrator to check the SSO client secret.",
 };
 
 export function LoginPage() {

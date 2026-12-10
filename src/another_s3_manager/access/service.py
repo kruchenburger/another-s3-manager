@@ -495,7 +495,7 @@ def _complete_oidc_login(query, cookies):
     from another_s3_manager.config import load_config, security_snapshot
     from another_s3_manager.metrics import auth_logins_total
 
-    from .oidc.client import InvalidIdToken, exchange_code
+    from .oidc.client import InvalidIdToken, OidcClientRejected, exchange_code
     from .oidc.discovery import OidcUnavailable, discovery_for
     from .oidc.identities import commit_login, login_snapshot
     from .oidc.settings import oidc_settings
@@ -504,15 +504,19 @@ def _complete_oidc_login(query, cookies):
     tx, operations = consume_transaction(query, cookies)
     sub_hash, matched_rules = "unknown", 0
 
-    def refusal(code, category):
+    def refusal(code, category, hint=None):
         auth_logins_total.labels(method="oidc", result=category).inc()
-        logger.info(
-            "OIDC outcome=refused category=%s sub_hash=%s issuer_host=%s matched_rules=%s",
-            category,
-            sub_hash,
-            urlsplit(settings.issuer).hostname,
-            matched_rules,
-        )
+        if hint:
+            # An operator problem, not a user one: one warning naming what to check.
+            logger.warning("OIDC outcome=refused category=%s hint=%s", category, hint)
+        else:
+            logger.info(
+                "OIDC outcome=refused category=%s sub_hash=%s issuer_host=%s matched_rules=%s",
+                category,
+                sub_hash,
+                urlsplit(settings.issuer).hostname,
+                matched_rules,
+            )
         return OidcCompletion("/login?sso_error=" + code, operations, code=code)
 
     settings = oidc_settings(load_config())
@@ -533,6 +537,10 @@ def _complete_oidc_login(query, cookies):
     try:
         discovery = discovery_for(settings)
         claims = exchange_code(discovery, discovery.current(), settings, code, tx, secret)
+    except OidcClientRejected:
+        return refusal(
+            "OIDC_CLIENT_REJECTED", "client_rejected", hint="check OIDC_CLIENT_SECRET or OIDC_CLIENT_SECRET_FILE"
+        )
     except OidcUnavailable:
         return refusal("idp_unavailable", "idp_unavailable")
     except InvalidIdToken:
