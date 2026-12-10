@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- An invalid `config.json` now answers 503 with the reason on every web route,
+  including bucket listing, upload, download, presigned links, moves and job
+  status, and on every `/mcp` request; an MCP tool that reads it fails with
+  `CONFIG_INVALID` and the same reason. Before, some routes answered 400 or a
+  generic 500.
+- A client secret rotated only at the identity provider no longer shows
+  «Your identity provider is unavailable»: the sign-in page now says single
+  sign-on is misconfigured, and the log names `OIDC_CLIENT_SECRET` /
+  `OIDC_CLIENT_SECRET_FILE` (category `client_rejected`).
+- `reset_admin_password` on native Windows no longer treats `< NUL` as a
+  terminal; without a console it refuses to prompt and asks for `--yes` and a
+  password argument instead.
+
 ## [1.3.2] - 2026-12-09
 
 ### Added

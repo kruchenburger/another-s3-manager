@@ -215,9 +215,10 @@ uv run python scripts/smoke/check-sso.py --check-compose-bindings
 Require Compose >=2.24.4 for MinIO `ports: !override`; the checker validates
 fully merged JSON in memory without printing env/secrets. If manager-supplied
 `docker/sso/.env.example` is absent, skip env-dependent checks explicitly and
-report them pending. Fixture pytest does not prove running IdPs. Only the owner
-starts the complete stand and accepts both-provider release flows; full suites,
-builds and fake-OP browser validation remain remote CI obligations.
+report them pending. Fixture pytest does not prove running IdPs. Agents may start
+the isolated SSO stand for a self-smoke when the task allows it; the owner accepts
+both-provider release flows. Full suites, builds and fake-OP browser validation
+remain remote CI obligations.
 
 ### Native development
 
