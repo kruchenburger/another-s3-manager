@@ -48,6 +48,7 @@ plugins:
 markdown_extensions:
   - admonition
   - tables
+  - footnotes
   - toc:
       permalink: true
   - pymdownx.superfences

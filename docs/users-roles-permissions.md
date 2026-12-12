@@ -5,55 +5,48 @@ description: "Assign storage roles to users, understand what admins can do and c
 
 # Users, roles and permissions
 
-A user signs in to ASM. A [role](providers.md) tells ASM how to connect
-to storage. Granting a role lets a user operate through that connection
-subject to both ASM rules and the storage policy.
+A user signs in. A [role](providers.md) is a storage connection. A grant lets
+the user work through that connection, within the storage policy.
 
-## Give someone access to one bucket
+## Give someone one bucket
 
-1. In **Admin Console → Roles**, create a connection and set
-   `allowed_buckets` to the single bucket name, for example `["reports"]`.
-2. In **Admin Console → Users**, grant that role to a non-admin account.
-   Check its other roles for overlapping access.
-3. Sign in as that user and verify the bucket list. An admin account
-   automatically gets every configured role.
+1. **Admin Console → Roles**: create a role with `allowed_buckets` set to
+   that bucket, for example `["reports"]`.
+2. **Admin Console → Users**: grant the role to a non-admin user.
+3. Sign in as that user and check the bucket list.
 
-An empty or omitted `allowed_buckets` removes the bucket restriction.
-ASM has no prefix rules or per-user upload and delete permissions.
-For different access levels to the same bucket, use separate roles with
-different storage credentials.
+- Admins get every role.
+- An empty or omitted `allowed_buckets` means all buckets.
+- There are no prefix rules and no per-user upload or delete switches. For
+  different access to one bucket, use two roles with different credentials.
 
 ## Switching off deletion
 
-| Setting                                                                            | Who it affects                             |
-| ---------------------------------------------------------------------------------- | ------------------------------------------ |
-| `DISABLE_DELETION=true` in the environment or `"disable_deletion": true` in config | Everyone on this instance                  |
-| `"allow_delete": false` on a role                                                  | Everyone using that role, including admins |
+| Setting                                                       | Affects                                    |
+| ------------------------------------------------------------- | ------------------------------------------ |
+| `DISABLE_DELETION=true` (env) or `"disable_deletion": true` (config) | Everyone on the instance            |
+| `"allow_delete": false` on a role                             | Everyone using that role, admins included  |
 
-Either instance setting blocks deletion even if a role allows it. Omitting
-`allow_delete` permits deletion at the role level. A non-boolean value
-denies it, including the string `"true"`.
-
-These checks cover file and folder deletion, [moves and cleanup](folders-and-move.md),
-and MCP `delete_file` and `copy_object` with `delete_source=true`.
-ASM checks access again before destructive storage requests, including retries.
-A change during a job can stop later requests. It cannot undo completed ones.
+- Either setting is enough to block deletion.
+- `allow_delete` omitted means allowed. Any non-boolean value, even `"true"`,
+  means denied.
+- Covered: file and folder deletion, [moves and cleanup](folders-and-move.md),
+  MCP `delete_file` and `copy_object` with `delete_source=true`.
+- ASM rechecks before every destructive request. A change stops the rest of
+  a running job but does not undo what is done.
 
 <!-- prettier-ignore -->
 !!! warning "Blocking deletion still permits overwrites"
-    Uploading or copying to an existing key can replace its contents.
-    For read-only access, use [storage credentials with read permissions only](providers.md#aws-iam-policy-for-browsing-and-downloading).
+    An upload or copy to an existing key replaces it. For read-only access,
+    use [read-only storage credentials](providers.md#aws-iam-policy-for-browsing-and-downloading).
 
-## Change or withdraw access
+## Withdraw access
 
-- **Disable** blocks sign-in and invalidates web sessions. Enabling the
-  account again can restore unrevoked MCP tokens. Revoke tokens individually
-  if they should remain unusable.
-- **Change a local password** to invalidate existing web sessions.
-  Signing out only clears the browser cookie.
-- **Remove a role grant** to withdraw access through that role. Treat
-  previously issued download links as usable until they expire.
+| Action                  | Effect                                                                                   |
+| ----------------------- | ---------------------------------------------------------------------------------------- |
+| Disable the account     | Blocks sign-in and ends web sessions. Enabling restores unrevoked MCP tokens: revoke them to keep them dead. |
+| Change a local password | Ends web sessions. Signing out only clears the browser cookie.                           |
+| Remove a role grant     | Ends access through that role. Download links already issued work until they expire.     |
+| Delete the account      | An [OIDC](sso.md) login can create it again. Disable it to prevent that.                |
 
-For accounts provisioned at sign-in, review [OIDC mapping and account recovery](sso.md).
-Deleting an account can allow it to be created again at the next eligible
-login. Disable it to prevent that. See also [MCP token restrictions](mcp.md).
+See also [MCP tokens](mcp.md).
