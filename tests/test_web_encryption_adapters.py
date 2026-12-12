@@ -93,7 +93,17 @@ def test_export_keeps_file_role_kms_key_id_and_has_no_customer_key(app_client, m
 def test_startup_logs_encryption_without_values(monkeypatch, tmp_path, main_log):
     main = _fresh_main(monkeypatch, tmp_path)
     monkeypatch.setenv("ASM_SSE_KEY_DEFAULT", KEY)
-    write_roles(SSE_C_ROLE, KMS_ROLE, {"name": "s3", "type": "default", "sse_type": "SSE-S3"})
+    billing = {
+        "name": "billing",
+        "type": "s3_compatible",
+        "access_key_id": "AK",
+        "secret_access_key": "billing-secret",
+        "endpoint_url": "https://s3.example.com:9000/",
+        "sse_type": "SSE-C",
+        "sse_customer_key_env": "ASM_SSE_KEY_BILLING",
+    }
+    monkeypatch.setenv("ASM_SSE_KEY_BILLING", KEY)
+    write_roles(SSE_C_ROLE, KMS_ROLE, {"name": "s3", "type": "default", "sse_type": "SSE-S3"}, billing)
     for key, value in {
         "S3_1_NAME": "envkms",
         "S3_1_ACCESS_KEY_ID": "AK",
@@ -105,10 +115,14 @@ def test_startup_logs_encryption_without_values(monkeypatch, tmp_path, main_log)
         main.run_startup_tasks()
     lines = [r.getMessage() for r in main_log.records if "server-side encryption" in r.getMessage()]
     assert lines == [
-        "role envkms: server-side encryption SSE-KMS (default key)",
-        "role Default: server-side encryption SSE-C (key from ASM_SSE_KEY_DEFAULT)",
-        "role kms: server-side encryption SSE-KMS (key ID set)",
-        "role s3: server-side encryption SSE-S3",
+        "role 'envkms': server-side encryption SSE-KMS (default key)",
+        "role 'Default': server-side encryption SSE-C, type default, key from ASM_SSE_KEY_DEFAULT, "
+        "endpoint AWS default",
+        "role 'kms': server-side encryption SSE-KMS (key ID set)",
+        "role 's3': server-side encryption SSE-S3",
+        # The operator checks where the key goes before setting the variable.
+        "role 'billing': server-side encryption SSE-C, type s3_compatible, key from ASM_SSE_KEY_BILLING, "
+        "endpoint s3.example.com",
     ]
     assert KMS_ID not in main_log.text and KEY not in main_log.text
 

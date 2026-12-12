@@ -192,6 +192,14 @@ def test_sse_c_over_https_accepted(fields):
     assert storage.encryption_from_role(base, KEY).mode == "SSE-C"
 
 
+@pytest.mark.parametrize("value", [None, True, False, "1", "true", " yes ", "on", "0", "no", "", 0, 1, "off"])
+@pytest.mark.parametrize("default", [True, False])
+def test_parse_client_bool_matches_the_s3_client(value, default):
+    from another_s3_manager.s3_client import _parse_bool
+
+    assert storage.parse_client_bool(value, default) is _parse_bool(value, default)
+
+
 @pytest.mark.parametrize("value", [None, True, False, "1", "true", "TRUE", " yes ", "on", "0", "false", "no", "", 0, 1])
 def test_use_ssl_reading_matches_the_s3_client(value):
     """The HTTPS rule reads use_ssl exactly as s3_client builds the connection (parity guard)."""

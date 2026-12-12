@@ -366,7 +366,7 @@ def _log_role_encryption() -> None:
     for role in roles:
         summary = config_module.role_encryption_summary(role)
         if summary is not None:
-            logger.info("role %s: server-side encryption %s", role.get("name"), summary)
+            logger.info("role '%s': server-side encryption %s", role.get("name"), summary)
     # Fail closed per role: the instance starts, that role refuses its S3 requests.
     for name, variable in config_module.missing_sse_keys(roles):
         logger.warning(

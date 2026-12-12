@@ -11,6 +11,7 @@ import { useEffect, useState } from "react";
 import { useForm } from "@mantine/form";
 import { notifications } from "@mantine/notifications";
 import {
+  managedRoleEdit,
   roleAllowsDelete,
   sseKeyEnvError,
   stripIrrelevantFields,
@@ -249,7 +250,12 @@ export function RoleDrawer({
   };
 
   const onEditFormSubmit = form.onSubmit((values) => {
-    onSubmit(stripIrrelevantFields(values), {
+    // A role whose SSE-C key is in the environment goes back as received, plus the three
+    // editable fields; the parent's stripIrrelevantFields passes it through unchanged.
+    const role = initialRole?.sse_key_from_env
+      ? managedRoleEdit(initialRole, values)
+      : stripIrrelevantFields(values);
+    onSubmit(role, {
       mode: "edit",
       previousName: initialRole?.name,
     });

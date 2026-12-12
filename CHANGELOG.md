@@ -26,6 +26,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The Roles page marks it "key from environment" and locks its connection fields. Choosing
   SSE-C before the variable exists saves; the role refuses requests until the key is set
   and ASM restarts.
+- Startup logs one line per SSE-C role with its type, key variable and endpoint host; check
+  that endpoint before setting the role's key variable. Editing the description, buckets or
+  delete switch of an operator-managed role sends its connection settings back unchanged,
+  and saves no longer drop a stored `region` of default and assume-role roles.
 - A missing SSE-C key never stops ASM: startup logs one WARNING naming the role and the
   variable, and that role alone refuses its S3 requests (`SSE_TYPE=SSE-C` without `SSE_KEY`
   included).

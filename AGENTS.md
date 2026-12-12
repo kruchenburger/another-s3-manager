@@ -168,7 +168,11 @@ call it and translate its error.
   A-Z/0-9 and two SSE-C roles on one variable are refused). A file role whose variable is set
   is operator-managed: `config.check_sse_managed_roles` refuses web saves that create it or
   change anything but description, buckets and `allow_delete` (422; load is unaffected), and
-  `GET /api/config` marks it `sse_key_from_env`. A missing key never stops the instance: save,
+  `GET /api/config` marks it `sse_key_from_env`; the SPA sends such a role back exactly as
+  received plus the three editable fields (`managedRoleEdit`). Connection flags compare as the
+  client reads them (`storage.parse_client_bool`). Startup logs one INFO line per SSE-C role
+  with its type, key variable and endpoint host: before setting `ASM_SSE_KEY_<ROLE>`, check
+  that role's endpoint in config.json — a role created in the UI may point anywhere. A missing key never stops the instance: save,
   reload and startup accept it (startup logs one WARNING per role, `config.missing_sse_keys`)
   and that role alone refuses its S3 requests. Unsafe or malformed setups (HTTP, certificate
   checks off, wrong key length, collisions, invalid values) stop startup

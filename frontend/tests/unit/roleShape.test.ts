@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  managedRoleEdit,
   roleAllowsDelete,
   sseKeyEnvError,
   sseKeyEnvFor,
@@ -113,5 +114,60 @@ describe("sseKeyEnvError (mirrors config.check_roles_encryption)", () => {
 
   it("ignores roles that don't use SSE-C", () => {
     expect(sseKeyEnvError("a_b", [{ name: "a-b", sse_type: "SSE-S3" }])).toBeNull();
+  });
+});
+
+describe("region on default and assume_role roles", () => {
+  it.each([
+    [{ name: "d", type: "default", region: "eu-west-1" }],
+    [{ name: "a", type: "assume_role", role_arn: "arn:aws:iam::123456789012:role/R", region: "eu-west-1" }],
+  ])("keeps a stored region (%j)", (role) => {
+    expect(stripIrrelevantFields(role as AppRole).region).toBe("eu-west-1");
+  });
+
+  it("adds no empty region", () => {
+    expect(stripIrrelevantFields({ name: "d", type: "default", region: "" } as AppRole)).not.toHaveProperty(
+      "region",
+    );
+  });
+});
+
+describe("operator-managed SSE-C role edits", () => {
+  const received = {
+    name: "vault",
+    type: "s3_compatible",
+    access_key_id: "AK",
+    endpoint_url: "https://minio:9000",
+    region: "us-east-1",
+    path_style: true,
+    account_id: "123",
+    sse_type: "SSE-C",
+    sse_customer_key_env: "ASM_SSE_KEY_VAULT",
+    description: "old",
+    allowed_buckets: ["a"],
+    allow_delete: true,
+    sse_key_from_env: true,
+  } as unknown as AppRole;
+
+  it("sends connection fields exactly as received, with only the editable ones changed", () => {
+    // What the form holds: defaults filled in, secret blank, connection untouched.
+    const values = {
+      ...received,
+      use_ssl: true,
+      verify_ssl: true,
+      addressing_style: "auto",
+      secret_access_key: "",
+      description: "new",
+      allowed_buckets: ["a", "b"],
+      allow_delete: false,
+    } as AppRole;
+    const out = stripIrrelevantFields(managedRoleEdit(received, values));
+    const { sse_key_from_env: _marker, ...expected } = received as AppRole & Record<string, unknown>;
+    expect(out).toEqual({
+      ...expected,
+      description: "new",
+      allowed_buckets: ["a", "b"],
+      allow_delete: false,
+    });
   });
 });

@@ -62,7 +62,42 @@ export function sseKeyEnvError(
  * into a default role's JSON. Not a security leak (the file already holds
  * secrets) but config pollution that confuses ops and review.
  */
+/**
+ * Edit of a role whose SSE-C key is set in the environment: only description, buckets
+ * and the delete switch change; every other field goes back exactly as GET returned it
+ * (the server refuses any connection change, including a default the form filled in).
+ * Keeps the `sse_key_from_env` marker so stripIrrelevantFields passes it through.
+ */
+export function managedRoleEdit(initial: AppRole, values: AppRole): AppRole {
+  return {
+    ...initial,
+    description: values.description,
+    allowed_buckets: values.allowed_buckets,
+    allow_delete: values.allow_delete,
+  };
+}
+
+function managedRolePayload(role: AppRole): AppRole {
+  const {
+    sse_key_from_env: _fromEnv,
+    sse_kms_key_id_set: _kmsSet,
+    sse_kms_key_id_clear: _kmsClear,
+    managed_by_env: _byEnv,
+    ...payload
+  } = role;
+  // GET never returns secrets; leaving them out keeps the stored ones.
+  if (!payload.secret_access_key) delete payload.secret_access_key;
+  if (!payload.sse_kms_key_id) delete payload.sse_kms_key_id;
+  return payload;
+}
+
+// The form has no region input for these types: pass a stored one through, add none.
+function keptRegion(role: AppRole): Partial<AppRole> {
+  return role.region ? { region: role.region } : {};
+}
+
 export function stripIrrelevantFields(role: AppRole): AppRole {
+  if (role.sse_key_from_env) return managedRolePayload(role);
   const base: AppRole = {
     name: role.name,
     type: role.type,
@@ -73,11 +108,12 @@ export function stripIrrelevantFields(role: AppRole): AppRole {
   };
   switch (role.type) {
     case "default":
-      return base;
+      // region feeds the client's region_name; dropping it silently erased it on every save.
+      return { ...base, ...keptRegion(role) };
     case "profile":
       return { ...base, profile_name: role.profile_name };
     case "assume_role":
-      return { ...base, role_arn: role.role_arn };
+      return { ...base, role_arn: role.role_arn, ...keptRegion(role) };
     case "credentials":
       return {
         ...base,

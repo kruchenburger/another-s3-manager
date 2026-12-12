@@ -13,6 +13,7 @@ from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, Optional
+from urllib.parse import urlparse
 
 from another_s3_manager import access, accounts, storage
 from another_s3_manager.constants import (
@@ -575,18 +576,22 @@ def sse_key_from_env(role: Dict[str, Any]) -> bool:
 # Fields a web admin may still change on an operator-managed SSE-C role; everything else
 # decides where the key goes (endpoint, TLS, identity, credentials, encryption).
 _SSE_MANAGED_EDITABLE_FIELDS = frozenset({"description", "allowed_buckets", "allow_delete"})
-# Missing equals the client default for these (s3_client reads them with default True / auto).
-_CONNECTION_DEFAULTS = {"use_ssl": True, "verify_ssl": True, "addressing_style": "auto"}
+# Flags compared as the S3 client reads them (storage.parse_client_bool), with its defaults:
+# `verify_ssl: ""` is false to the client, so it differs from a missing (true) flag.
+_CONNECTION_FLAG_DEFAULTS = {"use_ssl": True, "verify_ssl": True, "path_style": False, "use_path_style": False}
 
 
 def _connection_fields(role: Dict[str, Any]) -> Dict[str, Any]:
-    fields = {}
+    fields: Dict[str, Any] = {}
     for key, value in role.items():
-        if key in _SSE_MANAGED_EDITABLE_FIELDS or value in (None, "", []):
+        if key in _SSE_MANAGED_EDITABLE_FIELDS:
             continue
-        if _CONNECTION_DEFAULTS.get(key, object()) == value:
-            continue
-        fields[key] = value
+        if key in _CONNECTION_FLAG_DEFAULTS:
+            fields[key] = storage.parse_client_bool(value, _CONNECTION_FLAG_DEFAULTS[key])
+        elif value not in (None, "", []) and not (key == "addressing_style" and value == "auto"):
+            fields[key] = value
+    for key, default in _CONNECTION_FLAG_DEFAULTS.items():
+        fields.setdefault(key, default)
     return fields
 
 
@@ -628,8 +633,16 @@ def role_encryption_summary(role: Dict[str, Any]) -> Optional[str]:
     if mode == "SSE-KMS":
         return "SSE-KMS (key ID set)" if role.get("sse_kms_key_id") else "SSE-KMS (default key)"
     if mode == "SSE-C":
-        key_env = role.get("sse_customer_key_env")
-        return f"SSE-C (key from {key_env})"
+        # Where the key goes: a role created in the UI may point anywhere, so the operator
+        # checks this host before setting the variable.
+        endpoint = role.get("endpoint_url")
+        host = urlparse(endpoint.strip()).hostname if isinstance(endpoint, str) and endpoint.strip() else None
+        if isinstance(endpoint, str) and endpoint.strip() and host is None:
+            host = urlparse("//" + endpoint.strip()).hostname  # s3manager style: host:port
+        return (
+            f"SSE-C, type {role.get('type')}, key from {role.get('sse_customer_key_env')}, "
+            f"endpoint {host or 'AWS default'}"
+        )
     if mode == "SSE-S3":
         return "SSE-S3"
     return None

@@ -173,6 +173,26 @@ def test_web_cannot_change_connection_of_a_managed_role(app_client, config, monk
     assert _saved_role(config)["endpoint_url"] == "https://minio.example:9000"
 
 
+@pytest.mark.parametrize(
+    ("field", "value"), [("verify_ssl", ""), ("verify_ssl", "off"), ("use_ssl", "0"), ("path_style", "true")]
+)
+def test_flags_compare_as_the_client_reads_them(config, monkeypatch, field, value):
+    """`verify_ssl: ""` is false to the S3 client, so it is a change from a missing (true) flag."""
+    monkeypatch.setenv("ASM_SSE_KEY_MINIO", KEY)
+    old = compat_role(**MANAGED)
+    with pytest.raises(ValueError, match="its SSE-C key comes from ASM_SSE_KEY_MINIO"):
+        config.check_sse_managed_roles([{**old, field: value}], [old])
+
+
+@pytest.mark.parametrize(
+    ("field", "value"), [("verify_ssl", True), ("verify_ssl", "TRUE"), ("use_ssl", "yes"), ("path_style", False)]
+)
+def test_flags_equal_to_the_client_default_are_no_change(config, monkeypatch, field, value):
+    monkeypatch.setenv("ASM_SSE_KEY_MINIO", KEY)
+    old = compat_role(**MANAGED)
+    config.check_sse_managed_roles([{**old, field: value}], [old])
+
+
 def test_web_can_edit_description_buckets_and_delete_of_a_managed_role(app_client, config, monkeypatch):
     monkeypatch.setenv("ASM_SSE_KEY_MINIO", KEY)
     write(config, [compat_role(**MANAGED)])

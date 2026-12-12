@@ -64,30 +64,27 @@ class Encryption:
 NO_ENCRYPTION = Encryption(mode=None)
 
 
+def parse_client_bool(value: object, default: bool) -> bool:
+    """A role flag (`use_ssl`, `verify_ssl`, `path_style`) read exactly as the S3 client reads it."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in _TRUTHY
+    return bool(value)
+
+
 def _tls_off(role: Mapping) -> bool:
     endpoint = role.get("endpoint_url")
     if isinstance(endpoint, str) and endpoint.strip().lower().startswith("http://"):
         return True
-    use_ssl = role.get("use_ssl")
-    if use_ssl is None:
-        return False
-    if isinstance(use_ssl, bool):
-        return not use_ssl
-    if isinstance(use_ssl, str):
-        return use_ssl.strip().lower() not in _TRUTHY
-    return not bool(use_ssl)
+    return not parse_client_bool(role.get("use_ssl"), True)
 
 
 def _verify_off(role: Mapping) -> bool:
     """Certificate checks are on unless `verify_ssl` says otherwise (same reading as `use_ssl`)."""
-    verify = role.get("verify_ssl")
-    if verify is None:
-        return False
-    if isinstance(verify, bool):
-        return not verify
-    if isinstance(verify, str):
-        return verify.strip().lower() not in _TRUTHY
-    return not bool(verify)
+    return not parse_client_bool(role.get("verify_ssl"), True)
 
 
 def _check_kms_key_id(value: object) -> str:
