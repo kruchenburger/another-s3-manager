@@ -1,22 +1,92 @@
 """Transport-independent HS256 session signing and decoding."""
 
+import logging
 import os
 import re
 import secrets
+import tempfile
+import threading
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any, Dict, Optional
 
 from jose import JWTError, jwt
 
+from another_s3_manager import constants
 from another_s3_manager.constants import ACCESS_TOKEN_EXPIRE_MINUTES, JWT_ALGORITHM
+
+logger = logging.getLogger(__name__)
+
+JWT_SECRET_FILE_NAME = "jwt_secret"
+_PLACEHOLDER_SECRET = "your-secret-key-change-in-production"
+_generated_secrets: dict[str, str] = {}
+_generated_lock = threading.Lock()
 
 
 def get_jwt_secret_key() -> str:
-    """Get JWT secret key. Raises error if not set."""
+    """The HS256 signing key: JWT_SECRET_KEY when set, else one generated once under DATA_DIR.
+
+    An explicit value always wins. Without one, 48 random bytes are written once to
+    `<DATA_DIR>/jwt_secret` (mode 0600, created atomically) and reused on every restart.
+    Raises ValueError for the documented placeholder or when the file can't be created or read.
+    """
     jwt_secret_key = os.getenv("JWT_SECRET_KEY", None)
-    if not jwt_secret_key or jwt_secret_key.strip() == "" or jwt_secret_key == "your-secret-key-change-in-production":
-        raise ValueError("JWT_SECRET_KEY environment variable is required and must be set")
-    return jwt_secret_key
+    if jwt_secret_key and jwt_secret_key.strip():
+        if jwt_secret_key == _PLACEHOLDER_SECRET:
+            raise ValueError("JWT_SECRET_KEY is the documented placeholder; set a random value or unset it")
+        return jwt_secret_key
+    return _generated_jwt_secret(constants.get_data_dir() / JWT_SECRET_FILE_NAME)
+
+
+def _generated_jwt_secret(path: Path) -> str:
+    key = str(path)
+    cached = _generated_secrets.get(key)
+    if cached:
+        return cached
+    with _generated_lock:
+        cached = _generated_secrets.get(key)
+        if cached:
+            return cached
+        try:
+            if not path.exists():
+                _create_secret_file(path)
+            value = path.read_text(encoding="utf-8").strip()
+        except OSError as error:
+            raise ValueError(
+                f"JWT_SECRET_KEY is not set and the signing key file {path} could not be created or read "
+                f"({error.strerror or error.__class__.__name__})"
+            ) from None
+        if len(value) < 32:
+            raise ValueError(f"JWT_SECRET_KEY is not set and the signing key file {path} is empty or too short")
+        _generated_secrets[key] = value
+        return value
+
+
+def _create_secret_file(path: Path) -> None:
+    """Write a fresh key to a private temp file, then publish it without overwriting a concurrent one."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=".jwt_secret-", suffix=".tmp")
+    try:
+        os.chmod(temporary, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(secrets.token_urlsafe(48))
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.link(temporary, path)
+        except FileExistsError:
+            return  # another process won the race; its key is the one to use
+        except OSError:
+            if path.exists():
+                return
+            os.replace(temporary, path)
+        logger.warning(
+            "JWT_SECRET_KEY is not set; generated a signing key in %s. Keep DATA_DIR on a persistent volume "
+            "(or set JWT_SECRET_KEY): otherwise every session ends when the container is recreated.",
+            path,
+        )
+    finally:
+        Path(temporary).unlink(missing_ok=True)
 
 
 def generate_csrf_token() -> str:

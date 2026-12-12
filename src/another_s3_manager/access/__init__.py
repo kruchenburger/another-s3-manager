@@ -76,7 +76,12 @@ from another_s3_manager.access.sessions import (
     issue_session,
     validate_lifetime_minutes,
 )
-from another_s3_manager.access.users import prune_role_grants, reset_admin_password, role_grants_lock
+from another_s3_manager.access.users import (
+    admin_password_is_default,
+    prune_role_grants,
+    reset_admin_password,
+    role_grants_lock,
+)
 
 
 def require_delete(role_name: str | None, config: dict) -> None:
@@ -147,7 +152,7 @@ __all__ += [
 ]
 
 
-__all__ += ["prune_role_grants"]
+__all__ += ["prune_role_grants", "admin_password_is_default"]
 __all__ += ["MAX_READ_BYTES_CEILING", "DEFAULT_TOKEN_READ_BYTES", "effective_read_cap", "read_cap_in_range"]
 
 __all__ += ["OidcStart", "OidcCompletion", "CookieOperation", "TX_COOKIE_PREFIX", "transaction_cookie_name"]

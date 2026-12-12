@@ -115,10 +115,15 @@ forbidden_modules = [
     "another_s3_manager.move_jobs",
     "another_s3_manager.move_reservations",
     "another_s3_manager.storage",
+    "another_s3_manager.accounts",
     "fastapi",
     "starlette",
     "mcp",
 ]
+# Access reads roles through config (the single publisher), and config overlays the
+# Accounts environment roles. Only that one edge is exempt: a direct Access -> Accounts
+# import still breaks this contract.
+ignore_imports = ["another_s3_manager.config -> another_s3_manager.accounts"]
 
 [[tool.importlinter.contracts]]
 id = "access-api-only"
@@ -128,6 +133,7 @@ type = "forbidden"
 # Access internals (tests/test_access_boundaries.py keeps them import-only). The package root
 # __init__ is neutral: it cannot be a source without also covering Access itself.
 source_modules = [
+    "another_s3_manager.accounts",
     "another_s3_manager.auth",
     "another_s3_manager.config",
     "another_s3_manager.constants",
@@ -215,6 +221,7 @@ type = "forbidden"
 # tests/test_storage_boundaries.py keeps this list and forbidden_modules complete.
 source_modules = [
     "another_s3_manager.access",
+    "another_s3_manager.accounts",
     "another_s3_manager.api_tokens",
     "another_s3_manager.auth",
     "another_s3_manager.config",
@@ -239,5 +246,62 @@ forbidden_modules = [
     "another_s3_manager.storage.limits",
     "another_s3_manager.storage.paths",
 ]
+# Reaching the internals through the package root is the point of the public API.
+allow_indirect_imports = true
+
+[[tool.importlinter.contracts]]
+id = "accounts-package-pure"
+name = "The Accounts package imports no adapter, no config/Access/Storage, no S3 client and no framework"
+type = "forbidden"
+source_modules = ["another_s3_manager.accounts"]
+forbidden_modules = [
+    "another_s3_manager.main",
+    "another_s3_manager.mcp_server",
+    "another_s3_manager.reset_admin_password",
+    "another_s3_manager.auth",
+    "another_s3_manager.access",
+    "another_s3_manager.config",
+    "another_s3_manager.storage",
+    "another_s3_manager.s3_client",
+    "another_s3_manager.move_jobs",
+    "another_s3_manager.move_reservations",
+    "another_s3_manager.database",
+    "another_s3_manager.models",
+    "fastapi",
+    "starlette",
+    "mcp",
+    "boto3",
+    "botocore",
+]
+
+[[tool.importlinter.contracts]]
+id = "accounts-api-only"
+name = "Everything outside Accounts uses its public API (the package root), never its internals"
+type = "forbidden"
+# The storage-api-only list plus Access and Storage.
+# tests/test_accounts_boundaries.py keeps this list and forbidden_modules complete.
+source_modules = [
+    "another_s3_manager.access",
+    "another_s3_manager.api_tokens",
+    "another_s3_manager.auth",
+    "another_s3_manager.config",
+    "another_s3_manager.constants",
+    "another_s3_manager.database",
+    "another_s3_manager.errors",
+    "another_s3_manager.logging_setup",
+    "another_s3_manager.main",
+    "another_s3_manager.mcp_server",
+    "another_s3_manager.metrics",
+    "another_s3_manager.migration",
+    "another_s3_manager.models",
+    "another_s3_manager.move_jobs",
+    "another_s3_manager.move_reservations",
+    "another_s3_manager.reset_admin_password",
+    "another_s3_manager.s3_client",
+    "another_s3_manager.storage",
+    "another_s3_manager.users",
+    "another_s3_manager.utils",
+]
+forbidden_modules = ["another_s3_manager.accounts.s3manager_env"]
 # Reaching the internals through the package root is the point of the public API.
 allow_indirect_imports = true

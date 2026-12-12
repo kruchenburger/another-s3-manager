@@ -391,6 +391,10 @@ def _create_s3_client_from_role(role: Dict[str, Any]) -> AnyType:
             "verify": verify_ssl,
             "config": boto_config,
         }
+        # Same rule as the credentials branch; needed for s3manager USE_IAM + REGION roles.
+        region = role.get("region")
+        if region and region.strip():
+            client_kwargs["region_name"] = region.strip()
         if endpoint_url:
             client_kwargs["endpoint_url"] = endpoint_url
         return _new_boto3_session().client("s3", **client_kwargs)

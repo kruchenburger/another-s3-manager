@@ -54,6 +54,7 @@ from another_s3_manager.api_tokens import count_active_tokens
 from another_s3_manager.auth import (
     apply_oidc_cookie_operations,
     clear_session_cookie,
+    cookies_secure,
     get_current_admin_user,
     get_current_user,
     get_jwt_secret_key,
@@ -124,6 +125,7 @@ from another_s3_manager.users import (
 from another_s3_manager.utils import (
     format_boto_error,
     format_content_disposition,
+    is_valid_new_role_name,
     sanitize_bucket_name,
     validate_password,
 )
@@ -133,7 +135,7 @@ try:
     get_jwt_secret_key()
 except ValueError as e:
     print(f"ERROR: {e}")
-    print("Please set the JWT_SECRET_KEY environment variable.")
+    print("Set the JWT_SECRET_KEY environment variable, or make DATA_DIR writable so ASM can generate one.")
     print("Generate one with: python -c 'import secrets; print(secrets.token_urlsafe(32))'")
     sys.exit(1)
 
@@ -252,6 +254,22 @@ def run_startup_tasks() -> None:
 
     _warn_legacy_config_location()
 
+    # s3manager-compatible environment (ASM-62): refusals stop startup before anything is
+    # served; names, booleans and enumerated settings only are logged, never a secret.
+    compat = config_module.env_bootstrap()
+    if compat.active:
+        for line in compat.errors:
+            logger.critical("s3manager environment: %s", line)
+        if compat.errors:
+            sys.exit(1)
+        for line in compat.warnings:
+            logger.warning("s3manager environment: %s", line)
+        logger.info(
+            "s3manager environment: %d role(s) from environment: %s",
+            len(compat.roles),
+            ", ".join(role["name"] for role in compat.roles),
+        )
+
     # 1. DB migrations — must complete before any request hits a model
     try:
         _run_alembic_upgrade()
@@ -296,6 +314,15 @@ def run_startup_tasks() -> None:
         # is self-healing — provenance is left as-is and the sync retries on the next boot.
         # (Unlike the alembic step, which IS fatal: a missing column breaks every query.)
         logger.warning("ADMIN_PASSWORD startup sync failed; continuing startup", exc_info=True)
+
+    # s3manager had no sign-in, so a swapped deployment must not open with a public default.
+    if compat.active and access_service.admin_password_is_default():
+        logger.critical(
+            "s3manager environment: refusing to start while the admin password is the built-in default "
+            "(s3manager had no sign-in; ASM does). Add this line under environment: in your compose file: "
+            'ADMIN_PASSWORD: "<a strong password>"'
+        )
+        sys.exit(1)
 
     if os.getenv("ADMIN_PASSWORD", DEFAULT_ADMIN_PASSWORD) == DEFAULT_ADMIN_PASSWORD:
         logger.warning(
@@ -965,6 +992,8 @@ async def get_app_info():
     """Get application information (public endpoint)"""
     return {
         "auth": access_service.oidc_runtime(load_config(), public=True),
+        # Lets the sign-in page explain a dropped Secure cookie on plain HTTP.
+        "cookie_secure": cookies_secure(),
         "app_name": APP_NAME,
         "app_description": APP_DESCRIPTION,
         "app_version": APP_VERSION,
@@ -1655,6 +1684,8 @@ async def get_config(
     # Resolve presigned URL TTL bounds (config → env → hardcoded defaults).
     presigned_url_default_ttl, presigned_url_max_ttl = resolve_presigned_ttls(config)
 
+    env_role_names = config_module.env_role_names()
+
     # Create a safe copy without secret credentials
     def sanitize_role(role: Dict[str, Any]) -> Dict[str, Any]:
         """Remove sensitive secret credentials from role (keep access_key_id as it's not secret)"""
@@ -1662,6 +1693,9 @@ async def get_config(
         # Remove secret_access_key completely from API response (don't show it at all)
         if "secret_access_key" in sanitized:
             del sanitized["secret_access_key"]
+        if role.get("name") in env_role_names:
+            # Response-only, like is_read_only: the SPA leaves these roles out of saves.
+            sanitized["managed_by_env"] = True
         # Keep access_key_id, role_arn and profile_name as they're not sensitive
         return sanitized
 
@@ -1765,7 +1799,8 @@ async def export_config(current_user: Dict[str, Any] = Depends(get_current_user)
             status_code=status.HTTP_403_FORBIDDEN, detail="Admin privileges required to export configuration"
         )
 
-    config = load_config(force_reload=True)
+    # File roles only: environment roles (and their secrets) never land in a downloaded file.
+    config = config_module.file_config()
 
     # Return as JSON response with download headers
     from fastapi.responses import Response
@@ -1814,7 +1849,7 @@ async def update_config(
                 name = role.get("name")
                 if not isinstance(name, str):
                     raise HTTPException(status_code=400, detail=f"Invalid role name: {name!r}")
-                if name not in old_names and (not name or name != name.strip() or "," in name):
+                if name not in old_names and not is_valid_new_role_name(name):
                     raise HTTPException(status_code=400, detail=f"Invalid role name: {name!r}")
                 if name not in old_names and name in new_names:
                     raise HTTPException(status_code=400, detail=f"Duplicate role name: {name!r}")
@@ -1823,8 +1858,7 @@ async def update_config(
                 config = config_module.merge_and_validate_update(config, old_config)
             except ValueError as error:
                 raise HTTPException(422, detail=str(error)) from None
-            added = set(new_names) - old_names
-            removed = old_names - set(new_names)
+            added, removed = config_module.role_name_changes(new_names, old_config)
 
             # Handle enable_lazy_loading - if provided, validate and use it; otherwise preserve existing or use env var/default
             if "enable_lazy_loading" in config:

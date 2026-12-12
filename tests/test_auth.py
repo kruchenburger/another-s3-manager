@@ -123,11 +123,50 @@ def test_get_jwt_secret_key_success(monkeypatch):
     assert auth.get_jwt_secret_key() == "secret"
 
 
-def test_get_jwt_secret_key_raises(monkeypatch):
-    monkeypatch.delenv("JWT_SECRET_KEY", raising=False)
+def test_get_jwt_secret_key_generates_persistent_file(monkeypatch, tmp_path, caplog):
+    import os
+    import stat
+
+    data_dir = tmp_path / "jwt-data"
+    monkeypatch.setenv("DATA_DIR", str(data_dir))
+    monkeypatch.setenv("JWT_SECRET_KEY", "")
     auth = reload_auth()
-    with pytest.raises(ValueError):
+    with caplog.at_level("WARNING"):
+        first = auth.get_jwt_secret_key()
+    path = data_dir / "jwt_secret"
+    assert path.read_text(encoding="utf-8") == first and len(first) >= 64
+    if os.name == "posix":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert str(path) in caplog.text and first not in caplog.text
+    # Same value on the next call and after a restart (fresh module state).
+    assert auth.get_jwt_secret_key() == first
+    assert reload_auth().get_jwt_secret_key() == first
+    assert list(data_dir.iterdir()) == [path]
+
+
+def test_get_jwt_secret_key_explicit_env_wins(monkeypatch, tmp_path):
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    (tmp_path / "jwt_secret").write_text("x" * 64, encoding="utf-8")
+    monkeypatch.setenv("JWT_SECRET_KEY", "explicit-secret")
+    assert reload_auth().get_jwt_secret_key() == "explicit-secret"
+
+
+def test_get_jwt_secret_key_raises_when_data_dir_unwritable(monkeypatch, tmp_path):
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("file", encoding="utf-8")
+    monkeypatch.setenv("JWT_SECRET_KEY", "")
+    auth = reload_auth()
+    import another_s3_manager.constants as constants
+
+    monkeypatch.setattr(constants, "get_data_dir", lambda: blocker / "data")
+    with pytest.raises(ValueError, match="JWT_SECRET_KEY is not set"):
         auth.get_jwt_secret_key()
+
+
+def test_get_jwt_secret_key_refuses_documented_placeholder(monkeypatch):
+    monkeypatch.setenv("JWT_SECRET_KEY", "your-secret-key-change-in-production")
+    with pytest.raises(ValueError):
+        reload_auth().get_jwt_secret_key()
 
 
 def test_verify_password_success():

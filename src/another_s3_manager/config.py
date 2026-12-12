@@ -12,7 +12,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from another_s3_manager import access
+from another_s3_manager import access, accounts
 from another_s3_manager.constants import (
     CONFIG_FILE,
     DEFAULT_MAX_CLIENT_LOAD,
@@ -77,9 +77,10 @@ def load_config(force_reload: bool = False) -> Dict[str, Any]:
         # Default config if file doesn't exist
         default_config = _get_default_config()
         access.oidc_settings(default_config)
+        _check_env_role_conflicts(default_config)
         if not _config_cache:
             _config_cache = default_config
-        return deepcopy(_config_cache)
+        return _with_env_roles(_config_cache)
 
     current_mtime = CONFIG_FILE.stat().st_mtime_ns
     if not (
@@ -87,7 +88,7 @@ def load_config(force_reload: bool = False) -> Dict[str, Any]:
         or (current_mtime != _config_mtime or CONFIG_FILE.stat().st_size != _config_size)
         or not _config_cache
     ):
-        return deepcopy(_config_cache)
+        return _with_env_roles(_config_cache)
 
     with access.role_grants_lock, _config_lock:
         # Double-checked locking: another thread may have completed the
@@ -99,7 +100,7 @@ def load_config(force_reload: bool = False) -> Dict[str, Any]:
             or (current_mtime != _config_mtime or CONFIG_FILE.stat().st_size != _config_size)
             or not _config_cache
         ):
-            return deepcopy(_config_cache)
+            return _with_env_roles(_config_cache)
 
         # Load main config file into a LOCAL variable — NOT the module cache —
         # so migration completes before anything becomes visible to readers.
@@ -112,6 +113,7 @@ def load_config(force_reload: bool = False) -> Dict[str, Any]:
             if not isinstance(new_config, dict):
                 raise ValueError("Configuration must be an object")
             access.oidc_settings(new_config)
+            _check_env_role_conflicts(new_config)
         except ValueError as error:
             raise ConfigInvalid(str(error)) from None
         for role in new_config.get("roles", []):
@@ -132,7 +134,7 @@ def load_config(force_reload: bool = False) -> Dict[str, Any]:
                         # _save_config_internal already performs the atomic
                         # rebind of _config_cache/_config_mtime — nothing left
                         # to do here.
-                        return deepcopy(_config_cache)
+                        return _with_env_roles(_config_cache)
                     except PermissionError:
                         # Config file is read-only, migration applied in memory only.
                         pass
@@ -146,7 +148,98 @@ def load_config(force_reload: bool = False) -> Dict[str, Any]:
         _config_cache = new_config
         _config_mtime = current_mtime
         _config_size = CONFIG_FILE.stat().st_size
-        return deepcopy(_config_cache)
+        return _with_env_roles(_config_cache)
+
+
+# The untouched first-boot placeholder role: it yields to an environment role of the same name.
+_DEFAULT_ROLE_PLACEHOLDER = {"name": "Default", "type": "default", "description": "Use default AWS credentials"}
+# Not compared when a save payload repeats an environment role (the secret is never sent back,
+# the description is fixed and managed_by_env is response-only).
+_ENV_ROLE_PROJECTION_EXCLUDED = frozenset({"secret_access_key", "description", "managed_by_env"})
+
+
+def env_bootstrap() -> accounts.EnvBootstrap:
+    """The s3manager environment report, for the startup adapter."""
+    return accounts.parse_s3manager_env(os.environ)
+
+
+def env_roles() -> tuple[dict, ...]:
+    """Roles synthesized from the s3manager environment; () when inactive or refused.
+
+    Parsed on every call (microseconds), so there is no cache to reset: the process
+    environment is authoritative and these roles are never persisted.
+    """
+    return env_bootstrap().roles
+
+
+def env_role_names() -> frozenset[str]:
+    return frozenset(role["name"] for role in env_roles())
+
+
+def _check_env_role_conflicts(config: Dict[str, Any]) -> None:
+    """A file role may not share a name with an environment role, except the untouched placeholder."""
+    report = env_bootstrap()
+    names = {role["name"] for role in report.roles}
+    if not names:
+        return
+    for role in config.get("roles", []) or []:
+        if isinstance(role, dict) and role.get("name") in names and role != _DEFAULT_ROLE_PLACEHOLDER:
+            raise ConfigInvalid(
+                f"role '{role['name']}' is defined in config.json and by environment variables "
+                f"({report.source_of(role['name'])}); rename or remove one"
+            )
+
+
+def _with_env_roles(config: Dict[str, Any]) -> Dict[str, Any]:
+    """A private copy of the file config with environment roles first and a yielded placeholder removed."""
+    result = deepcopy(config)
+    env = env_roles()
+    if not env:
+        return result
+    _check_env_role_conflicts(result)
+    names = {role["name"] for role in env}
+    file_roles = [role for role in result.get("roles", []) or [] if role.get("name") not in names]
+    result["roles"] = list(env) + file_roles
+    return result
+
+
+def file_config() -> Dict[str, Any]:
+    """The file-only config (no environment roles), freshly reloaded: the export's source."""
+    load_config(force_reload=True)
+    return deepcopy(_config_cache)
+
+
+def role_name_changes(payload_names, old_config: Dict[str, Any]) -> tuple[set, set]:
+    """(added, removed) role names of a save; environment roles are never added or removed.
+
+    Grants are pruned for these names, so an env role left out of (or repeated in) a save
+    payload must not count, or every user's grant to it would be deleted.
+    """
+    env = env_role_names()
+    old = {role["name"] for role in old_config.get("roles", []) if role.get("name")}
+    payload = set(payload_names)
+    return payload - old - env, old - payload - env
+
+
+def _env_role_projection(role: Dict[str, Any]) -> Dict[str, Any]:
+    return {key: value for key, value in role.items() if key not in _ENV_ROLE_PROJECTION_EXCLUDED}
+
+
+def _drop_env_roles_from_update(roles: list) -> list:
+    """Refuse an edited environment role, silently drop an unchanged one."""
+    report = env_bootstrap()
+    synthesized = {role["name"]: role for role in report.roles}
+    kept = []
+    for role in roles:
+        name = role.get("name") if isinstance(role, dict) else None
+        if name not in synthesized:
+            kept.append(role)
+        elif _env_role_projection(role) != _env_role_projection(synthesized[name]):
+            raise ValueError(
+                f"Role '{name}' is set by environment variables and can't be changed here. "
+                f"Change {report.source_of(name)} and restart."
+            )
+    return kept
 
 
 def resolve_max_file_size(config: Optional[Dict[str, Any]] = None) -> int:
@@ -364,7 +457,7 @@ def _get_default_config() -> Dict[str, Any]:
     )
 
     return {
-        "roles": [{"name": "Default", "type": "default", "description": "Use default AWS credentials"}],
+        "roles": [] if env_roles() else [dict(_DEFAULT_ROLE_PLACEHOLDER)],
         "enable_lazy_loading": os.getenv("ENABLE_LAZY_LOADING", "true").lower() == "true",
         "max_file_size": resolve_max_file_size({}),
         "max_client_load": resolve_max_client_load({}),
@@ -488,6 +581,14 @@ def _save_config_internal(config: Dict[str, Any], skip_migration: bool = False, 
             config = _preserve_auth_fields(config, _config_cache)
         access.oidc_settings(config)
         config = deepcopy(config)
+        # Defensive: an environment role (and its secret) never reaches the file, even
+        # through a load -> save round trip. Names only in the log.
+        env_names = env_role_names()
+        if env_names and isinstance(config.get("roles"), list):
+            dropped = sorted(r.get("name") for r in config["roles"] if r.get("name") in env_names)
+            if dropped:
+                config["roles"] = [r for r in config["roles"] if r.get("name") not in env_names]
+                logger.warning("dropped environment role(s) %s from a config save", ", ".join(dropped))
         # Check if config is writable before attempting to save
         if not is_config_writable():
             raise PermissionError("Configuration file is read-only. Cannot save changes.")
@@ -608,11 +709,14 @@ def _preserve_auth_fields(new, old):
 def merge_and_validate_update(new, old):
     """Validate updates and clean mappings without writing effective defaults."""
     result = _preserve_auth_fields(new, old)
+    env_names = env_role_names()
+    old_file_roles = [r for r in old.get("roles", []) if r.get("name") not in env_names]
     if "roles" not in result:
-        result["roles"] = deepcopy(old.get("roles", []))
-    merge_role_security_fields(result["roles"], old.get("roles", []))
+        result["roles"] = deepcopy(old_file_roles)
+    result["roles"] = _drop_env_roles_from_update(result["roles"])
+    merge_role_security_fields(result["roles"], old_file_roles)
     access.oidc_settings(result)
-    removed = {r.get("name") for r in old.get("roles", [])} - {r.get("name") for r in result["roles"]}
+    removed = {r.get("name") for r in old_file_roles} - {r.get("name") for r in result["roles"]}
     mapping = result.get("auth", {}).get("oidc", {}).get("role_mapping", {})
     diagnostics = []
     if "rules" in mapping and removed:

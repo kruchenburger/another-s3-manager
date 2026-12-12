@@ -36,6 +36,14 @@ def sanitize_bucket_name(bucket_name: str) -> str:
     return bucket_name.lower()
 
 
+def is_valid_new_role_name(name: object) -> bool:
+    """The one rule for a newly defined role name (POST /api/config and s3manager env roles).
+
+    Non-empty, no surrounding whitespace and no comma (grants and lists are comma-joined).
+    """
+    return isinstance(name, str) and bool(name) and name == name.strip() and "," not in name
+
+
 def validate_role_name(role_name: Optional[str]) -> Optional[str]:
     """
     Validate role name.
