@@ -27,8 +27,13 @@ users or map [OIDC claims](../sso.md). You can disable deletion on a role
 and issue [MCP tokens](../mcp.md) for agents.
 
 ASM leaves bucket creation, deletion and policy editing to other tools.
-[Moving an existing installation](../migrating-from-s3manager.md) requires
-manual configuration.
+
+## Switching
+
+ASM reads s3manager's environment variables, so an existing compose file works
+after changing the image and adding an admin password. The guide
+[From s3manager to ASM in 2 minutes](../migrating-from-s3manager.md) lists what
+each variable does and what stops startup.
 
 Sources checked on 2026-12-12 include the [s3manager feature list and deployment examples](https://github.com/cloudlena/s3manager#readme)
 and [HTTP routes](https://github.com/cloudlena/s3manager/blob/main/main.go).

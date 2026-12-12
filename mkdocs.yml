@@ -82,7 +82,7 @@ nav:
       - ASM vs Filestash: comparisons/filestash.md
       - MinIO console alternatives: comparisons/minio-console.md
       - ASM vs mc and the AWS CLI: comparisons/cli.md
-      - Migrating from s3manager: migrating-from-s3manager.md
+      - From s3manager to ASM in 2 minutes: migrating-from-s3manager.md
   - Operate:
       - Metrics and logs: observability.md
       - Testing storage backends: testing-backends.md
