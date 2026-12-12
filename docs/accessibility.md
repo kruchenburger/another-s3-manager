@@ -1,3 +1,8 @@
+---
+title: "Accessibility baseline (WCAG 2.1 AA)"
+description: "How Another S3 Manager checks accessibility with axe-core in CI."
+---
+
 # Accessibility
 
 `another-s3-manager` runs an automated accessibility baseline against every
@@ -158,3 +163,5 @@ regressions, all caught by this axe baseline:
    "Toggle password visibility" button carries a descriptive `aria-label`
    containing "password", so a substring label match resolves to two elements.
    The e2e login helpers now use `{ exact: true }`.
+
+[Back to the file browser overview](index.md)

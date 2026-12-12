@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Added a MkDocs Material site with Docker setup instructions, storage and
+  access guides, MCP security guidance, migration steps and tool comparisons.
 - s3manager-compatible configuration: the S3 accounts configured for cloudlena/s3manager
   through environment variables (`S3_1_NAME`, `ENDPOINT`, `ACCESS_KEY_ID`, …) appear as
   read-only roles, so its compose file works after changing the image. Unsupported

@@ -1,0 +1,67 @@
+/* Product look for the docs: tokens mirror frontend/src/app/theme.ts
+   (slate neutrals, Muted Slate-Blue accent, 8px radius, Space Grotesk headings). */
+
+:root {
+  --md-primary-fg-color: #1a212e; /* header: slate-9, the app's dark surface */
+  --md-primary-fg-color--light: #2a3343;
+  --md-primary-fg-color--dark: #161b24;
+  --md-primary-bg-color: #e7ecf3;
+  --md-primary-bg-color--light: #9aa5b4;
+  --md-accent-fg-color: #5e7fa8;
+  --md-accent-fg-color--transparent: rgba(94, 127, 168, 0.12);
+}
+
+[data-md-color-scheme="default"] {
+  --md-default-bg-color: #f5f7fa;
+  --md-default-fg-color: #1a212e;
+  --md-default-fg-color--light: #4f5b70;
+  --md-default-fg-color--lighter: #8794a8;
+  --md-default-fg-color--lightest: #e4e9f0;
+  --md-typeset-a-color: #4f6b8f;
+  --md-code-bg-color: #e4e9f0;
+  --md-code-fg-color: #2a3343;
+  --md-footer-bg-color: #1a212e;
+  --md-footer-bg-color--dark: #161b24;
+}
+
+[data-md-color-scheme="slate"] {
+  --md-default-bg-color: #1a212e;
+  --md-default-fg-color: #e7ecf3;
+  --md-default-fg-color--light: #9aa5b4;
+  --md-default-fg-color--lighter: #6b7585;
+  --md-default-fg-color--lightest: #2a3343;
+  --md-typeset-a-color: #97acc4;
+  --md-accent-fg-color: #bccada;
+  --md-code-bg-color: #0b0e14;
+  --md-code-fg-color: #c3cddb;
+  --md-primary-fg-color: #161b24;
+  --md-footer-bg-color: #161b24;
+  --md-footer-bg-color--dark: #0b0e14;
+}
+
+.md-typeset h1,
+.md-typeset h2,
+.md-typeset h3,
+.md-header__title {
+  font-family: "Space Grotesk", "DM Sans", system-ui, sans-serif;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.md-typeset h1 {
+  color: var(--md-default-fg-color);
+}
+
+.md-typeset pre > code,
+.md-typeset .admonition,
+.md-typeset details,
+.md-typeset table:not([class]),
+.md-typeset img {
+  border-radius: 8px;
+}
+
+.md-typeset :focus-visible,
+.md-nav__link:focus-visible {
+  outline: 2px solid #97acc4;
+  outline-offset: 2px;
+}

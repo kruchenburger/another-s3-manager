@@ -1,3 +1,8 @@
+---
+title: "MCP client setup and reference for Another S3 Manager"
+description: "Connect Claude Desktop, Cursor, Codex or a custom agent to the Another S3 Manager MCP server: tokens, tools, read-only modes, limits and errors."
+---
+
 # MCP Setup Guide
 
 This guide explains how to configure AI agents (Claude Desktop, Cursor,
@@ -9,7 +14,7 @@ the MCP (Model Context Protocol) server.
 ### Tokens
 
 MCP tokens authenticate AI agents the same way session cookies authenticate
-the web UI — they grant the same permissions (roles, allowed buckets,
+the web UI — they grant [the same permissions](mcp.md#start-with-a-read-only-token) (roles, allowed buckets,
 admin flags) as the user who created them. They are MCP-only and cannot be
 used as Bearer tokens against the regular `/api/*` web endpoints, which
 require the cookie + CSRF flow. Each token:
@@ -42,7 +47,7 @@ Either being on blocks all write operations.
 | `bucket_summary(role, bucket, path="")`                                                      | One-call compact digest: counts, sizes, per-prefix breakdown, extension histogram, top-10 largest. Use FIRST for "what's in this bucket?" |
 | `get_object_metadata(role, bucket, path)`                                                    | Size, last-modified, content-type, etag — no download                                                                                     |
 | `read_file(role, bucket, path, force_text=false)`                                            | Read a text file                                                                                                                          |
-| `presigned_url(role, bucket, path, expires_in=3600)`                                         | Time-limited download URL (works for binary too)                                                                                          |
+| `presigned_url(role, bucket, path, expires_in=None)`                                         | Time-limited download URL (works for binary too); without `expires_in` it uses the server's default lifetime                              |
 | `upload_file(role, bucket, path, content_base64)`                                            | Upload (write tool)                                                                                                                       |
 | `copy_object(role, source_bucket, source_path, dest_bucket, dest_path, delete_source=false)` | Server-side copy within a role; `delete_source=true` moves/renames (write tool)                                                           |
 | `delete_file(role, bucket, path)`                                                            | Delete (write tool)                                                                                                                       |
@@ -54,6 +59,31 @@ mode, page through with `next_continuation_token`. In non-recursive mode
 there is no continuation token (S3's delimiter listing doesn't offer one at
 the granularity this tool needs) — the hint instead points at `bucket_summary`
 or `list_files(..., recursive=True)` to see the rest.
+
+### Path rules
+
+Since 1.3.4 every MCP tool applies the same path rules as the web UI:
+
+- A leading `/` is refused, and so is `..` as a whole path segment
+  (`a/../b`). Two dots inside a name are fine: `a..b.txt` is an ordinary key.
+  Control characters are refused too. The error is `INVALID_PATH`.
+- A key longer than 1024 UTF-8 bytes is refused with `KEY_TOO_LONG`.
+- Surrounding whitespace is trimmed.
+- The bucket root is the empty string. `list_files(role, bucket, "")` lists
+  the root. `"/"` in `list_files` or `bucket_summary` is refused with
+  `INVALID_PATH` and a hint to pass `""`.
+- Tools that take an object key (`read_file`, `get_object_metadata`,
+  `copy_object` source and destination, `presigned_url`, `upload_file`) refuse
+  a path that ends in `/` with `INVALID_PATH`: such a path names a folder, not
+  an object. The message points to `list_files` and `delete_file`.
+- `delete_file` is the exception: a trailing `/` deletes that folder
+  recursively. The `/` must be the very last character: `"a/ "` deletes the
+  single key `a`. An empty or root path is refused with `ROOT_PATH`.
+
+`presigned_url` uses the server's `presigned_url_default_ttl` when `expires_in`
+is omitted. That default and any requested value outside the allowed range are
+clamped, not rejected: the minimum is 60 seconds and the maximum is
+`presigned_url_max_ttl`, at most 7 days.
 
 ### The `bucket_summary` honesty contract
 
@@ -312,3 +342,5 @@ Set in `data/config.json` or via the admin Settings page:
 
 MCP tool calls are covered by Prometheus metrics (`as3m_mcp_tool_calls_total`,
 `as3m_mcp_tool_response_bytes`, etc.) — see [observability.md](observability.md).
+
+[MCP threat model](mcp.md#threat-model)

@@ -1,3 +1,8 @@
+---
+title: "How Another S3 Manager is tested against S3 backends"
+description: "Which storage backends Another S3 Manager exercises in CI (MinIO, ministack) and what is only covered by a manual real-AWS checklist."
+---
+
 # Testing storage backends
 
 The app talks to S3 via boto3, so every storage target is reached through the S3
@@ -68,3 +73,5 @@ CI runs the same in the opt-in `e2e-ministack` job.
   op returns the typed 403 in the UI (the boundary no local emulator enforces).
 - **R2 / DigitalOcean Spaces / Wasabi** — region handling, addressing style,
   presigned charset, friendly-403 copy, against a real endpoint.
+
+[Storage provider setup](providers.md)

@@ -1,3 +1,8 @@
+---
+title: "Single sign-on (OIDC) for Another S3 Manager: Keycloak, Authentik, Google, Entra"
+description: "Set up OpenID Connect single sign-on for Another S3 Manager: Keycloak first, then Authentik, with role mapping from ID-token claims and console recovery."
+---
+
 # Single sign-on (ASM 1.3.2)
 
 ## Keycloak — configure this first
@@ -336,7 +341,7 @@ Selected against official sources on 2026-11-14; no image pulls/startup are impl
 | Authentik server and worker | `ghcr.io/goauthentik/server:2026.8.5` — [release](https://github.com/goauthentik/authentik/releases/tag/version%2F2026.8.5), [versioned Compose](https://github.com/goauthentik/authentik/blob/version/2026.8.5/lifecycle/container/compose.yml). |
 | PostgreSQL                  | `postgres:16.16-alpine3.23` — same major as the versioned Authentik Compose, exact tag from the [official image manifest](https://github.com/docker-library/official-images/blob/master/library/postgres).                                        |
 | ASM, seed, volume init      | Required `ASM_SMOKE_IMAGE`, the manager's tested remote-built OIDC image. No latest default or invented APP_VERSION.                                                                                                                              |
-| MinIO and client            | Unchanged digest pins from the [existing overlay](../docker/docker-compose.minio.yml) and [seeder](../scripts/ci/seed-minio.sh).                                                                                                                  |
+| MinIO and client            | Unchanged digest pins from the [existing overlay](https://github.com/kruchenburger/another-s3-manager/blob/main/docker/docker-compose.minio.yml) and [seeder](https://github.com/kruchenburger/another-s3-manager/blob/main/scripts/ci/seed-minio.sh).                                                                                                                  |
 
 Authentik's versioned Compose requires PostgreSQL, server and worker, without
 Redis. This OIDC stand needs no Docker socket/outpost. Source contracts:
@@ -551,3 +556,5 @@ affected flows blocked; fixture tests are not IdP startup evidence. No
 Google/Entra tenants or MCP OAuth clients are required. Full suites/builds and
 fake-OP browser validation stay in remote CI. Release review, CI and accepted
 smoke precede the owner's `v1.3.2` tag; ASM has no `-rc`.
+
+[Users, roles and permissions](users-roles-permissions.md)

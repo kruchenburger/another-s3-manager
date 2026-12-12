@@ -1,3 +1,8 @@
+---
+title: "Prometheus metrics, logs and Grafana dashboard"
+description: "Metrics inventory, scrape config, structured logs and a ready-made Grafana dashboard for Another S3 Manager."
+---
+
 # Observability
 
 Everything the app exposes for monitoring: Prometheus metrics and structured logs.
@@ -212,3 +217,5 @@ failing health check or a `/metrics` outage is still visible.
 `GET /health` returns `{"status": "ok", "version": "<semver>"}` — used by the
 Docker `HEALTHCHECK` and suitable for k8s liveness/readiness probes. It is
 always unauthenticated.
+
+[Deployment FAQ](faq.md)

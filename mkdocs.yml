@@ -1,0 +1,91 @@
+site_name: Another S3 Manager
+site_description: Self-hosted web UI and MCP server for S3 and S3-compatible storage, with users, roles and per-bucket access.
+site_url: https://kruchenburger.github.io/another-s3-manager/
+repo_url: https://github.com/kruchenburger/another-s3-manager
+repo_name: kruchenburger/another-s3-manager
+edit_uri: edit/main/docs/
+copyright: MIT licensed. Another S3 Manager is an open-source project.
+
+theme:
+  name: material
+  language: en
+  logo: assets/logo.svg
+  favicon: assets/favicon.ico
+  font:
+    text: DM Sans
+    code: JetBrains Mono
+  features:
+    - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - content.code.copy
+    - search.highlight
+    - toc.follow
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-night
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to light mode
+
+extra_css:
+  - https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&display=swap
+  - stylesheets/extra.css
+
+plugins:
+  - search
+  - include-markdown
+
+markdown_extensions:
+  - admonition
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.superfences
+  - pymdownx.highlight
+
+exclude_docs: |
+  requirements.txt
+
+validation:
+  nav:
+    omitted_files: warn
+  links:
+    absolute_links: warn
+    unrecognized_links: warn
+    anchors: warn
+
+nav:
+  - Home: index.md
+  - Get started:
+      - Quick start: quick-start.md
+      - Providers: providers.md
+  - Use it:
+      - Users, roles and permissions: users-roles-permissions.md
+      - Folders and move: folders-and-move.md
+      - Single sign-on (OIDC): sso.md
+  - AI agents:
+      - MCP for AI agents: mcp.md
+      - MCP client setup and reference: mcp-setup.md
+  - Compare:
+      - Alternatives overview: comparisons/index.md
+      - ASM vs cloudlena/s3manager: comparisons/s3manager.md
+      - ASM vs Filestash: comparisons/filestash.md
+      - MinIO console alternatives: comparisons/minio-console.md
+      - ASM vs mc and the AWS CLI: comparisons/cli.md
+      - From s3manager to ASM in 2 minutes: migrating-from-s3manager.md
+  - Operate:
+      - Metrics and logs: observability.md
+      - Testing storage backends: testing-backends.md
+      - Accessibility: accessibility.md
+  - FAQ: faq.md
+  - Changelog: changelog.md
