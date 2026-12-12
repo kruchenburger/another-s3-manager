@@ -1,8 +1,11 @@
-"""Password hashing and historical fallback behavior."""
+"""Password policy enforcement, hashing and historical fallback behavior."""
 
 import logging
 
 from passlib.context import CryptContext
+
+from another_s3_manager import utils
+from another_s3_manager.access.errors import AccessDenied
 
 logger = logging.getLogger("another_s3_manager.auth")
 
@@ -12,6 +15,14 @@ try:
 except Exception as e:
     print(f"Warning: bcrypt initialization failed: {e}. Using pbkdf2_sha256 instead.")
     pwd_context = CryptContext(schemes=["pbkdf2_sha256"], deprecated="auto")
+
+
+def require_password_policy(password: str, policy: dict, *, report_failures: bool = True) -> None:
+    """Enforce the given requirements without exposing the password in a denial."""
+    failures = utils.validate_password(password, policy)
+    if failures:
+        details = {"failed_requirements": failures} if report_failures else {}
+        raise AccessDenied("password_policy", "Password does not meet policy", details)
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:

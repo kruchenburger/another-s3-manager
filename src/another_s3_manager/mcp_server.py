@@ -1,7 +1,7 @@
 """MCP server for another-s3-manager.
 
 Mounted as a FastAPI sub-app at /mcp via Streamable HTTP transport.
-All permission decisions delegate to s3_client.py — single source of truth.
+All S3 work goes through storage_service.py (the Storage application service).
 """
 
 import base64
@@ -22,8 +22,8 @@ from starlette.requests import Request
 
 import another_s3_manager.config as _config_module
 from another_s3_manager import access as access_service
-from another_s3_manager import s3_client as _s3_client
 from another_s3_manager import storage as _storage
+from another_s3_manager import storage_service as _storage_service
 from another_s3_manager.access import AccessDenied
 from another_s3_manager.errors import (
     CredentialsExpiredError,
@@ -705,7 +705,7 @@ async def list_buckets(role: RoleParam) -> dict:
     try:
         token, user = await authenticate_mcp_request(_get_current_request())
         try:
-            buckets = await run_in_threadpool(_s3_client.list_buckets_for_role, role, user)
+            buckets = await run_in_threadpool(_storage_service.list_buckets_for_role, role, user)
         except (PermissionError, RoleNotFoundError) as e:
             raise McpError(
                 "ROLE_NOT_ALLOWED",
@@ -881,7 +881,7 @@ async def list_files(
                 # only if non-empty so we don't accidentally match other names).
                 prefix = _storage.folder_prefix(_checked_path(_storage.folder_path, path, "list_files"))
                 result = await run_in_threadpool(
-                    _s3_client.list_objects_recursive_for_role,
+                    _storage_service.list_objects_recursive_for_role,
                     role,
                     bucket,
                     prefix,
@@ -918,7 +918,9 @@ async def list_files(
                 # straight into it. The recursive branch already normalizes
                 # via path.strip("/") above; mirror that here.
                 normalized_path = _checked_path(_storage.folder_path, path, "list_files")
-                files = await run_in_threadpool(_s3_client.list_objects_for_role, role, bucket, normalized_path, user)
+                files = await run_in_threadpool(
+                    _storage_service.list_objects_for_role, role, bucket, normalized_path, user
+                )
                 result = {"files": files}
                 if len(files) > effective_max_keys:
                     result["files"] = files[:effective_max_keys]
@@ -1035,7 +1037,7 @@ async def bucket_summary(
         prefix = _storage.folder_prefix(_checked_path(_storage.folder_path, path, "bucket_summary"))
         try:
             result = await run_in_threadpool(
-                _s3_client.summarize_bucket_for_role,
+                _storage_service.summarize_bucket_for_role,
                 role,
                 bucket,
                 prefix,
@@ -1202,7 +1204,7 @@ async def upload_file(
             raise McpError("INVALID_INPUT", f"content_base64 is not valid base64: {e}", {"tool": "upload_file"})
         path = _checked_object_key(path, "upload_file")
         try:
-            await run_in_threadpool(_s3_client.put_object_for_role, role, bucket, path, content, user)
+            await run_in_threadpool(_storage_service.put_object_for_role, role, bucket, path, content, user)
         except (PermissionError, RoleNotFoundError) as e:
             msg = str(e).lower()
             if "bucket" in msg:
@@ -1296,9 +1298,9 @@ async def delete_file(
         assert_write_allowed(token, "delete_file", config)
         path = _checked_path(_storage.delete_target, path, "delete_file")
         try:
-            _s3_client._validate_bucket_access(role, bucket, user)
+            _storage_service.validate_bucket_access(role, bucket, user)
             assert_write_allowed(token, "delete_file", config, role)
-            await run_in_threadpool(_s3_client.delete_object_for_role, role, bucket, path, user)
+            await run_in_threadpool(_storage_service.delete_object_for_role, role, bucket, path, user)
         except FileNotFoundError:
             raise McpError("FILE_NOT_FOUND", "Object not found", {"bucket": bucket, "path": path})
         except AccessDenied as error:
@@ -1382,7 +1384,7 @@ async def read_file(
         path = _checked_object_key(path, "read_file")
 
         try:
-            size = await run_in_threadpool(_s3_client.head_object_for_role, role, bucket, path, user)
+            size = await run_in_threadpool(_storage_service.head_object_for_role, role, bucket, path, user)
         except FileNotFoundError:
             raise McpError("FILE_NOT_FOUND", "Object not found", {"bucket": bucket, "path": path})
         except (PermissionError, RoleNotFoundError) as e:
@@ -1429,7 +1431,7 @@ async def read_file(
                 decision = "extensionless"
             else:  # sniff
                 sample = await run_in_threadpool(
-                    _s3_client.read_object_range_for_role, role, bucket, path, 0, 8191, user
+                    _storage_service.read_object_range_for_role, role, bucket, path, 0, 8191, user
                 )
                 if _is_likely_text_sample(sample):
                     decision = "sniffed"
@@ -1447,7 +1449,7 @@ async def read_file(
                         },
                     )
 
-        raw = await run_in_threadpool(_s3_client.read_object_for_role, role, bucket, path, user)
+        raw = await run_in_threadpool(_storage_service.read_object_for_role, role, bucket, path, user)
         mcp_bytes_read_total.labels(bucket=bucket).inc(len(raw))
 
         # Strip UTF-8 BOM silently if present.
@@ -1609,11 +1611,23 @@ async def copy_object(
         try:
             if delete_source:
                 result = await run_in_threadpool(
-                    _s3_client.move_object_for_role, role, source_bucket, source_path, dest_bucket, dest_path, user
+                    _storage_service.move_object_for_role,
+                    role,
+                    source_bucket,
+                    source_path,
+                    dest_bucket,
+                    dest_path,
+                    user,
                 )
             else:
                 await run_in_threadpool(
-                    _s3_client.copy_object_for_role, role, source_bucket, source_path, dest_bucket, dest_path, user
+                    _storage_service.copy_object_for_role,
+                    role,
+                    source_bucket,
+                    source_path,
+                    dest_bucket,
+                    dest_path,
+                    user,
                 )
                 result = {
                     "ok": True,
@@ -1730,7 +1744,7 @@ async def get_object_metadata(
         token, user = await authenticate_mcp_request(_get_current_request())
         path = _checked_object_key(path, "get_object_metadata")
         try:
-            meta = await run_in_threadpool(_s3_client.get_object_metadata_for_role, role, bucket, path, user)
+            meta = await run_in_threadpool(_storage_service.get_object_metadata_for_role, role, bucket, path, user)
         except FileNotFoundError:
             raise McpError("FILE_NOT_FOUND", "Object not found", {"bucket": bucket, "path": path})
         except (PermissionError, RoleNotFoundError) as e:
@@ -1826,7 +1840,7 @@ async def presigned_url(
             # underneath can perform a blocking STS assume_role call or refresh
             # expired credentials for assume_role/profile-typed roles.
             url = await run_in_threadpool(
-                _s3_client.generate_presigned_url_for_role, role, bucket, path, user, expires_in=clamped
+                _storage_service.generate_presigned_url_for_role, role, bucket, path, user, expires_in=clamped
             )
         except (PermissionError, RoleNotFoundError) as e:
             if "bucket" in str(e).lower():

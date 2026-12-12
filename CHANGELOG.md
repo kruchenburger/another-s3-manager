@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keys at `max_keys=1500` came back as 1 700). A last page that is exactly full now
   reports `is_truncated: false` instead of `true` without a token.
 
+### Security
+
+- The console password recovery (`reset-admin-password`, legacy and `--local` modes) now
+  enforces a password policy even when `config.json` can't be read: it falls back to the
+  default policy (8 characters, upper, lower, digit) instead of skipping the check.
+
 ## [1.4.1] - 2026-12-13
 
 ### Added

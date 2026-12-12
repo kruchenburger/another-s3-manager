@@ -1,6 +1,66 @@
 import pytest
 
 
+def test_recovery_password_policy_reloads_configured_requirements(monkeypatch):
+    from another_s3_manager import access, config
+
+    def load(*, force_reload):
+        assert force_reload is True
+        return {"password_min_length": 0, "password_min_special": 2, "roles": []}
+
+    monkeypatch.setattr(config, "load_config", load)
+    policy, fallback = access.recovery_password_policy()
+    assert fallback is False
+    assert policy == {"password_min_length": 0, "password_min_special": 2}
+    with pytest.raises(access.AccessDenied) as exc:
+        access.require_recovery_password("Abcdefg1")
+    assert exc.value.details["failed_requirements"] == ["password_min_special: need 2, got 0"]
+    assert access.require_recovery_password("a!!") is False
+
+
+@pytest.mark.parametrize("error", [ValueError, OSError])
+def test_recovery_password_policy_falls_back_on_load_failure(monkeypatch, error):
+    from another_s3_manager import access, config
+
+    def load(*, force_reload):
+        raise error("unreadable")
+
+    monkeypatch.setattr(config, "load_config", load)
+    policy, fallback = access.recovery_password_policy()
+    assert fallback is True
+    assert policy == {
+        "password_min_length": 8,
+        "password_min_uppercase": 1,
+        "password_min_lowercase": 1,
+        "password_min_digits": 1,
+        "password_min_special": 0,
+    }
+
+
+def test_recovery_password_policy_ignores_cached_requirements_after_invalid_reload():
+    from another_s3_manager import access, config
+
+    config.CONFIG_FILE.write_text('{"password_min_length": 20}')
+    assert config.load_config()["password_min_length"] == 20
+    config.CONFIG_FILE.write_text("{broken")
+
+    policy, fallback = access.recovery_password_policy()
+    assert fallback is True
+    assert policy["password_min_length"] == 8
+    assert access.require_recovery_password("Abcdefg1") is True
+
+
+def test_recovery_password_validation_errors_propagate(monkeypatch):
+    from another_s3_manager import access, utils
+
+    def broken_validator(password, policy):
+        raise ValueError("validator failed")
+
+    monkeypatch.setattr(utils, "validate_password", broken_validator)
+    with pytest.raises(ValueError, match="validator failed"):
+        access.require_recovery_password("Abcdefg1")
+
+
 def test_local_recovery_validates_then_commits_atomically(monkeypatch):
     from another_s3_manager import access, users
     from another_s3_manager.database import session_scope

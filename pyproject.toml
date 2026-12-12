@@ -156,6 +156,7 @@ source_modules = [
     "another_s3_manager.reset_admin_password",
     "another_s3_manager.s3_client",
     "another_s3_manager.storage",
+    "another_s3_manager.storage_service",
     "another_s3_manager.utils",
     "another_s3_manager.web_base",
 ]
@@ -188,6 +189,7 @@ source_modules = [
     "another_s3_manager.move_jobs",
     "another_s3_manager.move_reservations",
     "another_s3_manager.storage",
+    "another_s3_manager.storage_service",
 ]
 forbidden_modules = [
     "another_s3_manager.main",
@@ -195,6 +197,20 @@ forbidden_modules = [
     "another_s3_manager.reset_admin_password",
 ]
 # Not yet forbidden: fastapi (s3_client raises HTTPException; users -> auth -> fastapi).
+
+[[tool.importlinter.contracts]]
+id = "adapters-use-storage-service"
+name = "Adapters reach the S3 client only through the Storage application service"
+type = "forbidden"
+source_modules = [
+    "another_s3_manager.main",
+    "another_s3_manager.mcp_server",
+    "another_s3_manager.reset_admin_password",
+]
+forbidden_modules = ["another_s3_manager.s3_client"]
+# Only a direct import is forbidden: the adapters reach s3_client through storage_service
+# (and, for moves, through move_jobs until those calls move behind the service too).
+allow_indirect_imports = true
 
 [[tool.importlinter.contracts]]
 id = "storage-package-pure"
@@ -247,6 +263,7 @@ source_modules = [
     "another_s3_manager.move_reservations",
     "another_s3_manager.reset_admin_password",
     "another_s3_manager.s3_client",
+    "another_s3_manager.storage_service",
     "another_s3_manager.users",
     "another_s3_manager.utils",
     "another_s3_manager.web_base",
@@ -312,6 +329,7 @@ source_modules = [
     "another_s3_manager.reset_admin_password",
     "another_s3_manager.s3_client",
     "another_s3_manager.storage",
+    "another_s3_manager.storage_service",
     "another_s3_manager.users",
     "another_s3_manager.utils",
     "another_s3_manager.web_base",

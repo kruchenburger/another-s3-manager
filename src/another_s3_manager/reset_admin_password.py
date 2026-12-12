@@ -93,23 +93,20 @@ def _resolve_password(arg_password: str | None) -> str:
 
 
 def _check_policy(password: str) -> None:
-    """Enforce the same password policy the UI enforces (main._enforce_password_policy)."""
-    from another_s3_manager.config import load_config
-    from another_s3_manager.utils import validate_password
+    """Render the recovery service's decision before prompting for confirmation."""
+    from another_s3_manager import access
 
     try:
-        config = load_config(force_reload=True)
-    except Exception as exc:
-        # Break-glass tool: an unreadable/corrupt config.json must not block recovery.
-        # Only the config load is guarded — validate_password() itself runs unguarded below,
-        # so a real bug there still surfaces instead of being downgraded to this warning.
-        print(f"warning: could not load the password policy ({exc}); skipping the policy check", file=sys.stderr)
-        return
-    failures = validate_password(password, config)
-    if failures:
+        fallback = access.require_recovery_password(password)
+    except access.AccessDenied as error:
+        failures = error.details.get("failed_requirements")
+        if not failures:
+            _fail(error.message)
         for failure in failures:
             print(f"policy: {failure}", file=sys.stderr)
         _fail("password does not meet the configured policy (see the failures above)")
+    if fallback:
+        print("warning: could not load the password policy; using the fallback policy", file=sys.stderr)
 
 
 def _confirm_or_abort(assume_yes: bool) -> None:
