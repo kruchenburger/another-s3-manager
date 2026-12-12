@@ -286,6 +286,8 @@ describe("exact object identity and move rules", () => {
     expect(targetError(items, "a/b/c")).toBeTruthy();
     expect(targetError(items, "a/bc")).toBeNull();
     expect(targetError([{ ...items[0], new_name: "c" }], "a")).toBeNull();
+    expect(targetError(items, "dot..parent")).toBeNull();
+    expect(targetError(items, "x/../y")).toBe("Names cannot contain '..'.");
   });
   it.each([
     "",
@@ -303,8 +305,11 @@ describe("exact object identity and move rules", () => {
   it("counts Unicode code points and the complete marker key bytes", () => {
     expect(validateName("😀".repeat(255))).toBeNull();
     expect(validateName("😀".repeat(255), "abcd")).toBeTruthy();
-    // New names may not contain ".." (older routes reject such keys); existing keys stay exact.
-    expect(validateName("a..b")).toBe("Names cannot contain '..'.");
+    // Only a whole ".." segment is refused (owner decision D3, 1.3.4); ".." inside a name is fine.
+    expect(validateName("a..b")).toBeNull();
+    expect(validateName("..")).toBe("Names cannot contain '..'.");
+    expect(validateName("new", "a/../b")).toBe("Names cannot contain '..'.");
+    expect(validateName("new", "dot..parent")).toBeNull();
     expect(validateName("\u0085x")).toBeTruthy();
     expect(validateName("\ufeffx")).toBeNull();
   });

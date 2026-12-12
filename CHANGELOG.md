@@ -23,9 +23,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Web routes refuse `..` only as a whole path segment, so keys such as `a..b.txt`
-  can be uploaded, listed, downloaded, linked and deleted. Web keys over 1024 UTF-8
-  bytes are refused with "Invalid path: key is longer than 1024 bytes".
+- `..` is refused only as a whole path segment on every route, so names such as
+  `a..b.txt` can be uploaded, listed, downloaded, linked, deleted, chosen as a new
+  name when moving, used as a move destination and created as folders (the web UI
+  accepts them too). Web keys over 1024 UTF-8 bytes are refused with
+  "Invalid path: key is longer than 1024 bytes".
 - The MCP `upload_file` description now names the `max_file_size` limit it enforces
   (`FILE_TOO_LARGE`); `presigned_url.expires_in` is optional (server default).
 

@@ -22,6 +22,11 @@ _MAX_KEY_BYTES = 1024
 _MAX_NAME_LENGTH = 255
 
 
+def _has_dot_dot_segment(value: str) -> bool:
+    """The one ``..`` rule: only a whole path segment is traversal; ``a..b.txt`` is an ordinary name."""
+    return ".." in value.split("/")
+
+
 def object_key(raw: str, *, mode: PathMode) -> str:
     """Validate and normalize an exact object key supplied by a caller."""
     if mode == "lenient":
@@ -36,7 +41,7 @@ def object_key(raw: str, *, mode: PathMode) -> str:
     # Check for traversal BEFORE stripping slashes so a leading "/" is caught
     # rather than silently removed. ".." is refused only as a whole path segment:
     # "a..b.txt" is an ordinary key name.
-    if path.startswith("/") or ".." in path.split("/"):
+    if path.startswith("/") or _has_dot_dot_segment(path):
         raise InvalidPath("PATH_TRAVERSAL", "Invalid path: path traversal not allowed")
 
     # Strip trailing slashes (a leading "/" was already rejected above).
@@ -105,7 +110,7 @@ def exact_key(key: str, *, allow_root: bool = False) -> str:
     """Keep keys byte-exact; only reject unsupported keys, never normalize."""
     if not key and allow_root:
         return key
-    if not key or key.startswith("/") or ".." in key.split("/") or _CONTROL_CHARS.search(key):
+    if not key or key.startswith("/") or _has_dot_dot_segment(key) or _CONTROL_CHARS.search(key):
         raise InvalidPath("INVALID_KEY")
     try:
         length = len(key.encode("utf-8"))
@@ -132,8 +137,11 @@ def new_name(name: str) -> str:
 
 
 def reject_dot_dot(value: str) -> None:
-    """``..`` anywhere in a new name or destination is refused with its own code."""
-    if ".." in value:
+    """A ``..`` segment in a new name, folder path or destination is refused with its own code.
+
+    A name equal to ``..`` is such a segment; ``..`` inside a name (``report..csv``) is allowed.
+    """
+    if _has_dot_dot_segment(value):
         raise InvalidPath("NAME_DOT_DOT")
 
 
@@ -164,6 +172,6 @@ def check_folder_path(path: str) -> str:
 
 
 def new_folder_path(path: str) -> str:
-    """A folder path requested by a user: ``..`` is refused first, then ``check_folder_path``."""
+    """A folder path requested by a user: a ``..`` segment is refused first, then ``check_folder_path``."""
     reject_dot_dot(path)
     return check_folder_path(path)
