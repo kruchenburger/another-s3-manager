@@ -1,3 +1,8 @@
+---
+title: "Prometheus metrics, logs and Grafana dashboard"
+description: "Metrics inventory, scrape config, structured logs and a ready-made Grafana dashboard for Another S3 Manager."
+---
+
 # Observability
 
 Everything the app exposes for monitoring: Prometheus metrics and structured logs.

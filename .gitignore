@@ -75,3 +75,6 @@ src/another_s3_manager/static/app/*
 
 # scripts/upgrade-smoke.sh scratch volume
 .upgrade-smoke-data/
+
+# MkDocs build output
+site/

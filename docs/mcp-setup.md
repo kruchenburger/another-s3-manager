@@ -1,3 +1,8 @@
+---
+title: "MCP client setup and reference for Another S3 Manager"
+description: "Connect Claude Desktop, Cursor, Codex or a custom agent to the Another S3 Manager MCP server: tokens, tools, read-only modes, limits and errors."
+---
+
 # MCP Setup Guide
 
 This guide explains how to configure AI agents (Claude Desktop, Cursor,

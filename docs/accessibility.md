@@ -1,3 +1,8 @@
+---
+title: "Accessibility baseline (WCAG 2.1 AA)"
+description: "How Another S3 Manager checks accessibility with axe-core in CI."
+---
+
 # Accessibility
 
 `another-s3-manager` runs an automated accessibility baseline against every
