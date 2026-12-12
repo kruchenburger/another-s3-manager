@@ -1,0 +1,89 @@
+"""Thin web adapter tests: each route calls the Storage rule and maps its refusal unchanged.
+
+The rules themselves are tested once in tests/storage/.
+"""
+
+from unittest.mock import Mock
+
+import pytest
+
+from another_s3_manager import storage
+from tests.test_main import login
+
+
+def _refuse(code="PATH_TRAVERSAL", message="refused by storage"):
+    return Mock(side_effect=storage.InvalidPath(code, message))
+
+
+def _no_s3(mocker):
+    return mocker.patch("another_s3_manager.s3_client.get_s3_client", side_effect=AssertionError("Unexpected S3"))
+
+
+def _request(client, route, headers, raw):
+    if route == "upload":
+        return client.post(
+            "/api/buckets/bucket/upload",
+            data={"key": raw, "role": "Default"},
+            files={"file": ("f.txt", b"hello", "text/plain")},
+            headers=headers,
+        )
+    return client.get(f"/api/buckets/bucket/{route}", params={"path": raw, "role": "Default"}, headers=headers)
+
+
+@pytest.mark.parametrize("route", ["upload", "download", "presigned"])
+def test_web_routes_call_storage_object_key(app_client, mocker, monkeypatch, route):
+    _, headers = login(app_client)
+    factory = _no_s3(mocker)
+    rule = _refuse()
+    monkeypatch.setattr(storage, "object_key", rule)
+    response = _request(app_client, route, headers, " raw/key ")
+    assert response.status_code == 400
+    assert response.json() == {"detail": "refused by storage"}
+    rule.assert_called_once_with(" raw/key ", mode="strict")
+    factory.assert_not_called()
+
+
+def test_web_list_calls_storage_folder_and_search(app_client, mocker, monkeypatch):
+    _, headers = login(app_client)
+    factory = _no_s3(mocker)
+    folder = _refuse()
+    monkeypatch.setattr(storage, "folder_path", folder)
+    response = app_client.get("/api/buckets/bucket/files", params={"path": "docs/", "role": "Default"}, headers=headers)
+    assert response.status_code == 400
+    assert response.json() == {"detail": "refused by storage"}
+    folder.assert_called_once_with("docs/", mode="strict")
+
+    monkeypatch.setattr(storage, "folder_path", Mock(return_value="docs"))
+    search = _refuse("SEARCH_INVALID_CHARS", "search refused by storage")
+    monkeypatch.setattr(storage, "search_prefix", search)
+    response = app_client.get(
+        "/api/buckets/bucket/files",
+        params={"path": "docs", "role": "Default", "client_load": 1, "search": "ab"},
+        headers=headers,
+    )
+    assert response.status_code == 400
+    assert response.json() == {"detail": "search refused by storage"}
+    search.assert_called_once_with("ab")
+    factory.assert_not_called()
+
+
+def test_web_delete_calls_storage_delete_target(app_client, mocker, monkeypatch):
+    _, headers = login(app_client)
+    delete = mocker.patch("another_s3_manager.main.delete_object_for_role")
+    rule = _refuse("ROOT_PATH", "Cannot delete root path")
+    monkeypatch.setattr(storage, "delete_target", rule)
+    response = app_client.delete(
+        "/api/buckets/bucket/files", params={"path": "dir/", "role": "Default"}, headers=headers
+    )
+    assert response.status_code == 400
+    assert response.json() == {"detail": "Cannot delete root path"}
+    rule.assert_called_once_with("dir/", mode="strict")
+    delete.assert_not_called()
+
+    monkeypatch.setattr(storage, "delete_target", Mock(return_value="ruled/dir/"))
+    delete.return_value = {"message": "ok", "count": 1}
+    response = app_client.delete(
+        "/api/buckets/bucket/files", params={"path": "dir/", "role": "Default"}, headers=headers
+    )
+    assert response.status_code == 200
+    assert delete.call_args.args[2] == "ruled/dir/"

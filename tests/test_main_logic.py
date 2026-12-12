@@ -599,7 +599,9 @@ async def test_list_files_invalid_path(monkeypatch, reload_main):
     main = reload_main
 
     monkeypatch.setattr(main, "sanitize_bucket_name", lambda name: name)
-    monkeypatch.setattr(main, "sanitize_path", lambda path: (_ for _ in ()).throw(ValueError("bad path")))
+    monkeypatch.setattr(
+        main.storage, "folder_path", lambda path, **kwargs: (_ for _ in ()).throw(ValueError("bad path"))
+    )
 
     with pytest.raises(HTTPException) as exc:
         await main.list_files("bucket", path="../etc", role="Default", current_user={"is_admin": True})
@@ -619,7 +621,7 @@ async def test_upload_file_streaming_limit(monkeypatch, reload_main):
     main = reload_main
 
     monkeypatch.setattr(main, "sanitize_bucket_name", lambda name: name)
-    monkeypatch.setattr(main, "sanitize_path", lambda key: key)
+    monkeypatch.setattr(main.storage, "object_key", lambda key, **kwargs: key)
 
     helper_called = {"value": False}
 
@@ -648,7 +650,7 @@ async def test_upload_file_success(monkeypatch, reload_main):
     main = reload_main
 
     monkeypatch.setattr(main, "sanitize_bucket_name", lambda name: name)
-    monkeypatch.setattr(main, "sanitize_path", lambda key: key)
+    monkeypatch.setattr(main.storage, "object_key", lambda key, **kwargs: key)
 
     calls = []
 
@@ -686,7 +688,7 @@ async def test_list_files_s3_error(monkeypatch, reload_main):
     main = reload_main
 
     monkeypatch.setattr(main, "sanitize_bucket_name", lambda name: name)
-    monkeypatch.setattr(main, "sanitize_path", lambda path: path)
+    monkeypatch.setattr(main.storage, "folder_path", lambda path, **kwargs: path)
 
     def _raise(role, bucket, path, user):
         raise ClientError({"Error": {"Code": "NoSuchBucket"}}, "ListObjectsV2")
@@ -730,7 +732,7 @@ async def test_list_files_generic_exception(monkeypatch, reload_main):
     main = reload_main
 
     monkeypatch.setattr(main, "sanitize_bucket_name", lambda name: name)
-    monkeypatch.setattr(main, "sanitize_path", lambda path: path)
+    monkeypatch.setattr(main.storage, "folder_path", lambda path, **kwargs: path)
 
     def _raise(role, bucket, path, user):
         raise RuntimeError("fail")
@@ -749,7 +751,7 @@ async def test_list_files_client_error_other(monkeypatch, reload_main):
     main = reload_main
 
     monkeypatch.setattr(main, "sanitize_bucket_name", lambda name: name)
-    monkeypatch.setattr(main, "sanitize_path", lambda path: path)
+    monkeypatch.setattr(main.storage, "folder_path", lambda path, **kwargs: path)
 
     def _raise(role, bucket, path, user):
         raise ClientError({"Error": {"Code": "AccessDenied", "Message": "nope"}}, "ListObjectsV2")
@@ -767,7 +769,7 @@ async def test_upload_file_invalid_key(monkeypatch, reload_main):
 
     patch_load_config(monkeypatch, main, {"max_file_size": 1024})
     monkeypatch.setattr(main, "sanitize_bucket_name", lambda name: name)
-    monkeypatch.setattr(main, "sanitize_path", lambda key: (_ for _ in ()).throw(ValueError("invalid")))
+    monkeypatch.setattr(main.storage, "object_key", lambda key, **kwargs: (_ for _ in ()).throw(ValueError("invalid")))
 
     request = SimpleNamespace(headers={})
     upload = SimpleUploadFile(b"data")
@@ -786,7 +788,7 @@ async def test_upload_file_env_max_file_size(monkeypatch, reload_main):
     patch_load_config(monkeypatch, main, {"roles": []})
     monkeypatch.setenv("MAX_FILE_SIZE", "4096")
     monkeypatch.setattr(main, "sanitize_bucket_name", lambda name: name)
-    monkeypatch.setattr(main, "sanitize_path", lambda key: key)
+    monkeypatch.setattr(main.storage, "object_key", lambda key, **kwargs: key)
 
     called = []
 
@@ -815,7 +817,7 @@ async def test_upload_file_invalid_content_length(monkeypatch, reload_main):
 
     patch_load_config(monkeypatch, main, {"max_file_size": 1024})
     monkeypatch.setattr(main, "sanitize_bucket_name", lambda name: name)
-    monkeypatch.setattr(main, "sanitize_path", lambda key: key)
+    monkeypatch.setattr(main.storage, "object_key", lambda key, **kwargs: key)
 
     called = []
 
@@ -841,7 +843,7 @@ async def test_upload_file_client_error(monkeypatch, reload_main):
 
     patch_load_config(monkeypatch, main, {"max_file_size": 1024})
     monkeypatch.setattr(main, "sanitize_bucket_name", lambda name: name)
-    monkeypatch.setattr(main, "sanitize_path", lambda key: key)
+    monkeypatch.setattr(main.storage, "object_key", lambda key, **kwargs: key)
 
     def _raise(role, bucket, path, fileobj, user_dict, content_type=None, content_disposition=None, size=None):
         raise ClientError({"Error": {"Code": "AccessDenied", "Message": "denied"}}, "PutObject")
@@ -865,7 +867,9 @@ async def test_download_file_invalid_path(monkeypatch, reload_main):
     main = reload_main
 
     monkeypatch.setattr(main, "sanitize_bucket_name", lambda name: name)
-    monkeypatch.setattr(main, "sanitize_path", lambda path: (_ for _ in ()).throw(ValueError("bad path")))
+    monkeypatch.setattr(
+        main.storage, "object_key", lambda path, **kwargs: (_ for _ in ()).throw(ValueError("bad path"))
+    )
 
     with pytest.raises(HTTPException) as exc:
         await main.download_file("bucket", path="../secret", role="Default", current_user={"is_admin": True})
@@ -878,7 +882,7 @@ async def test_download_file_s3_not_found(monkeypatch, reload_main):
     main = reload_main
 
     monkeypatch.setattr(main, "sanitize_bucket_name", lambda name: name)
-    monkeypatch.setattr(main, "sanitize_path", lambda path: path)
+    monkeypatch.setattr(main.storage, "object_key", lambda path, **kwargs: path)
 
     def _raise(role, bucket, path, user_dict, chunk_size=8192):
         raise FileNotFoundError(f"Object '{path}' not found in bucket '{bucket}'")
@@ -896,7 +900,7 @@ async def test_download_file_generic_exception(monkeypatch, reload_main):
     main = reload_main
 
     monkeypatch.setattr(main, "sanitize_bucket_name", lambda name: name)
-    monkeypatch.setattr(main, "sanitize_path", lambda path: path)
+    monkeypatch.setattr(main.storage, "object_key", lambda path, **kwargs: path)
 
     def _raise(role, bucket, path, user_dict, chunk_size=8192):
         raise RuntimeError("boom")
@@ -917,7 +921,7 @@ async def test_download_file_client_error_other(monkeypatch, reload_main):
     main = reload_main
 
     monkeypatch.setattr(main, "sanitize_bucket_name", lambda name: name)
-    monkeypatch.setattr(main, "sanitize_path", lambda path: path)
+    monkeypatch.setattr(main.storage, "object_key", lambda path, **kwargs: path)
 
     def _raise(role, bucket, path, user_dict, chunk_size=8192):
         raise ClientError({"Error": {"Code": "AccessDenied", "Message": "denied"}}, "GetObject")
@@ -947,7 +951,7 @@ async def test_download_file_validate_role_value_error(monkeypatch, reload_main)
     main = reload_main
 
     monkeypatch.setattr(main, "sanitize_bucket_name", lambda name: name)
-    monkeypatch.setattr(main, "sanitize_path", lambda path: path)
+    monkeypatch.setattr(main.storage, "object_key", lambda path, **kwargs: path)
 
     def _raise(role, bucket, path, user_dict, chunk_size=8192):
         raise ValueError("bad role")
@@ -966,7 +970,9 @@ async def test_delete_file_invalid_path(monkeypatch, reload_main):
     patch_load_config(monkeypatch, main, {"disable_deletion": False, "roles": []})
     monkeypatch.setenv("DISABLE_DELETION", "false")
     monkeypatch.setattr(main, "sanitize_bucket_name", lambda name: name)
-    monkeypatch.setattr(main, "sanitize_path", lambda path: (_ for _ in ()).throw(ValueError("bad path")))
+    monkeypatch.setattr(
+        main.storage, "delete_target", lambda path, **kwargs: (_ for _ in ()).throw(ValueError("bad path"))
+    )
 
     request = SimpleNamespace()
 
@@ -982,12 +988,11 @@ async def test_delete_file_cannot_delete_root(monkeypatch, reload_main):
     patch_load_config(monkeypatch, main, {"disable_deletion": False, "roles": []})
     monkeypatch.setenv("DISABLE_DELETION", "false")
     monkeypatch.setattr(main, "sanitize_bucket_name", lambda name: name)
-    monkeypatch.setattr(main, "sanitize_path", lambda path: "")
 
     request = SimpleNamespace()
 
     with pytest.raises(HTTPException) as exc:
-        await main.delete_file(request, "bucket", path="", role="Default", current_user={"is_admin": True})
+        await main.delete_file(request, "bucket", path="   ", role="Default", current_user={"is_admin": True})
     assert exc.value.status_code == 400
     assert "Cannot delete root" in exc.value.detail
 
@@ -999,7 +1004,7 @@ async def test_delete_file_single_object_not_found(monkeypatch, reload_main):
     patch_load_config(monkeypatch, main, {"disable_deletion": False, "roles": []})
     monkeypatch.setenv("DISABLE_DELETION", "false")
     monkeypatch.setattr(main, "sanitize_bucket_name", lambda name: name)
-    monkeypatch.setattr(main, "sanitize_path", lambda path: path)
+    monkeypatch.setattr(main.storage, "delete_target", lambda path, **kwargs: path)
 
     def raise_not_found(*args, **kwargs):
         raise FileNotFoundError("File or directory 'file.txt' not found")
@@ -1022,7 +1027,7 @@ async def test_delete_file_directory(monkeypatch, reload_main):
     patch_load_config(monkeypatch, main, {"disable_deletion": False, "roles": []})
     monkeypatch.setenv("DISABLE_DELETION", "false")
     monkeypatch.setattr(main, "sanitize_bucket_name", lambda name: name)
-    monkeypatch.setattr(main, "sanitize_path", lambda path: path)
+    monkeypatch.setattr(main.storage, "delete_target", lambda path, **kwargs: path)
 
     captured: dict = {}
 
@@ -1050,7 +1055,7 @@ async def test_delete_file_no_objects_deleted(monkeypatch, reload_main):
     patch_load_config(monkeypatch, main, {"disable_deletion": False, "roles": []})
     monkeypatch.setenv("DISABLE_DELETION", "false")
     monkeypatch.setattr(main, "sanitize_bucket_name", lambda name: name)
-    monkeypatch.setattr(main, "sanitize_path", lambda path: path)
+    monkeypatch.setattr(main.storage, "delete_target", lambda path, **kwargs: path)
 
     def raise_not_found(*args, **kwargs):
         raise FileNotFoundError("File or directory 'empty_dir/' not found")
@@ -1072,7 +1077,7 @@ async def test_delete_file_client_error(monkeypatch, reload_main):
     patch_load_config(monkeypatch, main, {"disable_deletion": False, "roles": []})
     monkeypatch.setenv("DISABLE_DELETION", "false")
     monkeypatch.setattr(main, "sanitize_bucket_name", lambda name: name)
-    monkeypatch.setattr(main, "sanitize_path", lambda path: path)
+    monkeypatch.setattr(main.storage, "delete_target", lambda path, **kwargs: path)
 
     def raise_client_error(*args, **kwargs):
         raise ClientError({"Error": {"Code": "AccessDenied", "Message": "denied"}}, "DeleteObject")
@@ -1095,7 +1100,7 @@ async def test_delete_file_generic_exception(monkeypatch, reload_main):
     patch_load_config(monkeypatch, main, {"disable_deletion": False, "roles": []})
     monkeypatch.setenv("DISABLE_DELETION", "false")
     monkeypatch.setattr(main, "sanitize_bucket_name", lambda name: name)
-    monkeypatch.setattr(main, "sanitize_path", lambda path: path)
+    monkeypatch.setattr(main.storage, "delete_target", lambda path, **kwargs: path)
 
     def raise_runtime(*args, **kwargs):
         raise RuntimeError("boom")
@@ -1122,7 +1127,7 @@ async def test_delete_file_single_success(monkeypatch, reload_main):
     patch_load_config(monkeypatch, main, {"disable_deletion": False, "roles": []})
     monkeypatch.setenv("DISABLE_DELETION", "false")
     monkeypatch.setattr(main, "sanitize_bucket_name", lambda name: name)
-    monkeypatch.setattr(main, "sanitize_path", lambda path: path)
+    monkeypatch.setattr(main.storage, "delete_target", lambda path, **kwargs: path)
 
     def fake_helper(*args, **kwargs):
         return {"message": "Successfully deleted 1 object(s)", "count": 1}
@@ -1145,7 +1150,7 @@ async def test_delete_file_get_client_exception(monkeypatch, reload_main):
     patch_load_config(monkeypatch, main, {"disable_deletion": False, "roles": []})
     monkeypatch.setenv("DISABLE_DELETION", "false")
     monkeypatch.setattr(main, "sanitize_bucket_name", lambda name: name)
-    monkeypatch.setattr(main, "sanitize_path", lambda path: path)
+    monkeypatch.setattr(main.storage, "delete_target", lambda path, **kwargs: path)
 
     def raise_runtime(*args, **kwargs):
         raise RuntimeError("boom")
@@ -1167,7 +1172,7 @@ async def test_delete_file_value_error(monkeypatch, reload_main):
     patch_load_config(monkeypatch, main, {"disable_deletion": False, "roles": []})
     monkeypatch.setenv("DISABLE_DELETION", "false")
     monkeypatch.setattr(main, "sanitize_bucket_name", lambda name: name)
-    monkeypatch.setattr(main, "sanitize_path", lambda path: path)
+    monkeypatch.setattr(main.storage, "delete_target", lambda path, **kwargs: path)
 
     def raise_value(*args, **kwargs):
         raise ValueError("bad role")

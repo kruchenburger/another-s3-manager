@@ -1,10 +1,7 @@
 """Backend tests for server-side prefix search (the `name_prefix` extension of
 the /v2 client-load listing). See the 2026-06-10 prefix-search design (out-of-repo)."""
 
-import pytest
-
 from another_s3_manager.s3_client import list_objects_client_load_for_role
-from another_s3_manager.utils import sanitize_search_prefix
 
 ADMIN = {"username": "admin", "is_admin": True, "allowed_roles": []}
 
@@ -154,25 +151,6 @@ def test_name_prefix_no_match_returns_empty(moto_s3):
     assert result["files"] == []
     assert result["truncated"] is False
     assert result["next_token"] is None
-
-
-def test_sanitize_search_prefix_trims_and_passes_literals():
-    assert sanitize_search_prefix("  4f2a  ") == "4f2a"
-    # `..` and `/` are legal literal S3 key bytes — they pass through.
-    assert sanitize_search_prefix("a/b") == "a/b"
-    assert sanitize_search_prefix("..x") == "..x"
-
-
-def test_sanitize_search_prefix_empty_is_empty():
-    assert sanitize_search_prefix("") == ""
-    assert sanitize_search_prefix("   ") == ""
-
-
-def test_sanitize_search_prefix_rejects_control_chars():
-    with pytest.raises(ValueError):
-        sanitize_search_prefix("a\x00b")
-    with pytest.raises(ValueError):
-        sanitize_search_prefix("a\x1fb")
 
 
 def test_route_search_filters_current_level(app_client, moto_s3):

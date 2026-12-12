@@ -103,6 +103,7 @@ another-s3-manager/
 │   └── another_s3_manager/
 │       ├── __init__.py
 │       ├── access/          # Access context: authentication, repositories and access policies
+│       ├── storage/          # Storage context: path and prefix rules (pure)
 │       ├── main.py          # FastAPI app, API endpoints
 │       ├── auth.py           # Web auth dependencies and compatibility exports
 │       ├── config.py         # Config management (config.json)
@@ -111,7 +112,7 @@ another-s3-manager/
 │       ├── models.py         # ORM models (User, Role, Ban)
 │       ├── s3_client.py      # S3 client, role management
 │       ├── users.py          # Import-only compatibility shim for access/users.py
-│       ├── utils.py          # Validation, sanitization
+│       ├── utils.py          # Bucket/role name validation, boto error and header formatting
 │       └── static/app/       # React SPA build output (generated, not tracked)
 ├── migrations/               # Alembic migrations (env.py + versions/)
 ├── alembic.ini
@@ -140,12 +141,19 @@ call it and translate its error.
   the deletion gate (instance-wide and per role: `deletion_allowed` / `require_delete`), composed by `require_destructive` (role grant, bucket allow-list, then deletion gate). `policies.py` holds pure rules over a passed-in config, `service.py`
   raises `AccessDenied(code, message)` (a `PermissionError` subclass), `__init__.py` is the
   public API. Adapters map `AccessDenied.code` to their own answer in one table each.
+- `storage/` — path and prefix rules (`paths.py`: object key, folder prefix, delete
+  target, search prefix, exact move/folder keys). Pure: imports no config, Access, S3
+  client or framework; callers pass resolved values. `InvalidPath` is a `ValueError`
+  whose text is the adapter's existing message; web uses `mode="strict"`, MCP
+  `mode="lenient"` until the owner unifies them.
 - Boundaries are enforced by import-linter (`[tool.importlinter]` in `pyproject.toml`,
   `uv run lint-imports`, also in CI): adapters (`main`, `mcp_server`,
   `reset_admin_password`) do not import each other, `access` imports no adapter, no
   storage module and no web/MCP framework, and code outside `access` imports only its
   package root (`from another_s3_manager import access`), never `access.service` /
-  `access.policies` / `access.errors`.
+  `access.policies` / `access.errors`. Likewise code outside `storage` imports only its
+  package root (`from another_s3_manager import storage`); Storage imports no adapter,
+  config, Access, S3 client or framework.
 - Access also owns current-account validation, account lifecycle and atomic password/session-epoch
   mutations. `principal_for` is the shared status entry point; its private snapshot seam accepts only
   trusted transaction or freshly loaded per-attempt state. `account_identity` is the single
@@ -153,7 +161,8 @@ call it and translate its error.
   `access/oidc/` owns strict settings, bounded discovery/JWKS/token transport,
   PKCE transactions, literal mapping and atomic identity/JIT persistence.
 - Test layout: each policy once at the service level in `tests/access/`, plus a thin
-  mapping test per adapter.
+  mapping test per adapter. Storage rules once in `tests/storage/test_storage_*`, plus a
+  thin adapter test (`tests/test_web_storage_adapters.py`, `tests/test_mcp_storage_adapters.py`).
 
 ## Database
 

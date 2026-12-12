@@ -23,6 +23,7 @@ from starlette.requests import Request
 import another_s3_manager.config as _config_module
 from another_s3_manager import access as access_service
 from another_s3_manager import s3_client as _s3_client
+from another_s3_manager import storage as _storage
 from another_s3_manager.access import AccessDenied
 from another_s3_manager.errors import (
     CredentialsExpiredError,
@@ -826,9 +827,8 @@ async def list_files(
             if recursive:
                 # Normalize path → S3 prefix (no leading slash; trailing slash
                 # only if non-empty so we don't accidentally match other names).
-                prefix = path.strip("/")
-                if prefix:
-                    prefix += "/"
+                # lenient = today's MCP folder rule (spec D2), kept until unified.
+                prefix = _storage.folder_prefix(_storage.folder_path(path, mode="lenient"))
                 result = await run_in_threadpool(
                     _s3_client.list_objects_recursive_for_role,
                     role,
@@ -866,7 +866,7 @@ async def list_files(
                 # trailing-slash form, so this tool was steering agents
                 # straight into it. The recursive branch already normalizes
                 # via path.strip("/") above; mirror that here.
-                normalized_path = path.strip("/")
+                normalized_path = _storage.folder_path(path, mode="lenient")  # spec D2
                 files = await run_in_threadpool(_s3_client.list_objects_for_role, role, bucket, normalized_path, user)
                 result = {"files": files}
                 if len(files) > effective_max_keys:
@@ -981,9 +981,8 @@ async def bucket_summary(
         max_keys = int(config.get("mcp_summary_max_keys", 50_000))
         prefix_scan_pages = int(config.get("mcp_summary_prefix_scan_pages", 20))
         # Normalize path → S3 prefix, exactly like list_files recursive mode.
-        prefix = path.strip("/")
-        if prefix:
-            prefix += "/"
+        # lenient = today's MCP folder rule (spec D2), kept until unified.
+        prefix = _storage.folder_prefix(_storage.folder_path(path, mode="lenient"))
         try:
             result = await run_in_threadpool(
                 _s3_client.summarize_bucket_for_role,
@@ -1151,6 +1150,7 @@ async def upload_file(
             content = base64.b64decode(content_base64, validate=True)
         except (binascii.Error, ValueError) as e:
             raise McpError("INVALID_INPUT", f"content_base64 is not valid base64: {e}", {"tool": "upload_file"})
+        path = _storage.object_key(path, mode="lenient")  # spec D1: MCP keys stay byte-exact
         try:
             await run_in_threadpool(_s3_client.put_object_for_role, role, bucket, path, content, user)
         except (PermissionError, RoleNotFoundError) as e:
@@ -1243,6 +1243,7 @@ async def delete_file(
         token, user = await authenticate_mcp_request(_get_current_request())
         config = _config_module.load_config(force_reload=False)
         assert_write_allowed(token, "delete_file", config)
+        path = _storage.delete_target(path, mode="lenient")  # spec D4: MCP delete target stays byte-exact
         try:
             _s3_client._validate_bucket_access(role, bucket, user)
             assert_write_allowed(token, "delete_file", config, role)
@@ -1328,6 +1329,7 @@ async def read_file(
             token.max_read_bytes,
             config.get("mcp_global_max_read_bytes", 10_485_760),
         )
+        path = _storage.object_key(path, mode="lenient")  # spec D1: MCP keys stay byte-exact
 
         try:
             size = await run_in_threadpool(_s3_client.head_object_for_role, role, bucket, path, user)
@@ -1550,6 +1552,9 @@ async def copy_object(
         token, user = await authenticate_mcp_request(_get_current_request())
         config = _config_module.load_config(force_reload=False)
         assert_write_allowed(token, "copy_object", config)
+        # spec D1: MCP keys stay byte-exact
+        source_path = _storage.object_key(source_path, mode="lenient")
+        dest_path = _storage.object_key(dest_path, mode="lenient")
         try:
             if delete_source:
                 result = await run_in_threadpool(
@@ -1669,6 +1674,7 @@ async def get_object_metadata(
     start = time.perf_counter()
     try:
         token, user = await authenticate_mcp_request(_get_current_request())
+        path = _storage.object_key(path, mode="lenient")  # spec D1: MCP keys stay byte-exact
         try:
             meta = await run_in_threadpool(_s3_client.get_object_metadata_for_role, role, bucket, path, user)
         except FileNotFoundError:
@@ -1750,6 +1756,7 @@ async def presigned_url(
         config = _config_module.load_config(force_reload=False)
         max_ttl = int(config.get("presigned_url_max_ttl", 604800))
         clamped = max(60, min(int(expires_in), max_ttl))
+        path = _storage.object_key(path, mode="lenient")  # spec D1: MCP keys stay byte-exact
         try:
             # generate_presigned_url_for_role is local crypto, but get_s3_client()
             # underneath can perform a blocking STS assume_role call or refresh
