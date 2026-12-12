@@ -374,17 +374,8 @@ def _compat_default_admin_refusal() -> str:
     return refusal + 'Add this line under environment: in your compose file: ADMIN_PASSWORD: "<a strong password>"'
 
 
-def _exit_cleanly(code) -> None:
-    """Leave the process from inside the lifespan without uvicorn's startup traceback.
-
-    sys.exit() raised in a lifespan is reported by Starlette as a traceback and uvicorn exits
-    with 3; the reason is already logged as CRITICAL, so flush the logs and exit with its code.
-    """
-    for handler in logging.getLogger().handlers:
-        handler.flush()
-    sys.stdout.flush()
-    sys.stderr.flush()
-    os._exit(code if isinstance(code, int) else 1)
+# Set by serve() once startup has run before uvicorn; the lifespan then skips it.
+_startup_done = False
 
 
 @asynccontextmanager
@@ -402,10 +393,11 @@ async def lifespan(app_: FastAPI):
     The startup work itself lives in run_startup_tasks() — see its docstring for
     why it is a separate, directly-callable function.
     """
-    try:
+    if _startup_done:
+        install_access_log_filter()  # uvicorn configured its access logger after startup ran
+    else:
+        # Hosts other than serve() (an ASGI server CLI, tests): a refusal propagates as usual.
         run_startup_tasks()
-    except SystemExit as stop:
-        _exit_cleanly(stop.code)
     log_cookie_mode()
     oidc_settings = access_service.oidc_startup(load_config(force_reload=True))
     oidc_task = None
@@ -3175,10 +3167,22 @@ def _account_error(error):
     return HTTPException(status_code=status_code, detail=detail)
 
 
-if __name__ == "__main__":  # pragma: no cover
+def serve() -> None:
+    """The image entry point (`python -m another_s3_manager.main`).
+
+    Startup runs before uvicorn, so a refusal is its CRITICAL lines and a plain exit with
+    its code: no lifespan traceback and no uvicorn exit 3.
+    """
+    global _startup_done
     import uvicorn
 
+    run_startup_tasks()
+    _startup_done = True
     port = int(os.getenv("PORT", "8080"))
     log_level = str(os.getenv("LOG_LEVEL", "info")).lower()
     host = str(os.getenv("UVICORN_HOST", "0.0.0.0"))
     uvicorn.run(app, host=host, port=port, log_level=log_level)
+
+
+if __name__ == "__main__":  # pragma: no cover
+    serve()

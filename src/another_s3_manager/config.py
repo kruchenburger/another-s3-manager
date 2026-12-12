@@ -234,13 +234,14 @@ def _env_role_unchanged(sent: Dict[str, Any], synthesized: Dict[str, Any]) -> bo
 
     GET hides the secret and adds managed_by_env: True, so a missing, empty or redacted
     secret and that marker are accepted; every other field (description included) must match.
+    Any other secret is refused, even the real one: accepting it would confirm a guess.
     """
     sent = dict(sent)
     if sent.get("managed_by_env") is True:
         del sent["managed_by_env"]
     expected = {key: value for key, value in synthesized.items() if key != "secret_access_key"}
     secret = sent.pop("secret_access_key", None)
-    if secret not in (None, "", _REDACTED_SECRET, synthesized.get("secret_access_key")):
+    if secret not in (None, "", _REDACTED_SECRET):
         return False
     return sent == expected
 
@@ -579,6 +580,28 @@ def is_config_writable() -> bool:
 
 
 # Store original save_config for internal use (before it might be wrapped)
+def _without_env_roles(roles: list, env_names: frozenset) -> list:
+    """Save-side strip of environment roles that keeps the untouched `Default` placeholder.
+
+    The placeholder is only hidden while an environment role named `Default` is active
+    (the conflict check allows it); keeping it in the file means turning compatibility off
+    later gives `Default`, and its users' grants, back. The SPA never sends it (it can't see
+    it), so it is carried over from the file as it stands.
+    """
+    dropped = sorted(r.get("name") for r in roles if r.get("name") in env_names and r != _DEFAULT_ROLE_PLACEHOLDER)
+    kept = [r for r in roles if r.get("name") not in env_names]
+    if "Default" in env_names:
+        position = next((i for i, r in enumerate(roles) if r == _DEFAULT_ROLE_PLACEHOLDER), None)
+        if position is None:
+            on_file = (_config_cache or {}).get("roles", []) or []
+            position = next((i for i, r in enumerate(on_file) if r == _DEFAULT_ROLE_PLACEHOLDER), None)
+        if position is not None:
+            kept.insert(min(position, len(kept)), dict(_DEFAULT_ROLE_PLACEHOLDER))
+    if dropped:
+        logger.warning("dropped environment role(s) %s from a config save", ", ".join(dropped))
+    return kept
+
+
 def _save_config_internal(config: Dict[str, Any], skip_migration: bool = False, authoritative: bool = False) -> None:
     """
     Internal save_config implementation (used to avoid recursion when wrapped).
@@ -597,10 +620,7 @@ def _save_config_internal(config: Dict[str, Any], skip_migration: bool = False, 
         # through a load -> save round trip. Names only in the log.
         env_names = env_role_names()
         if env_names and isinstance(config.get("roles"), list):
-            dropped = sorted(r.get("name") for r in config["roles"] if r.get("name") in env_names)
-            if dropped:
-                config["roles"] = [r for r in config["roles"] if r.get("name") not in env_names]
-                logger.warning("dropped environment role(s) %s from a config save", ", ".join(dropped))
+            config["roles"] = _without_env_roles(config["roles"], env_names)
         # Check if config is writable before attempting to save
         if not is_config_writable():
             raise PermissionError("Configuration file is read-only. Cannot save changes.")

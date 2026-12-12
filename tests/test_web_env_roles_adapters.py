@@ -195,16 +195,57 @@ def test_import_refuses_invalid_env_with_exit_1_and_no_traceback(tmp_path):
     assert "Traceback" not in output and SECRET not in output
 
 
-async def test_lifespan_startup_refusal_exits_cleanly(mocker):
-    """A refusal inside startup leaves with its exit code instead of a lifespan traceback (exit 3)."""
+def test_serve_refusal_is_a_plain_exit_before_uvicorn(mocker, monkeypatch):
+    """The image entry point: startup runs first, so a refusal never reaches uvicorn."""
+    import uvicorn
+
     from another_s3_manager import main
 
+    monkeypatch.setattr(main, "_startup_done", False)
     mocker.patch.object(main, "run_startup_tasks", side_effect=SystemExit(1))
-    exited = mocker.patch.object(main.os, "_exit", side_effect=RuntimeError("exited"))
-    with pytest.raises(RuntimeError, match="exited"):
+    started = mocker.patch.object(uvicorn, "run")
+    with pytest.raises(SystemExit) as caught:
+        main.serve()
+    assert caught.value.code == 1
+    started.assert_not_called()
+    assert main._startup_done is False
+
+
+async def test_serve_runs_startup_once_then_lifespan_skips_it(mocker, monkeypatch):
+    import contextlib
+
+    import uvicorn
+
+    from another_s3_manager import main
+
+    monkeypatch.setattr(main, "_startup_done", False)
+    startup = mocker.patch.object(main, "run_startup_tasks")
+    started = mocker.patch.object(uvicorn, "run")
+    main.serve()
+    startup.assert_called_once_with()
+    started.assert_called_once()
+    assert started.call_args.args[0] is main.app
+
+    @contextlib.asynccontextmanager
+    async def _fake_run():
+        yield
+
+    mocker.patch.object(main, "_mcp_instance", mocker.Mock(session_manager=mocker.Mock(run=_fake_run)))
+    async with main.lifespan(main.app):
+        pass
+    startup.assert_called_once_with()  # not again in the lifespan
+
+
+async def test_lifespan_lets_a_refusal_propagate_in_other_hosts(mocker, monkeypatch):
+    """No os._exit: an embedding host (tests, an ASGI CLI) sees an ordinary SystemExit."""
+    from another_s3_manager import main
+
+    monkeypatch.setattr(main, "_startup_done", False)
+    mocker.patch.object(main, "run_startup_tasks", side_effect=SystemExit(1))
+    with pytest.raises(SystemExit) as caught:
         async with main.lifespan(main.app):
             pass
-    exited.assert_called_once_with(1)
+    assert caught.value.code == 1
 
 
 def test_startup_refusal_names_force_when_ui_password_blocks_env(monkeypatch, tmp_path, main_log):
@@ -250,3 +291,20 @@ def test_startup_without_yield_has_no_default_warning(monkeypatch, tmp_path, mai
     with main_log.at_level(logging.WARNING):
         main.run_startup_tasks()
     assert "role Default now uses" not in main_log.text
+
+
+def test_compat_off_after_saves_gives_default_and_grants_back(app_client, monkeypatch):
+    current = config.file_config()
+    current["roles"] = [dict(config._DEFAULT_ROLE_PLACEHOLDER), {"name": "Files", "type": "default"}]
+    config.save_config(current)
+    member(("Default",))
+    set_env(monkeypatch, {"ACCESS_KEY_ID": "AK", "SECRET_ACCESS_KEY": SECRET})
+    _, headers = login(app_client)
+    payload = config.file_config()
+    payload["roles"] = [role for role in payload["roles"] if role["name"] != "Default"]  # what the SPA sends
+    payload["roles"].append({"name": "Extra", "type": "default"})
+    assert app_client.post("/api/config", json=payload, headers=headers).status_code == 200
+    monkeypatch.setenv("S3MANAGER_COMPAT", "off")
+    roles = {role["name"]: role for role in config.load_config(force_reload=True)["roles"]}
+    assert roles["Default"] == config._DEFAULT_ROLE_PLACEHOLDER
+    assert users.get_user_by_username("member")["allowed_roles"] == ["Default"]

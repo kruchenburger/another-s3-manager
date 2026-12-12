@@ -1,6 +1,8 @@
 import importlib
+import os
 import time
 from datetime import timedelta
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -205,46 +207,103 @@ def test_shipped_templates_use_only_refused_placeholders():
     assert set(SHIPPED_PLACEHOLDERS) == sessions.PLACEHOLDER_SECRETS
 
 
-def test_get_jwt_secret_key_reads_the_winner_of_a_creation_race(monkeypatch, tmp_path):
-    """O_EXCL loses to a concurrent first boot: the loser waits for and uses the winner's key."""
-    import os
-    import threading
-
-    data_dir = tmp_path / "race"
+def _fresh_key_dir(monkeypatch, tmp_path):
+    data_dir = tmp_path / "keys"
     data_dir.mkdir()
     monkeypatch.setenv("DATA_DIR", str(data_dir))
     monkeypatch.setenv("JWT_SECRET_KEY", "")
-    auth = reload_auth()
+    return data_dir, reload_auth()
+
+
+def test_get_jwt_secret_key_reads_the_winner_of_a_creation_race(monkeypatch, tmp_path):
+    """The link loses to a concurrent first boot: the winner's complete key is used, no temp file left."""
+    data_dir, auth = _fresh_key_dir(monkeypatch, tmp_path)
     from another_s3_manager.access import sessions
 
     path = data_dir / "jwt_secret"
     winner_key = "w" * 64
-    real_open = os.open
+    real_link = os.link
 
-    def racing_open(target, flags, mode=0o777):
-        # The other process creates the file first and writes its key a moment later.
-        path.write_text("", encoding="utf-8")
-        threading.Timer(0.1, lambda: path.write_text(winner_key, encoding="utf-8")).start()
-        return real_open(target, flags, mode)
+    def racing_link(source, target):
+        path.write_text(winner_key, encoding="utf-8")  # the other process published first
+        return real_link(source, target)
 
-    monkeypatch.setattr(sessions.os, "open", racing_open)
+    monkeypatch.setattr(sessions.os, "link", racing_link)
     assert auth.get_jwt_secret_key() == winner_key
     assert list(data_dir.iterdir()) == [path]
 
 
-def test_get_jwt_secret_key_removes_a_partially_written_file(monkeypatch, tmp_path):
-    monkeypatch.setenv("DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("JWT_SECRET_KEY", "")
-    auth = reload_auth()
+def test_get_jwt_secret_key_publishes_only_a_complete_key(monkeypatch, tmp_path):
+    """The final name appears only through the link, after the key is written and fsynced."""
+    data_dir, auth = _fresh_key_dir(monkeypatch, tmp_path)
     from another_s3_manager.access import sessions
 
-    def full_disk(_size):
-        raise OSError(28, "No space left on device")
+    path = data_dir / "jwt_secret"
+    seen = []
+    real_link = os.link
 
-    monkeypatch.setattr(sessions.secrets, "token_urlsafe", full_disk)
-    with pytest.raises(ValueError, match="could not be created or read"):
+    def checking_link(source, target):
+        seen.append((path.exists(), len(Path(source).read_text(encoding="utf-8"))))
+        return real_link(source, target)
+
+    monkeypatch.setattr(sessions.os, "link", checking_link)
+    key = auth.get_jwt_secret_key()
+    assert seen == [(False, len(key))] and len(key) >= 64
+    assert list(data_dir.iterdir()) == [path]
+
+
+class _Killed(BaseException):
+    """Stands in for SIGKILL / power loss mid-write."""
+
+
+@pytest.mark.parametrize("crash_at", ["write", "fsync"])
+def test_crash_before_publication_leaves_no_final_file(monkeypatch, tmp_path, crash_at):
+    data_dir, auth = _fresh_key_dir(monkeypatch, tmp_path)
+    from another_s3_manager.access import sessions
+
+    def killed(*_args):
+        raise _Killed()
+
+    if crash_at == "write":
+        monkeypatch.setattr(sessions, "_write_exclusive", lambda *_a: killed())
+    else:
+        monkeypatch.setattr(sessions.os, "fsync", killed)
+    with pytest.raises(_Killed):
         auth.get_jwt_secret_key()
-    assert not (tmp_path / "jwt_secret").exists()
+    assert not (data_dir / "jwt_secret").exists()
+    # The next start generates a key normally.
+    monkeypatch.undo()
+    monkeypatch.setenv("DATA_DIR", str(data_dir))
+    monkeypatch.setenv("JWT_SECRET_KEY", "")
+    assert len(reload_auth().get_jwt_secret_key()) >= 64
+
+
+def test_short_key_file_error_says_how_to_recover(monkeypatch, tmp_path):
+    data_dir, auth = _fresh_key_dir(monkeypatch, tmp_path)
+    path = data_dir / "jwt_secret"
+    path.write_text("", encoding="utf-8")
+    with pytest.raises(ValueError) as caught:
+        auth.get_jwt_secret_key()
+    assert str(caught.value).endswith(
+        f"empty or too short; delete {path} to generate a new key (existing sessions will be signed out)"
+    )
+
+
+def test_publication_without_hard_links_is_exclusive(monkeypatch, tmp_path):
+    data_dir, auth = _fresh_key_dir(monkeypatch, tmp_path)
+    from another_s3_manager.access import sessions
+
+    def no_links(_source, _target):
+        raise OSError(1, "Operation not permitted")
+
+    monkeypatch.setattr(sessions.os, "link", no_links)
+    path = data_dir / "jwt_secret"
+    assert sessions._create_secret_file(path) is True
+    first = path.read_text(encoding="utf-8")
+    assert len(first) >= 64
+    assert sessions._create_secret_file(path) is False
+    assert path.read_text(encoding="utf-8") == first
+    assert list(data_dir.iterdir()) == [path]
 
 
 def test_get_jwt_secret_key_fails_closed_when_config_is_unreadable(monkeypatch, tmp_path):
