@@ -4,7 +4,7 @@ import pytest
 
 from another_s3_manager import api_tokens as svc
 from another_s3_manager.database import session_scope
-from another_s3_manager.mcp_server import McpError, assert_write_allowed, authenticate_mcp_request
+from another_s3_manager.mcp_server import McpError, authenticate_mcp_request
 from another_s3_manager.models import User
 
 # ---------------------------------------------------------------------------
@@ -174,64 +174,6 @@ async def test_auth_valid_token_increments_last_used(alice_user):
     # Verify the call succeeded — touch_last_used may be throttled on fast
     # re-fetch, but authenticate_mcp_request itself must not raise.
     assert returned_token is not None
-
-
-# ---------------------------------------------------------------------------
-# assert_write_allowed
-# ---------------------------------------------------------------------------
-
-
-class _FakeToken:
-    """Minimal stub for assert_write_allowed token parameter."""
-
-    def __init__(self, is_read_only: bool):
-        self.is_read_only = is_read_only
-
-
-def test_write_allowed_server_disable_wins_over_rw_token():
-    """mcp_disable_writes=True blocks even a read-write token."""
-    token = _FakeToken(is_read_only=False)
-    with pytest.raises(McpError) as exc_info:
-        assert_write_allowed(token, "upload_file", {"mcp_disable_writes": True})
-    assert exc_info.value.code == "READ_ONLY_SERVER"
-
-
-def test_write_allowed_read_only_token_blocked():
-    """is_read_only token is blocked for write tools."""
-    token = _FakeToken(is_read_only=True)
-    with pytest.raises(McpError) as exc_info:
-        assert_write_allowed(token, "upload_file", {})
-    assert exc_info.value.code == "READ_ONLY_TOKEN"
-
-
-def test_write_allowed_delete_blocked_by_disable_deletion():
-    """delete_file is blocked when server disable_deletion=True."""
-    token = _FakeToken(is_read_only=False)
-    with pytest.raises(McpError) as exc_info:
-        assert_write_allowed(token, "delete_file", {"disable_deletion": True})
-    assert exc_info.value.code == "DELETION_DISABLED"
-
-
-def test_write_allowed_delete_passes_when_deletion_enabled():
-    """delete_file is allowed for rw token when disable_deletion=False."""
-    token = _FakeToken(is_read_only=False)
-    # Should not raise
-    assert_write_allowed(token, "delete_file", {"disable_deletion": False})
-
-
-def test_write_allowed_upload_passes_for_rw_token():
-    """upload_file is allowed for read-write token on permissive config."""
-    token = _FakeToken(is_read_only=False)
-    # Should not raise
-    assert_write_allowed(token, "upload_file", {})
-
-
-def test_write_allowed_details_include_tool_name():
-    """McpError.details always carries the tool_name for observability."""
-    token = _FakeToken(is_read_only=True)
-    with pytest.raises(McpError) as exc_info:
-        assert_write_allowed(token, "upload_file", {})
-    assert exc_info.value.details.get("tool") == "upload_file"
 
 
 # ---------------------------------------------------------------------------

@@ -27,19 +27,7 @@ def bucket_request(client, endpoint, role, headers):
     return client.get(url, params=params, headers=headers)
 
 
-@pytest.mark.parametrize("endpoint", ENDPOINTS)
-@pytest.mark.parametrize(
-    "role,actor,expected",
-    [
-        (None, "member", 400),
-        ("", "member", 400),
-        (" \t ", "member", 400),
-        ("Unknown", "admin", 400),
-        ("Unknown", "member", 403),
-        ("Default", "denied", 403),
-    ],
-)
-def test_bucket_role_validation(app_client, mocker, endpoint, role, actor, expected):
+def _assert_bucket_role_validation(app_client, mocker, endpoint, role, actor, expected):
     if actor != "admin":
         create_user(actor, password="password123", allowed_roles=[] if actor == "denied" else ["Default", "Unknown"])
     _, headers = login(app_client, actor, "admin123" if actor == "admin" else "password123")
@@ -53,6 +41,34 @@ def test_bucket_role_validation(app_client, mocker, endpoint, role, actor, expec
         assert response.json() == {
             "detail": {"code": "ROLE_REQUIRED", "message": "A role is required for this request."}
         }
+
+
+# Wiring per endpoint: a missing role and a role the actor is not granted. The role-grant matrix
+# itself lives in tests/access/test_access_role_grant.py.
+@pytest.mark.parametrize("endpoint", ENDPOINTS)
+@pytest.mark.parametrize(
+    "role,actor,expected",
+    [
+        (None, "member", 400),
+        ("Default", "denied", 403),
+    ],
+)
+def test_bucket_role_validation(app_client, mocker, endpoint, role, actor, expected):
+    _assert_bucket_role_validation(app_client, mocker, endpoint, role, actor, expected)
+
+
+# The remaining role-value codes, on one endpoint.
+@pytest.mark.parametrize(
+    "role,actor,expected",
+    [
+        ("", "member", 400),
+        (" \t ", "member", 400),
+        ("Unknown", "admin", 400),
+        ("Unknown", "member", 403),
+    ],
+)
+def test_bucket_role_validation_codes(app_client, mocker, role, actor, expected):
+    _assert_bucket_role_validation(app_client, mocker, "files", role, actor, expected)
 
 
 def test_explicit_role_lists_configured_buckets(app_client, mocker):

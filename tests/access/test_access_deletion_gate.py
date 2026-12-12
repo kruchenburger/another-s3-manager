@@ -44,3 +44,29 @@ def test_legacy_gate_does_not_load_config_when_env_disables_deletion(monkeypatch
 
     monkeypatch.setattr(config, "load_config", unexpected_load)
     assert config.is_deletion_disabled() is True
+
+
+@pytest.mark.parametrize(
+    "env,cfg_flag,expected",
+    [
+        pytest.param(None, False, False, id="neither"),
+        pytest.param("true", False, True, id="env-only"),
+        pytest.param(None, True, True, id="config-only"),
+        pytest.param("true", True, True, id="both"),
+    ],
+)
+def test_access_deletion_gate_config_wrapper_matches_policy(monkeypatch, env, cfg_flag, expected):
+    from another_s3_manager import config as config_mod
+
+    if env is None:
+        monkeypatch.delenv("DISABLE_DELETION", raising=False)
+    else:
+        monkeypatch.setenv("DISABLE_DELETION", env)
+    assert config_mod.is_deletion_disabled({"disable_deletion": cfg_flag}) is expected
+
+
+def test_access_deletion_gate_config_wrapper_env_case_insensitive(monkeypatch):
+    from another_s3_manager import config as config_mod
+
+    monkeypatch.setenv("DISABLE_DELETION", "TRUE")
+    assert config_mod.is_deletion_disabled({"disable_deletion": False}) is True

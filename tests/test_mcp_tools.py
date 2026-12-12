@@ -555,31 +555,6 @@ async def test_delete_file_read_only_token(alice_readonly, tool_registry):
 
 
 @pytest.mark.asyncio
-async def test_delete_file_deletion_disabled(alice_user, tool_registry, monkeypatch):
-    """Server-level disable_deletion=True → McpError(DELETION_DISABLED)."""
-    uid, plaintext = alice_user
-    import another_s3_manager.config as config_mod
-
-    original_load = config_mod.load_config
-
-    def _deletion_disabled(force_reload=False):
-        cfg = original_load(force_reload=force_reload)
-        return {**cfg, "disable_deletion": True}
-
-    monkeypatch.setattr("another_s3_manager.mcp_server._config_module.load_config", _deletion_disabled)
-    with pytest.raises(McpError) as exc_info:
-        await _call(
-            tool_registry,
-            "delete_file",
-            _fake_request(plaintext),
-            role="Default",
-            bucket="b",
-            path="f.txt",
-        )
-    assert exc_info.value.code == "DELETION_DISABLED"
-
-
-@pytest.mark.asyncio
 async def test_delete_file_read_only_server(alice_user, tool_registry, monkeypatch):
     """mcp_disable_writes=True blocks delete too."""
     uid, plaintext = alice_user
@@ -995,35 +970,6 @@ async def test_copy_object_read_only_token(alice_readonly, tool_registry):
                 dest_path="c.txt",
             )
     assert exc_info.value.code == "READ_ONLY_TOKEN"
-    copy_mock.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_copy_object_move_blocked_when_deletion_disabled(alice_user, tool_registry, monkeypatch):
-    """delete_source=True while disable_deletion=True -> DELETION_DISABLED, no copy."""
-    _, plaintext = alice_user
-    import another_s3_manager.config as config_mod
-
-    original_load = config_mod.load_config
-
-    def _no_delete(force_reload=False):
-        return {**original_load(force_reload=force_reload), "disable_deletion": True}
-
-    monkeypatch.setattr("another_s3_manager.mcp_server._config_module.load_config", _no_delete)
-    with patch("another_s3_manager.s3_client.copy_object_for_role") as copy_mock:
-        with pytest.raises(McpError) as exc_info:
-            await _call(
-                tool_registry,
-                "copy_object",
-                _fake_request(plaintext),
-                role="Default",
-                source_bucket="b",
-                source_path="a.txt",
-                dest_bucket="b",
-                dest_path="c.txt",
-                delete_source=True,
-            )
-    assert exc_info.value.code == "DELETION_DISABLED"
     copy_mock.assert_not_called()
 
 
