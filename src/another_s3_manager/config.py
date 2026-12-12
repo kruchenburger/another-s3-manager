@@ -17,6 +17,7 @@ from another_s3_manager.constants import (
     CONFIG_FILE,
     DEFAULT_MAX_CLIENT_LOAD,
     DEFAULT_MAX_FILE_SIZE,
+    DEFAULT_PRESIGNED_URL_DEFAULT_TTL,
     DEFAULT_PRESIGNED_URL_MAX_TTL,
 )
 
@@ -345,8 +346,6 @@ def _migrate_config(config: Dict[str, Any]) -> bool:
         config["mcp_list_max_page_size"] = 10_000
         config_modified = True
     if "presigned_url_default_ttl" not in config or "presigned_url_max_ttl" not in config:
-        from another_s3_manager.constants import DEFAULT_PRESIGNED_URL_DEFAULT_TTL, DEFAULT_PRESIGNED_URL_MAX_TTL
-
         if "presigned_url_default_ttl" not in config:
             config["presigned_url_default_ttl"] = int(
                 os.getenv("PRESIGNED_URL_DEFAULT_TTL", str(DEFAULT_PRESIGNED_URL_DEFAULT_TTL))

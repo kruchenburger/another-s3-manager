@@ -195,6 +195,7 @@ forbidden_modules = [
     "another_s3_manager.auth",
     "another_s3_manager.access",
     "another_s3_manager.config",
+    "another_s3_manager.constants",
     "another_s3_manager.s3_client",
     "another_s3_manager.move_jobs",
     "another_s3_manager.move_reservations",
