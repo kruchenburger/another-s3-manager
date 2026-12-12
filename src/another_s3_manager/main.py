@@ -13,6 +13,7 @@ import base64
 import json
 import logging
 import os
+import re
 import secrets as _secrets
 import sys
 import time
@@ -1683,6 +1684,8 @@ async def get_config(
 
     # Resolve presigned URL TTL bounds (config → env → hardcoded defaults).
     presigned_url_default_ttl, presigned_url_max_ttl = resolve_presigned_ttls(config)
+    # Show the default the routes actually grant (Storage clamps it into [floor, max]).
+    presigned_url_default_ttl = storage.clamp_presigned_ttl(presigned_url_default_ttl, presigned_url_max_ttl)
 
     env_role_names = config_module.env_role_names()
 
@@ -3084,8 +3087,10 @@ async def serve_spa(full_path: str):
     if full_path in _RESERVED_EXACT or full_path.startswith(_RESERVED_PREFIXES):
         raise HTTPException(status_code=404, detail="Not found")
 
-    # Block path traversal at the route level (storage path rules are for S3 keys)
-    if ".." in full_path or full_path.startswith("/"):
+    # Block path traversal at the route level (storage path rules are for S3 keys). Only a whole
+    # ".." segment is traversal: deep links such as /r/x/b/y/p/report..dir must reload; the
+    # resolve() containment check below still guards the file read.
+    if full_path.startswith("/") or ".." in re.split(r"[/\\]", full_path):
         raise HTTPException(status_code=400, detail="Invalid path")
 
     if full_path:

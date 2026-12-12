@@ -5,7 +5,12 @@ S3 client, constants or framework (enforced by import-linter).
 """
 
 from another_s3_manager.storage.errors import InvalidPath, PresignedTtlOutOfRange, UploadTooLarge
-from another_s3_manager.storage.limits import PRESIGNED_URL_MIN_TTL, check_upload_size, grant_presigned_ttl
+from another_s3_manager.storage.limits import (
+    PRESIGNED_URL_MIN_TTL,
+    check_upload_size,
+    clamp_presigned_ttl,
+    grant_presigned_ttl,
+)
 from another_s3_manager.storage.paths import (
     PathMode,
     check_folder_path,
@@ -30,6 +35,7 @@ __all__ = [
     "UploadTooLarge",
     "check_folder_path",
     "check_upload_size",
+    "clamp_presigned_ttl",
     "delete_target",
     "destination_key",
     "exact_key",

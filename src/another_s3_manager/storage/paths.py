@@ -27,8 +27,13 @@ def _has_dot_dot_segment(value: str) -> bool:
     return ".." in value.split("/")
 
 
-def object_key(raw: str, *, mode: PathMode) -> str:
-    """Validate and normalize an exact object key supplied by a caller."""
+def object_key(raw: str, *, mode: PathMode, allow_folder_key: bool = True) -> str:
+    """Validate and normalize an exact object key supplied by a caller.
+
+    ``allow_folder_key=False`` (MCP object tools) refuses a key ending in ``/`` with
+    ``FOLDER_KEY`` instead of stripping it, so ``"folder/"`` can never address an
+    object named ``folder``. Web routes keep the default (the slash is stripped).
+    """
     if mode == "lenient":
         return raw
     if not raw:
@@ -43,6 +48,8 @@ def object_key(raw: str, *, mode: PathMode) -> str:
     # "a..b.txt" is an ordinary key name.
     if path.startswith("/") or _has_dot_dot_segment(path):
         raise InvalidPath("PATH_TRAVERSAL", "Invalid path: path traversal not allowed")
+    if not allow_folder_key and path.endswith("/"):
+        raise InvalidPath("FOLDER_KEY", 'Invalid path: a key ending in "/" is a folder, not an object')
 
     # Strip trailing slashes (a leading "/" was already rejected above).
     path = path.strip("/")
@@ -79,8 +86,9 @@ def delete_target(raw: str, *, mode: PathMode) -> str:
         return raw
     # Capture the directory signal from the RAW value: object_key strips every
     # trailing "/" (and surrounding whitespace), so "folder/" would otherwise
-    # degrade to a single-object delete of "folder".
-    wants_dir = isinstance(raw, str) and raw.rstrip().endswith("/")
+    # degrade to a single-object delete of "folder". The "/" must be the very last
+    # character: "a/ " or "logs/\n" is never a recursive folder delete.
+    wants_dir = isinstance(raw, str) and raw.endswith("/")
     path = object_key(raw, mode="strict")
     if not path:
         raise InvalidPath("ROOT_PATH", "Cannot delete root path")

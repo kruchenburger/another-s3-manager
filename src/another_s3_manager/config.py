@@ -17,6 +17,8 @@ from another_s3_manager.constants import (
     CONFIG_FILE,
     DEFAULT_MAX_CLIENT_LOAD,
     DEFAULT_MAX_FILE_SIZE,
+    DEFAULT_PRESIGNED_URL_DEFAULT_TTL,
+    DEFAULT_PRESIGNED_URL_MAX_TTL,
 )
 
 logger = logging.getLogger(__name__)
@@ -429,8 +431,6 @@ def _migrate_config(config: Dict[str, Any]) -> bool:
         config["mcp_list_max_page_size"] = 10_000
         config_modified = True
     if "presigned_url_default_ttl" not in config or "presigned_url_max_ttl" not in config:
-        from another_s3_manager.constants import DEFAULT_PRESIGNED_URL_DEFAULT_TTL, DEFAULT_PRESIGNED_URL_MAX_TTL
-
         if "presigned_url_default_ttl" not in config:
             config["presigned_url_default_ttl"] = int(
                 os.getenv("PRESIGNED_URL_DEFAULT_TTL", str(DEFAULT_PRESIGNED_URL_DEFAULT_TTL))
@@ -450,8 +450,6 @@ def _migrate_config(config: Dict[str, Any]) -> bool:
 def _get_default_config() -> Dict[str, Any]:
     """Get default configuration."""
     from another_s3_manager.constants import (
-        DEFAULT_PRESIGNED_URL_DEFAULT_TTL,
-        DEFAULT_PRESIGNED_URL_MAX_TTL,
         DEFAULT_PREVIEW_TEXT_EXTENSIONS,
         DEFAULT_UPLOAD_INLINE_EXTENSIONS,
     )
@@ -494,11 +492,7 @@ def resolve_presigned_ttls(config: Dict[str, Any]) -> tuple[int, int]:
     has default > max, the effective default is min(default, max) (logged).
     Garbage values fall back to the hardcoded defaults.
     """
-    from another_s3_manager.constants import (
-        DEFAULT_PRESIGNED_URL_DEFAULT_TTL,
-        DEFAULT_PRESIGNED_URL_MAX_TTL,
-        PRESIGNED_URL_HARD_CEILING,
-    )
+    from another_s3_manager.constants import PRESIGNED_URL_HARD_CEILING
 
     def _coerce(value: Any, env_name: str, fallback: int) -> int:
         if value is None:

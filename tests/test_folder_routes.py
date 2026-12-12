@@ -70,14 +70,10 @@ def test_required_role_without_s3(session, monkeypatch, query, status):
 
 
 # env x config is covered once by tests/access/test_access_deletion_gate.py; the config cell proves the wiring.
-@pytest.mark.parametrize("gate", ["config"])
-def test_deletion_gate_allows_new_folder(session, monkeypatch, gate):
-    client, s3, headers = session
-    if gate == "env":
-        monkeypatch.setenv("DISABLE_DELETION", "true")
-    else:
-        cfg = moves.config.load_config()
-        moves.config.save_config({**cfg, "disable_deletion": True})
+def test_deletion_gate_allows_new_folder(session):
+    client, _, headers = session
+    cfg = moves.config.load_config()
+    moves.config.save_config({**cfg, "disable_deletion": True})
     assert (
         client.post(
             "/api/buckets/folder-routes/folders?role=Default", json={"path": "new"}, headers=headers

@@ -149,12 +149,15 @@ call it and translate its error.
   whose text is the web route's message. Web routes and MCP tools both use
   `mode="strict"`: whitespace and trailing `/` stripped; a leading `/`, a `..` path
   segment (not `..` inside a name), control characters and keys over 1024 UTF-8 bytes
-  refused. MCP maps `InvalidPath` in one table (`INVALID_PATH`, `KEY_TOO_LONG`,
-  `ROOT_PATH`). Move/folder routes keep the exact byte-preserving rules; a `..` segment in
+  refused. MCP object tools pass `allow_folder_key=False` (a trailing `/` is refused with
+  `FOLDER_KEY`, not stripped); `delete_target` treats only a raw last-character `/` as a
+  folder. MCP maps `InvalidPath` in one table (`INVALID_PATH`, `KEY_TOO_LONG`,
+  `ROOT_PATH`; unknown codes fall back to `INVALID_PATH`). Move/folder routes keep the exact byte-preserving rules; a `..` segment in
   a new name, folder path or move destination is `NAME_DOT_DOT` (`..` inside a name is
   allowed). The `..` segment rule has one home (`paths.py`) and one SPA mirror
   (`hasDotDotSegment` in `folderOperations.ts`). MCP `presigned_url`
-  uses `resolve_presigned_ttls` like web but clamps instead of rejecting. Limit values are resolved only by
+  uses `resolve_presigned_ttls` like web but clamps instead of rejecting; the default is
+  clamped into `[60, max]` by `storage.clamp_presigned_ttl` (also shown by `/api/config`). Limit values are resolved only by
   `config.py` (`resolve_max_file_size`, `resolve_presigned_ttls`,
   `resolve_max_client_load`, `resolve_global_read_cap`, `resolve_move_max_objects`).
   The MCP read cap is `access.effective_read_cap`.
