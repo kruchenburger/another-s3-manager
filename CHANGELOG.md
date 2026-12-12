@@ -26,6 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The Roles page marks it "key from environment" and locks its connection fields. Choosing
   SSE-C before the variable exists saves; the role refuses requests until the key is set
   and ASM restarts.
+- A missing SSE-C key never stops ASM: startup logs one WARNING naming the role and the
+  variable, and that role alone refuses its S3 requests (`SSE_TYPE=SSE-C` without `SSE_KEY`
+  included).
 - The KMS key ID stays in the export but never appears in `GET /api/config`, the logs or
   error texts: S3 error messages lose the role's key ID and any KMS ARN before they reach
   an HTTP answer, an MCP error or a log line. The Roles form can switch a stored key ID back
@@ -35,8 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `SSE_TYPE` no longer stops startup; it maps onto the environment roles as above.
   Startup refuses, with one CRITICAL line naming the role and variable and exit code 1,
-  an SSE-C key that is not exactly 32 bytes, a missing key variable, SSE-C over plain HTTP
-  and SSE-C with certificate checks off (`verify_ssl: false`,
+  unsafe or malformed setups: an SSE-C key that is not exactly 32 bytes, two SSE-C roles on
+  one variable, invalid values, SSE-C over plain HTTP and SSE-C with certificate checks off (`verify_ssl: false`,
   `S3_<n>_SKIP_SSL_VERIFICATION=true`): the key travels with every request. Trust a
   self-signed endpoint with `AWS_CA_BUNDLE`, which ASM now honours whenever checks are on.
 - Temporary links are refused for SSE-C roles (409 `PRESIGN_UNAVAILABLE`, MCP error of the

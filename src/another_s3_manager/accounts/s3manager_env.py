@@ -76,7 +76,6 @@ _TEMPLATES = {
     "signature_invalid": "{var} must be V4, V4Streaming or V2 (got {value!r})",
     "lookup_invalid": "{var} must be Auto, Path or DNS (got {value!r})",
     "bucket_name_invalid": "BUCKET_NAME contains an invalid bucket name {value!r}",
-    "sse_c_key_missing": "SSE_TYPE=SSE-C needs SSE_KEY (exactly 32 bytes)",
     "root_url_refused": (
         "ROOT_URL: ASM must be served at the root of its host name; use a separate host name instead of a "
         "path prefix and remove ROOT_URL"
@@ -103,6 +102,10 @@ _TEMPLATES = {
     "list_recursive_ignored": "LIST_RECURSIVE is ignored: ASM lists one folder level at a time; MCP list_files has recursive",
     "show_versions_ignored": "SHOW_VERSIONS is ignored: ASM shows only current object versions",
     "show_metadata_ignored": "SHOW_METADATA=false is ignored: ASM does not hide object metadata",
+    "sse_c_key_missing": (
+        "SSE_TYPE=SSE-C without SSE_KEY: these roles refuse their S3 requests until SSE_KEY "
+        "(exactly 32 bytes) is set and ASM restarts"
+    ),
     "sse_type_unknown": "SSE_TYPE has an unknown value and is ignored (s3manager treats it as off)",
     "sse_key_ignored": "SSE_KEY is ignored without SSE_TYPE; its value is not logged",
     "sse_key_ignored_with_sse": "SSE_KEY is ignored with SSE_TYPE=SSE; its value is not logged",
@@ -354,11 +357,12 @@ def _app_options(environ: Mapping[str, str], report: _Report) -> dict:
         if sse_key:
             extra["sse_kms_key_id"] = sse_key
     elif sse_type == "SSE-C":
-        if sse_key:
-            extra["sse_type"] = _SSE_TYPES[sse_type]
-            extra["sse_customer_key_env"] = "SSE_KEY"
-        else:
-            report.refuse("sse_c_key_missing")
+        # Fail closed per role: without the key every request of these roles is refused,
+        # the instance (and its other roles) still starts.
+        extra["sse_type"] = _SSE_TYPES[sse_type]
+        extra["sse_customer_key_env"] = "SSE_KEY"
+        if not sse_key:
+            report.warn("sse_c_key_missing")
     else:
         if sse_type:
             report.warn("sse_type_unknown")

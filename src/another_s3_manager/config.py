@@ -177,7 +177,13 @@ def env_bootstrap() -> accounts.EnvBootstrap:
     errors: list[str] = []
     for role, source in zip(report.roles, report.sources):
         try:
-            resolve_role_encryption(role, from_env=True)
+            # Unsafe or malformed setups only: a missing SSE_KEY is a warning (the parser's)
+            # and those roles refuse their requests.
+            storage.check_encryption_fields(role)
+            key_env = _check_key_variable(role, True)
+            customer_key = _customer_key(key_env)
+            if key_env is not None and customer_key is not None:
+                storage.check_customer_key(key_env, customer_key)
         except storage.InvalidEncryption as error:
             if error.field == "endpoint":
                 where = source
@@ -485,13 +491,13 @@ def resolve_role_encryption(role: Dict[str, Any], *, from_env: Optional[bool] = 
     return storage.encryption_from_role(role, _customer_key(key_env))
 
 
-def check_roles_encryption(roles: list, *, require_keys: bool = False) -> None:
+def check_roles_encryption(roles: list) -> None:
     """Refuse the first config.json role whose encryption settings are invalid (ValueError naming the role).
 
     Callers pass file roles only, so `SSE_KEY` is refused here. Two SSE-C roles may not map to
-    one key variable. A key variable that isn't set is accepted on save and reload (the role
-    refuses its requests until the key exists) and refused at startup (`require_keys=True`);
-    a set key must be exactly 32 bytes.
+    one key variable. A key variable that isn't set is accepted everywhere (save, reload,
+    startup): that role alone refuses its requests until the key exists. A set key must be
+    exactly 32 bytes.
     """
     variables: Dict[str, Any] = {}
     for role in roles or []:
@@ -505,8 +511,6 @@ def check_roles_encryption(roles: list, *, require_keys: bool = False) -> None:
                 customer_key = _customer_key(key_env)
                 if customer_key is not None:
                     storage.check_customer_key(key_env, customer_key)
-                elif require_keys:
-                    raise storage.InvalidEncryption(key_env, "is not set; it must hold the 32-byte SSE-C key")
         except storage.InvalidEncryption as error:
             raise ValueError(f"role '{name}': {error}") from None
         if key_env is not None:
@@ -519,10 +523,12 @@ def check_roles_encryption(roles: list, *, require_keys: bool = False) -> None:
 
 
 def check_file_roles_encryption_at_startup() -> None:
-    """Startup refusal for config.json encryption (ValueError naming the role and variable).
+    """Startup refusal for unsafe or malformed config.json encryption (ValueError naming the role).
 
-    Reads the file directly so only encryption problems stop startup; any other invalid
-    content keeps answering with ConfigInvalid until it is fixed, as before.
+    HTTP endpoints, certificate checks off, a wrong key length, variable collisions and invalid
+    values stop startup; a missing key does not (see `missing_sse_keys`). Reads the file
+    directly so only encryption problems stop startup; any other invalid content keeps
+    answering with ConfigInvalid until it is fixed, as before.
     """
     if not CONFIG_FILE.exists():
         return
@@ -533,7 +539,18 @@ def check_file_roles_encryption_at_startup() -> None:
         return
     roles = raw.get("roles") if isinstance(raw, dict) else None
     if isinstance(roles, list):
-        check_roles_encryption(roles, require_keys=True)
+        check_roles_encryption(roles)
+
+
+def missing_sse_keys(roles: list) -> list[tuple[str, str]]:
+    """(role name, variable) for every SSE-C role whose key variable isn't set (startup warnings)."""
+    missing = []
+    for role in roles or []:
+        if isinstance(role, dict) and role.get("sse_type") == "SSE-C":
+            key_env = role.get("sse_customer_key_env")
+            if isinstance(key_env, str) and key_env and not os.environ.get(key_env, ""):
+                missing.append((str(role.get("name")), key_env))
+    return missing
 
 
 def require_role_presign_allowed(role_name: str, config: Optional[Dict[str, Any]] = None) -> None:
@@ -612,8 +629,6 @@ def role_encryption_summary(role: Dict[str, Any]) -> Optional[str]:
         return "SSE-KMS (key ID set)" if role.get("sse_kms_key_id") else "SSE-KMS (default key)"
     if mode == "SSE-C":
         key_env = role.get("sse_customer_key_env")
-        if not os.environ.get(str(key_env), ""):
-            return f"SSE-C (key variable {key_env} is not set)"
         return f"SSE-C (key from {key_env})"
     if mode == "SSE-S3":
         return "SSE-S3"

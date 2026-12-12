@@ -108,10 +108,15 @@ def test_sse_key_ignored_with_sse_warns():
     assert all("sse_kms_key_id" not in role for role in report.roles)
 
 
-def test_sse_c_without_key_refused():
+def test_sse_c_without_key_warns_and_keeps_the_roles():
+    """Fail closed per role: the roles exist and refuse their requests until SSE_KEY is set."""
     report = parse(SSE_TYPE="SSE-C")
-    assert report.errors == ("SSE_TYPE=SSE-C needs SSE_KEY (exactly 32 bytes)",)
-    assert report.roles == ()
+    assert report.errors == ()
+    assert report.warnings == (
+        "SSE_TYPE=SSE-C without SSE_KEY: these roles refuse their S3 requests until SSE_KEY "
+        "(exactly 32 bytes) is set and ASM restarts",
+    )
+    assert all(role["sse_type"] == "SSE-C" and role["sse_customer_key_env"] == "SSE_KEY" for role in report.roles)
 
 
 @pytest.mark.parametrize("value", ["sse", "kms", "SSE-S3", "aws:kms"])

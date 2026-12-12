@@ -113,36 +113,9 @@ def test_startup_logs_encryption_without_values(monkeypatch, tmp_path, main_log)
     assert KMS_ID not in main_log.text and KEY not in main_log.text
 
 
-@pytest.mark.parametrize(
-    ("fields", "expected"),
-    [
-        (
-            {"sse_customer_key_env": "ASM_SSE_KEY_SSEC"},
-            "config.json: role 'ssec': ASM_SSE_KEY_SSEC: is not set; it must hold the 32-byte SSE-C key",
-        ),
-        (
-            {"sse_customer_key_env": "ASM_SSE_KEY_SSEC", "endpoint_url": "http://minio:9000", "use_ssl": False},
-            "config.json: role 'ssec': endpoint: SSE-C sends the key with every request; use an HTTPS endpoint",
-        ),
-    ],
-    ids=["missing-key", "http-endpoint"],
-)
-def test_serve_refuses_invalid_file_role_encryption_with_exit_1(tmp_path, fields, expected):
-    """The image entry point: one CRITICAL line naming the role and variable, exit 1, no traceback."""
-    import json
+def _startup_env(tmp_path, role):
     import os
-    import subprocess
-    import sys
 
-    role = {
-        "name": "ssec",
-        "type": "s3_compatible",
-        "access_key_id": "AK",
-        "secret_access_key": "file-secret-9c1e",
-        "endpoint_url": "https://minio:9000",
-        "sse_type": "SSE-C",
-        **fields,
-    }
     (tmp_path / "config.json").write_text(json.dumps({"roles": [role]}), encoding="utf-8")
     env = {key: value for key, value in os.environ.items() if not key.startswith(("S3_", "ASM_SSE_KEY_"))}
     env.pop("SSE_KEY", None)
@@ -151,9 +124,30 @@ def test_serve_refuses_invalid_file_role_encryption_with_exit_1(tmp_path, fields
         {
             "DATA_DIR": str(tmp_path),
             "JWT_SECRET_KEY": "test-secret-key",
+            "ADMIN_PASSWORD": "Startup-Test-Pass-7c2b",
             "S3_FILE_MANAGER_CONFIG": str(tmp_path / "config.json"),
         }
     )
+    return env
+
+
+SSEC_FILE_ROLE = {
+    "name": "ssec",
+    "type": "s3_compatible",
+    "access_key_id": "AK",
+    "secret_access_key": "file-secret-9c1e",
+    "endpoint_url": "https://minio:9000",
+    "sse_type": "SSE-C",
+    "sse_customer_key_env": "ASM_SSE_KEY_SSEC",
+}
+
+
+def test_serve_refuses_an_http_sse_c_endpoint_with_exit_1(tmp_path):
+    """Unsafe setups stop the image entry point: one CRITICAL line naming the role, exit 1, no traceback."""
+    import subprocess
+    import sys
+
+    env = _startup_env(tmp_path, {**SSEC_FILE_ROLE, "endpoint_url": "http://minio:9000", "use_ssl": False})
     result = subprocess.run(
         [sys.executable, "-c", "from another_s3_manager.main import serve; serve()"],
         env=env,
@@ -164,6 +158,51 @@ def test_serve_refuses_invalid_file_role_encryption_with_exit_1(tmp_path, fields
     )
     output = result.stdout + result.stderr
     assert result.returncode == 1, output
-    assert expected in output
+    assert "config.json: role 'ssec': endpoint: SSE-C sends the key with every request; use an HTTPS endpoint" in output
     assert "CRITICAL" in output
     assert "Traceback" not in output and "file-secret-9c1e" not in output
+
+
+def test_startup_with_a_missing_sse_c_key_warns_and_completes(tmp_path):
+    """A missing key never stops the instance: one WARNING naming the role and variable, startup finishes."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[1]  # alembic.ini lives there
+    env = _startup_env(tmp_path, SSEC_FILE_ROLE)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from another_s3_manager.main import run_startup_tasks; run_startup_tasks(); print('STARTUP-DONE')",
+        ],
+        env=env,
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert "STARTUP-DONE" in output
+    assert "WARNING" in output
+    assert "role ssec: SSE-C key variable ASM_SSE_KEY_SSEC is not set; the role refuses its S3 requests" in output
+    assert "CRITICAL" not in output and "Traceback" not in output and "file-secret-9c1e" not in output
+
+
+def test_role_without_its_sse_c_key_refuses_its_requests_only(app_client, monkeypatch):
+    """Fail closed per role: the role's S3 requests are refused naming the variable; config stays valid."""
+    from another_s3_manager import s3_client
+
+    monkeypatch.delenv("ASM_SSE_KEY_SSEC", raising=False)
+    write_roles(SSEC_FILE_ROLE, {"name": "plain", "type": "default"})
+    from another_s3_manager import config
+
+    config.load_config(force_reload=True)
+    with pytest.raises(ValueError, match="ASM_SSE_KEY_SSEC: is not set"):
+        s3_client.get_s3_client("ssec")
+    _, headers = login(app_client)
+    response = app_client.get("/api/buckets?role=ssec", headers=headers)
+    assert response.status_code >= 400
+    assert "file-secret-9c1e" not in response.text

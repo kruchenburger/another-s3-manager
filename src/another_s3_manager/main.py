@@ -367,10 +367,20 @@ def _log_role_encryption() -> None:
         summary = config_module.role_encryption_summary(role)
         if summary is not None:
             logger.info("role %s: server-side encryption %s", role.get("name"), summary)
+    # Fail closed per role: the instance starts, that role refuses its S3 requests.
+    for name, variable in config_module.missing_sse_keys(roles):
+        logger.warning(
+            "role %s: SSE-C key variable %s is not set; the role refuses its S3 requests until it is set "
+            "(exactly 32 bytes) and ASM restarts",
+            name,
+            variable,
+        )
 
 
 def refuse_invalid_role_encryption() -> None:
-    """Stop with one CRITICAL line when a config.json role's encryption can't be honoured.
+    """Stop with one CRITICAL line when a config.json role's encryption is unsafe or malformed.
+
+    A missing key is only a warning (`_log_role_encryption`); that role refuses its requests.
 
     Runs in startup, before uvicorn, so the refusal is a plain exit 1 (no lifespan traceback).
     The text names the role and the variable or field, never a key or key ID; it is logged as

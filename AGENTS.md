@@ -168,9 +168,11 @@ call it and translate its error.
   A-Z/0-9 and two SSE-C roles on one variable are refused). A file role whose variable is set
   is operator-managed: `config.check_sse_managed_roles` refuses web saves that create it or
   change anything but description, buckets and `allow_delete` (422; load is unaffected), and
-  `GET /api/config` marks it `sse_key_from_env`. A missing key is accepted on save and reload
-  (the role refuses its requests) and refused at startup (`refuse_invalid_role_encryption`,
-  CRITICAL + exit 1). `config.require_role_presign_allowed` is the one presign entry point
+  `GET /api/config` marks it `sse_key_from_env`. A missing key never stops the instance: save,
+  reload and startup accept it (startup logs one WARNING per role, `config.missing_sse_keys`)
+  and that role alone refuses its S3 requests. Unsafe or malformed setups (HTTP, certificate
+  checks off, wrong key length, collisions, invalid values) stop startup
+  (`refuse_invalid_role_encryption`, CRITICAL + exit 1). `config.require_role_presign_allowed` is the one presign entry point
   (web `/api/me`, the presign route, MCP). `s3_client` applies the parameters with one
   botocore `provide-client-params` handler per client and scrubs KMS key IDs from error
   responses in an `after-call` handler; `verify=None` when checks are on, so `AWS_CA_BUNDLE`

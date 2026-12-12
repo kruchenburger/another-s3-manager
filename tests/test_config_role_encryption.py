@@ -321,13 +321,45 @@ def test_clear_flag_must_be_boolean(app_client, config):
 # ---- Startup (smoke finding) ----
 
 
-def test_startup_check_refuses_a_missing_key_but_load_does_not(config, monkeypatch):
+def test_missing_key_never_stops_startup(config, monkeypatch):
+    """Fail closed per role: startup only warns (missing_sse_keys); the role refuses its requests."""
     monkeypatch.delenv("ASM_SSE_KEY_MINIO", raising=False)
     write(config, [compat_role(**MANAGED)])
-    config.load_config(force_reload=True)  # running process: the role refuses its requests instead
-    with pytest.raises(ValueError) as caught:
+    config.load_config(force_reload=True)
+    config.check_file_roles_encryption_at_startup()
+    assert config.missing_sse_keys(config.file_config()["roles"]) == [("minio", "ASM_SSE_KEY_MINIO")]
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"use_ssl": False},
+        {"verify_ssl": False},
+        {"sse_type": "SSE-X"},
+    ],
+)
+def test_unsafe_or_malformed_setups_stop_startup(config, fields):
+    write(config, [compat_role(**{**MANAGED, **fields})])
+    with pytest.raises(ValueError, match="role 'minio'"):
         config.check_file_roles_encryption_at_startup()
-    assert str(caught.value) == "role 'minio': ASM_SSE_KEY_MINIO: is not set; it must hold the 32-byte SSE-C key"
+
+
+def test_short_key_stops_startup(config, monkeypatch):
+    monkeypatch.setenv("ASM_SSE_KEY_MINIO", "k" * 31)
+    write(config, [compat_role(**MANAGED)])
+    with pytest.raises(ValueError, match="exactly 32 bytes"):
+        config.check_file_roles_encryption_at_startup()
+
+
+def test_env_sse_c_without_key_starts_with_a_warning(config, monkeypatch):
+    set_env(monkeypatch, SSE_C_ENV)
+    report = config.env_bootstrap()
+    assert report.errors == ()
+    (role,) = report.roles
+    assert role["sse_customer_key_env"] == "SSE_KEY"
+    assert any("SSE_TYPE=SSE-C without SSE_KEY" in line for line in report.warnings)
+    with pytest.raises(storage.InvalidEncryption, match="SSE_KEY: is not set"):
+        config.resolve_role_encryption(role)
 
 
 def test_startup_check_ignores_unparsable_files(config):
