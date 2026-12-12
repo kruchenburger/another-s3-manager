@@ -53,7 +53,7 @@ def test_create_s3_client_default(mocker):
     args, kwargs = patched_client.call_args
     assert args[0] == "s3"
     assert kwargs["use_ssl"] is module.S3_USE_SSL
-    assert kwargs["verify"] is module.S3_VERIFY_SSL
+    assert kwargs["verify"] is None  # checks on; botocore honours AWS_CA_BUNDLE
     assert kwargs["config"].signature_version == "s3v4"
     assert "endpoint_url" not in kwargs
 
@@ -265,7 +265,7 @@ def test_create_s3_client_credentials(mocker):
     assert kwargs["aws_secret_access_key"] == "SECRET"
     assert kwargs["region_name"] == "us-east-1"
     assert kwargs["use_ssl"] is module.S3_USE_SSL
-    assert kwargs["verify"] is module.S3_VERIFY_SSL
+    assert kwargs["verify"] is None  # checks on; botocore honours AWS_CA_BUNDLE
     assert kwargs["config"].signature_version == "s3v4"
     assert "endpoint_url" not in kwargs
 
@@ -472,7 +472,7 @@ def test_create_s3_client_s3_compatible_defaults(mocker):
     assert kwargs["aws_secret_access_key"] == "mysecret"
     assert kwargs["endpoint_url"] == "https://s3.example.com"
     assert kwargs["use_ssl"] is True  # Default
-    assert kwargs["verify"] is True  # Default
+    assert kwargs["verify"] is None  # Default: checks on, AWS_CA_BUNDLE honoured
     assert "region_name" not in kwargs
     assert kwargs["config"].signature_version == "s3v4"
 

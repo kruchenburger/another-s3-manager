@@ -10,7 +10,12 @@ import {
 import { useEffect, useState } from "react";
 import { useForm } from "@mantine/form";
 import { notifications } from "@mantine/notifications";
-import { roleAllowsDelete, stripIrrelevantFields } from "@/features/admin/api/roleShape";
+import {
+  managedRoleEdit,
+  roleAllowsDelete,
+  sseKeyEnvError,
+  stripIrrelevantFields,
+} from "@/features/admin/api/roleShape";
 import { RoleFormFields } from "@/components/Admin/RoleFormFields";
 import type { AppConfig, AppRole } from "@/types/api";
 
@@ -41,6 +46,12 @@ const EMPTY_ROLE = {
   role_arn: "",
   endpoint_url: "",
   region: "",
+  sse_type: null,
+  sse_kms_key_id: "",
+  sse_customer_key_env: "",
+  sse_kms_key_id_set: false,
+  sse_kms_key_id_clear: false,
+  sse_key_from_env: false,
 } as AppRole;
 
 interface RoleDrawerProps {
@@ -138,6 +149,16 @@ export function RoleDrawer({
         values.type === "s3_compatible" && (!v || v.trim().length === 0)
           ? "Required for s3_compatible type"
           : null,
+      sse_type: (v, values) => {
+        if (v !== "SSE-C") return null;
+        if (values.type === "s3_compatible" && values.verify_ssl === false) {
+          return "SSE-C sends the key with every request; turn Verify SSL on (trust a self-signed endpoint with AWS_CA_BUNDLE)";
+        }
+        const others = (config?.roles ?? []).filter(
+          (r) => r.name !== (initialRole?.name ?? values.name) && !r.managed_by_env,
+        );
+        return sseKeyEnvError(values.name, others);
+      },
     },
   });
 
@@ -177,6 +198,10 @@ export function RoleDrawer({
         // Missing is the legacy default; malformed values must never enable deletion.
         allow_delete: roleAllowsDelete(initialRole),
         secret_access_key: "",
+        // Hidden by the API like the secret: blank keeps the stored key ID.
+        sse_type: initialRole.sse_type ?? null,
+        sse_kms_key_id: "",
+        sse_kms_key_id_clear: false,
       };
       form.setInitialValues(populated);
       form.setValues(populated);
@@ -225,7 +250,12 @@ export function RoleDrawer({
   };
 
   const onEditFormSubmit = form.onSubmit((values) => {
-    onSubmit(stripIrrelevantFields(values), {
+    // A role whose SSE-C key is in the environment goes back as received, plus the three
+    // editable fields; the parent's stripIrrelevantFields passes it through unchanged.
+    const role = initialRole?.sse_key_from_env
+      ? managedRoleEdit(initialRole, values)
+      : stripIrrelevantFields(values);
+    onSubmit(role, {
       mode: "edit",
       previousName: initialRole?.name,
     });
@@ -238,6 +268,9 @@ export function RoleDrawer({
   const previewRole = stripIrrelevantFields({ ...form.values });
   if (previewRole.secret_access_key) {
     previewRole.secret_access_key = REDACTED;
+  }
+  if (previewRole.sse_kms_key_id) {
+    previewRole.sse_kms_key_id = REDACTED;
   }
   const previewJson = JSON.stringify(previewRole, null, 2);
 
@@ -302,7 +335,7 @@ export function RoleDrawer({
                 <Stack gap="md" mt="md">
                   <Title order={4}>Review</Title>
                   <JsonInput
-                    label="Role JSON (secret_access_key masked)"
+                    label="Role JSON (secrets masked)"
                     autosize
                     minRows={8}
                     value={previewJson}
@@ -361,6 +394,7 @@ export function RoleDrawer({
               form={form}
               disabled={readOnly}
               mode="edit"
+              connectionLocked={initialRole?.sse_key_from_env === true}
               invalidDeletePermission={
                 initialRole !== undefined &&
                 Object.prototype.hasOwnProperty.call(initialRole, "allow_delete") &&

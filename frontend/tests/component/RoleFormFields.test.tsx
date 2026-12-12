@@ -29,6 +29,7 @@ function renderFields(props: {
   step: "type" | "credentials" | "all";
   mode?: "create" | "edit";
   disabled?: boolean;
+  connectionLocked?: boolean;
 }) {
   const form = makeForm(props.initial ?? {});
   return render(
@@ -38,6 +39,7 @@ function renderFields(props: {
         step={props.step}
         mode={props.mode ?? "create"}
         disabled={props.disabled}
+        connectionLocked={props.connectionLocked}
       />
     </MantineProvider>,
   );
@@ -136,4 +138,83 @@ it("preserves a disabled delete permission in read-only mode", () => {
 it.each([null, "false", 0, undefined])("renders present invalid delete value %s as off", (value) => {
   renderFields({ step: "all", initial: { allow_delete: value } as unknown as Partial<AppRole> });
   expect(screen.getByRole("switch", { name: /^Allow deleting files/ })).not.toBeChecked();
+});
+
+describe("RoleFormFields encryption", () => {
+  it("shows no key fields while encryption is off", () => {
+    renderFields({ step: "all", initial: { type: "default" } });
+    expect(screen.getByDisplayValue("Off")).toBeInTheDocument();
+    expect(screen.queryByLabelText(/KMS key ID/)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/Key variable/)).not.toBeInTheDocument();
+  });
+
+  it("SSE-KMS: optional key ID, with a keep-current hint when one is stored", () => {
+    renderFields({
+      step: "all",
+      mode: "edit",
+      initial: { type: "default", sse_type: "SSE-KMS", sse_kms_key_id: "", sse_kms_key_id_set: true },
+    });
+    expect(screen.getByLabelText(/KMS key ID \(optional\)/)).toHaveAttribute(
+      "placeholder",
+      "Leave empty to keep the current key ID",
+    );
+  });
+
+  it("SSE-KMS on a new role: empty means the bucket's default key", () => {
+    renderFields({ step: "all", initial: { type: "default", sse_type: "SSE-KMS" } });
+    expect(screen.getByLabelText(/KMS key ID \(optional\)/)).toHaveAttribute(
+      "placeholder",
+      "Leave empty for the bucket's default key",
+    );
+  });
+
+  it("SSE-C: the key variable is derived from the role name and read-only", () => {
+    renderFields({ step: "all", initial: { type: "default", name: "team-a", sse_type: "SSE-C" } });
+    const variable = screen.getByLabelText(/Key variable/);
+    expect(variable).toHaveValue("ASM_SSE_KEY_TEAM_A");
+    expect(variable).toHaveAttribute("readonly");
+    expect(screen.queryByLabelText(/KMS key ID/)).not.toBeInTheDocument();
+  });
+});
+
+describe("RoleFormFields operator-managed SSE-C role", () => {
+  const managed: Partial<AppRole> = {
+    type: "s3_compatible",
+    name: "vault",
+    endpoint_url: "https://minio:9000",
+    sse_type: "SSE-C",
+    sse_key_from_env: true,
+  };
+
+  it("locks connection and encryption fields, keeps description, buckets and delete editable", () => {
+    renderFields({ step: "all", mode: "edit", initial: managed, connectionLocked: true });
+    expect(screen.getByText("Key from environment")).toBeInTheDocument();
+    expect(screen.getByLabelText(/Endpoint URL/)).toBeDisabled();
+    expect(screen.getByLabelText(/Access key ID/)).toBeDisabled();
+    expect(screen.getByLabelText("Verify SSL")).toBeDisabled();
+    expect(screen.getByLabelText(/^Description/)).not.toBeDisabled();
+    expect(screen.getByRole("switch", { name: /Allow deleting files/ })).not.toBeDisabled();
+    expect(screen.getByLabelText(/Key variable/)).toHaveValue("ASM_SSE_KEY_VAULT");
+  });
+
+  it("tells the admin to set the variable and restart while the key is missing", () => {
+    renderFields({
+      step: "all",
+      initial: { ...managed, sse_key_from_env: false },
+    });
+    expect(
+      screen.getByText(/Set ASM_SSE_KEY_VAULT to exactly 32 bytes and restart ASM/),
+    ).toBeInTheDocument();
+  });
+
+  it("offers the bucket's default key when a KMS key ID is stored", () => {
+    renderFields({
+      step: "all",
+      mode: "edit",
+      initial: { type: "default", sse_type: "SSE-KMS", sse_kms_key_id_set: true },
+    });
+    expect(
+      screen.getByLabelText("Use the bucket's default key instead of the stored key ID"),
+    ).toBeInTheDocument();
+  });
 });

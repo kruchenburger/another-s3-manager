@@ -1,0 +1,85 @@
+# Server-side encryption smoke (ASM-85): MinIO with its built-in KMS key and TLS.
+#
+# MINIO_KMS_SECRET_KEY turns on SSE-S3 and SSE-KMS (key ID `asm-smoke-key`) without KES.
+# SSE-C needs TLS, so MinIO serves a self-signed certificate from docker/sse/certs/
+# (git-ignored). Generate it once:
+#
+#   mkdir -p docker/sse/certs && openssl req -x509 -newkey rsa:2048 -nodes -days 30 \
+#     -subj "/CN=minio" -addext "subjectAltName=DNS:minio,DNS:localhost" \
+#     -keyout docker/sse/certs/private.key -out docker/sse/certs/public.crt
+#
+# One pass per mode, each with the same s3manager-style environment (role "local"):
+#
+#   export SMOKE_ADMIN_PASSWORD=... APP_IMAGE=<image>
+#   export MINIO_KMS_SECRET_KEY="asm-smoke-key:$(openssl rand -base64 32)"
+#   SSE_TYPE=SSE                                docker compose -f docker/docker-compose.sse.yml up -d
+#   SSE_TYPE=KMS   SSE_KEY=asm-smoke-key        docker compose -f docker/docker-compose.sse.yml up -d
+#   SSE_TYPE=SSE-C SSE_KEY=<exactly 32 bytes>   docker compose -f docker/docker-compose.sse.yml up -d
+#
+# ASM trusts the self-signed certificate through AWS_CA_BUNDLE: SSE-C refuses roles that
+# skip certificate checks, because the key travels with every request.
+# File roles (Admin → Roles) read their SSE-C key from ASM_SSE_KEY_<ROLE NAME>; for a role
+# named "smoke-c" export ASM_SSE_KEY_SMOKE_C=<exactly 32 bytes> before `up`. With the variable
+# set, the role's connection settings are locked in the UI (edit config.json instead).
+# `docker compose ... logs app | grep -c <key>` must print 0 for the SSE-C key and the KMS key ID.
+# Offline check (starts nothing):
+#   SMOKE_ADMIN_PASSWORD=x MINIO_KMS_SECRET_KEY=k:x docker compose -f docker/docker-compose.sse.yml config --quiet
+
+name: asm-sse
+
+services:
+  minio:
+    # Same pinned image and healthcheck as docker/docker-compose.minio.yml.
+    image: cgr.dev/chainguard/minio@sha256:0dab2f9fee1c1139ae8753b5e35bb4461af2a276cfe0923a2504c75a6170bc64
+    environment:
+      MINIO_ROOT_USER: smokeadmin
+      MINIO_ROOT_PASSWORD: "Sm0ke-Secret-9f2c"
+      MINIO_KMS_SECRET_KEY: "${MINIO_KMS_SECRET_KEY:?set MINIO_KMS_SECRET_KEY=asm-smoke-key:<base64 of 32 bytes>}"
+    command: server /data --certs-dir /certs
+    volumes:
+      - ./sse/certs:/certs:ro
+    healthcheck:
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/9000"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  minio-seed:
+    image: cgr.dev/chainguard/minio-client@sha256:3c8a8e5c1d88e308f689bd2706984c0095477cd44dcfc5772a5c617074721eaf
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint:
+      - /bin/sh
+      - -euc
+      - |
+        mc --insecure alias set local https://minio:9000 smokeadmin "Sm0ke-Secret-9f2c"
+        mc --insecure mb --ignore-existing local/smoke
+
+  app:
+    image: ${APP_IMAGE:-ghcr.io/kruchenburger/another-s3-manager:latest}
+    depends_on:
+      minio-seed:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      S3_1_NAME: local
+      S3_1_ENDPOINT: minio:9000
+      S3_1_ACCESS_KEY_ID: smokeadmin
+      S3_1_SECRET_ACCESS_KEY: "Sm0ke-Secret-9f2c"
+      S3_1_USE_SSL: "true"
+      # The self-signed MinIO certificate is the CA (CN/SAN "minio"); checks stay on.
+      AWS_CA_BUNDLE: /certs/public.crt
+      # Empty means unset, as in s3manager.
+      SSE_TYPE: "${SSE_TYPE:-}"
+      SSE_KEY: "${SSE_KEY:-}"
+      ASM_SSE_KEY_SMOKE_C: "${ASM_SSE_KEY_SMOKE_C:-}"
+      ADMIN_PASSWORD: "${SMOKE_ADMIN_PASSWORD:?set SMOKE_ADMIN_PASSWORD}"
+      COOKIE_SECURE: "false"
+    volumes:
+      - asm-data:/app/data
+      - ./sse/certs/public.crt:/certs/public.crt:ro
+
+volumes:
+  asm-data:

@@ -91,12 +91,12 @@ def test_app_info_exposes_cookie_secure(app_client):
 
 def test_startup_exits_on_refusal(monkeypatch, tmp_path, main_log):
     main = _fresh_main(monkeypatch, tmp_path)
-    set_env(monkeypatch, {**LOCAL, "SSE_TYPE": "KMS"})
+    set_env(monkeypatch, {**LOCAL, "S3_1_USE_SSL": "yes"})
     with main_log.at_level(logging.INFO), pytest.raises(SystemExit) as caught:
         main.run_startup_tasks()
     assert caught.value.code == 1
     critical = [r.getMessage() for r in main_log.records if r.levelno == logging.CRITICAL]
-    assert len(critical) == 1 and critical[0].startswith("s3manager environment: SSE_TYPE=KMS")
+    assert len(critical) == 1 and critical[0].startswith("s3manager environment: S3_1_USE_SSL must be one of")
 
 
 def test_startup_logs_warnings_without_secrets(monkeypatch, tmp_path, main_log):
@@ -180,7 +180,7 @@ def test_import_refuses_invalid_env_with_exit_1_and_no_traceback(tmp_path):
     import sys
 
     env = {key: value for key, value in os.environ.items() if not key.startswith("S3_")}
-    env.update({**LOCAL, "SSE_TYPE": "KMS", "DATA_DIR": str(tmp_path), "JWT_SECRET_KEY": "test-secret-key"})
+    env.update({**LOCAL, "S3_1_USE_SSL": "yes", "DATA_DIR": str(tmp_path), "JWT_SECRET_KEY": "test-secret-key"})
     env["S3_FILE_MANAGER_CONFIG"] = str(tmp_path / "config.json")
     result = subprocess.run(
         [sys.executable, "-c", "import another_s3_manager.main"],
@@ -191,7 +191,7 @@ def test_import_refuses_invalid_env_with_exit_1_and_no_traceback(tmp_path):
     )
     output = result.stdout + result.stderr
     assert result.returncode == 1, output
-    assert "s3manager environment: SSE_TYPE=KMS" in output
+    assert "s3manager environment: S3_1_USE_SSL must be one of" in output
     assert "Traceback" not in output and SECRET not in output
 
 

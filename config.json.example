@@ -3,7 +3,8 @@
     {
       "name": "Default",
       "type": "default",
-      "description": "Use default AWS credentials"
+      "description": "Use default AWS credentials",
+      "sse_type": "SSE-S3"
     },
     {
       "name": "Production Account",

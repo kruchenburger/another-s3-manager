@@ -7,6 +7,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Server-side encryption per role: SSE-S3, SSE-KMS (optionally with a KMS key ID) or
+  SSE-C, for uploads, copies, moves and new folders, from the web UI and MCP. Set it in
+  Admin → Roles or in `config.json` (`sse_type`, `sse_kms_key_id`, `sse_customer_key_env`).
+  The s3manager variables map onto the environment roles: `SSE_TYPE=SSE` is SSE-S3,
+  `KMS` is SSE-KMS with `SSE_KEY` as the key ID, `SSE-C` uses `SSE_KEY` as the 32-byte key.
+- An SSE-C key never lives in `config.json`: a file role reads it from the environment
+  variable `ASM_SSE_KEY_<ROLE NAME>` (upper-cased, other characters become `_`); renaming
+  the role changes the variable. `SSE_KEY` is for the s3manager environment roles only,
+  so an admin can't point a role at an endpoint they control and have ASM send it
+  someone else's key. Two SSE-C roles may not map to one variable (`a-b` and `a_b`), and
+  an SSE-C role's name needs a letter A-Z or a digit.
+- A file role whose SSE-C key variable is set is operator-managed: the web API can't create
+  it, and only its description, buckets and delete permission can change there (422
+  otherwise: edit `config.json` and restart). Deleting it from the web stays possible.
+  The Roles page marks it "key from environment" and locks its connection fields. Choosing
+  SSE-C before the variable exists saves; the role refuses requests until the key is set
+  and ASM restarts.
+- Startup logs one line per SSE-C role with its type, key variable and endpoint host; check
+  that endpoint before setting the role's key variable. Editing the description, buckets or
+  delete switch of an operator-managed role sends its connection settings back unchanged,
+  and saves no longer drop a stored `region` of default and assume-role roles.
+- A missing SSE-C key never stops ASM: startup logs one WARNING naming the role and the
+  variable, and that role alone refuses its S3 requests (`SSE_TYPE=SSE-C` without `SSE_KEY`
+  included).
+- The KMS key ID stays in the export but never appears in `GET /api/config`, the logs or
+  error texts: S3 error messages lose the role's key ID and any KMS ARN before they reach
+  an HTTP answer, an MCP error or a log line. The Roles form can switch a stored key ID back
+  to the bucket's default key.
+
+### Changed
+
+- `SSE_TYPE` no longer stops startup; it maps onto the environment roles as above.
+  Startup refuses, with one CRITICAL line naming the role and variable and exit code 1,
+  unsafe or malformed setups: an SSE-C key that is not exactly 32 bytes, two SSE-C roles on
+  one variable, invalid values, SSE-C over plain HTTP and SSE-C with certificate checks off (`verify_ssl: false`,
+  `S3_<n>_SKIP_SSL_VERIFICATION=true`): the key travels with every request. Trust a
+  self-signed endpoint with `AWS_CA_BUNDLE`, which ASM now honours whenever checks are on.
+- Temporary links are refused for SSE-C roles (409 `PRESIGN_UNAVAILABLE`, MCP error of the
+  same code): a link can't carry the customer key. Copy URL is disabled with the reason in
+  the UI; download, preview and grid thumbnails go through ASM.
+
 ## [1.4.0] - 2026-12-12
 
 ### Added

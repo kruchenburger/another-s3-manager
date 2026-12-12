@@ -74,7 +74,7 @@ export interface MeResponse {
   app_name: string;
   app_version: string;
   allowed_roles: string[];
-  role_permissions?: Record<string, { delete: boolean }>;
+  role_permissions?: Record<string, RolePermission>;
   /** User's chosen default role. Computed: explicit choice if still in
    *  allowed_roles, else first of allowed_roles, else null. Set via
    *  PUT /api/me/default-role. */
@@ -164,7 +164,7 @@ export interface AdminUser {
   username: string;
   is_admin: boolean;
   allowed_roles: string[];
-  role_permissions?: Record<string, { delete: boolean }>;
+  role_permissions?: Record<string, RolePermission>;
   missing_roles: string[];
   // created_at: not currently rendered — backend returns it but frontend
   // doesn't display it. Add back with a "Created" column when wanted.
@@ -180,7 +180,7 @@ export interface CreateUserPayload {
   password: string;
   is_admin: boolean;
   allowed_roles: string[];
-  role_permissions?: Record<string, { delete: boolean }>;
+  role_permissions?: Record<string, RolePermission>;
   must_change_password?: boolean;
 }
 
@@ -189,6 +189,16 @@ export interface UpdateUserPayload {
   is_admin?: boolean;
   allowed_roles?: string[];
 }
+
+/** Per-role permissions from GET /api/me. `presign` is false for SSE-C roles
+ *  (temporary links can't carry the customer key); absent on older servers. */
+export interface RolePermission {
+  delete: boolean;
+  presign?: boolean;
+}
+
+/** Server-side encryption of a role (ASM-85). `null` turns it off on save. */
+export type RoleEncryption = "SSE-S3" | "SSE-KMS" | "SSE-C";
 
 export interface AppRole {
   allow_delete?: boolean;
@@ -206,6 +216,20 @@ export interface AppRole {
   verify_ssl?: boolean;
   addressing_style?: "auto" | "virtual" | "path";
   allowed_buckets?: string[];
+  // Server-side encryption, for every role type. GET /api/config never returns
+  // sse_kms_key_id; a blank value on save keeps the stored one.
+  sse_type?: RoleEncryption | null;
+  sse_kms_key_id?: string;
+  // Name of the environment variable holding the SSE-C key (never the key).
+  sse_customer_key_env?: string;
+  // Response-only (GET /api/config): a KMS key ID is stored for this role.
+  // toWritableConfig drops it from saves.
+  sse_kms_key_id_set?: boolean;
+  // Write-only: drop the stored KMS key ID (use the bucket's default key).
+  sse_kms_key_id_clear?: boolean;
+  // Response-only (GET /api/config): an SSE-C role whose key variable is set in the
+  // environment. Its connection fields are operator-managed (edit config.json).
+  sse_key_from_env?: boolean;
   // Response-only (GET /api/config): the role is set by environment variables,
   // read-only in the UI and left out of save payloads.
   managed_by_env?: boolean;

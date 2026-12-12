@@ -115,6 +115,10 @@ def isolated_environment(monkeypatch, tmp_path):
             monkeypatch.delenv(name, raising=False)
     for name in S3MANAGER_ENV_NAMES:
         monkeypatch.delenv(name, raising=False)
+    # Named SSE-C key variables (ASM-85): a runner's key must never reach a test role.
+    for name in list(os.environ):
+        if name.startswith("ASM_SSE_KEY_"):
+            monkeypatch.delenv(name, raising=False)
 
     # Reload modules that cache file paths or config to ensure isolation
     import another_s3_manager.config as config_module

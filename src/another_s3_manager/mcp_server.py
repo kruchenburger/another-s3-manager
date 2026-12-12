@@ -1807,7 +1807,9 @@ async def presigned_url(
     user instead of returning raw file bytes (works for binary files too).
     `expires_in` (seconds) defaults to the server's presigned_url_default_ttl and
     is clamped to [60, presigned_url_max_ttl] from server config (max 7 days).
-    The path follows the same key rules as upload_file (INVALID_PATH, KEY_TOO_LONG)."""
+    The path follows the same key rules as upload_file (INVALID_PATH, KEY_TOO_LONG).
+    A role that encrypts with a customer key (SSE-C) can't sign links: PRESIGN_UNAVAILABLE —
+    use read_file instead."""
     error_code = "none"
     start = time.perf_counter()
     try:
@@ -1830,6 +1832,9 @@ async def presigned_url(
             if "bucket" in str(e).lower():
                 raise McpError("BUCKET_NOT_ALLOWED", str(e), {"bucket": bucket})
             raise McpError("ROLE_NOT_ALLOWED", str(e), {"role": role, "allowed_roles": user["allowed_roles"]})
+        except _storage.PresignUnavailable as e:
+            # SSE-C roles: agents read the object with read_file instead.
+            raise McpError(e.code, str(e), {"role": role}) from None
         expires_at = (datetime.now(timezone.utc) + timedelta(seconds=clamped)).isoformat()
         logger.info(
             "mcp.presigned_url",

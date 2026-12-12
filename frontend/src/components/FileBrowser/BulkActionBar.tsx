@@ -35,6 +35,8 @@ interface BulkActionBarProps {
   maxTtl?: number;
   /** True while a bulk copy is in flight — disables Copy URLs to block double-submit. */
   busy?: boolean;
+  /** When set, Copy URLs renders disabled with this reason (SSE-C roles). */
+  presignUnavailableReason?: string | null;
 }
 
 /**
@@ -62,6 +64,7 @@ export function BulkActionBar({
   defaultTtl = 3600,
   maxTtl = 604800,
   busy = false,
+  presignUnavailableReason,
 }: BulkActionBarProps) {
   const open = count > 0;
   const [ttlOpen, setTtlOpen] = useState(false);
@@ -122,7 +125,10 @@ export function BulkActionBar({
               </Text>
               <Button.Group>
                 <Tooltip
-                  label="Copy shareable links (expire after the configured default; no sign-in needed)"
+                  label={
+                    presignUnavailableReason ??
+                    "Copy shareable links (expire after the configured default; no sign-in needed)"
+                  }
                   withArrow
                   multiline
                   w={260}
@@ -134,7 +140,8 @@ export function BulkActionBar({
                     leftSection={<Share2 size={14} />}
                     onClick={() => onCopyUrls()}
                     loading={busy}
-                    disabled={busy}
+                    disabled={busy || Boolean(presignUnavailableReason)}
+                    data-disabled-reason={presignUnavailableReason ?? undefined}
                     // aria-label keeps the accessible name when the visible
                     // text label is hidden on phones (width budget).
                     aria-label="Copy URLs"
@@ -157,7 +164,7 @@ export function BulkActionBar({
                       px={6}
                       onClick={() => setTtlOpen((o) => !o)}
                       aria-label="Choose link validity"
-                      disabled={busy}
+                      disabled={busy || Boolean(presignUnavailableReason)}
                     >
                       <ChevronDown size={14} />
                     </Button>

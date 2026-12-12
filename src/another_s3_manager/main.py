@@ -295,6 +295,8 @@ def run_startup_tasks() -> None:
             len(compat.roles),
             ", ".join(role["name"] for role in compat.roles),
         )
+    _log_role_encryption()
+    refuse_invalid_role_encryption()
 
     # 1. DB migrations — must complete before any request hits a model
     try:
@@ -353,6 +355,42 @@ def run_startup_tasks() -> None:
             "this app — admin is exempt from auto-ban and there is no application-level rate limit "
             "on /api/login."
         )
+
+
+def _log_role_encryption() -> None:
+    """One INFO line per encrypted role (environment and file); never a key or a key ID."""
+    try:
+        roles = load_config(force_reload=True).get("roles", [])
+    except (config_module.ConfigInvalid, ValueError):
+        return  # every config read answers with the reason until the file is fixed
+    for role in roles:
+        summary = config_module.role_encryption_summary(role)
+        if summary is not None:
+            logger.info("role '%s': server-side encryption %s", role.get("name"), summary)
+    # Fail closed per role: the instance starts, that role refuses its S3 requests.
+    for name, variable in config_module.missing_sse_keys(roles):
+        logger.warning(
+            "role %s: SSE-C key variable %s is not set; the role refuses its S3 requests until it is set "
+            "(exactly 32 bytes) and ASM restarts",
+            name,
+            variable,
+        )
+
+
+def refuse_invalid_role_encryption() -> None:
+    """Stop with one CRITICAL line when a config.json role's encryption is unsafe or malformed.
+
+    A missing key is only a warning (`_log_role_encryption`); that role refuses its requests.
+
+    Runs in startup, before uvicorn, so the refusal is a plain exit 1 (no lifespan traceback).
+    The text names the role and the variable or field, never a key or key ID; it is logged as
+    a string so the log redaction filter sees the final text.
+    """
+    try:
+        config_module.check_file_roles_encryption_at_startup()
+    except ValueError as error:
+        logger.critical("config.json: %s", str(error))
+        sys.exit(1)
 
 
 def _compat_default_admin_refusal() -> str:
@@ -1027,7 +1065,13 @@ async def get_current_user_info(current_user: Dict[str, Any] = Depends(get_curre
         "csrf_token": current_user.get("csrf_token"),  # Return CSRF token for client
         "theme": current_user.get("theme", "auto"),  # Return user's theme preference
         "allowed_roles": allowed_roles,
-        "role_permissions": {role: {"delete": access_service.deletion_allowed(config, role)} for role in allowed_roles},
+        "role_permissions": {
+            role: {
+                "delete": access_service.deletion_allowed(config, role),
+                "presign": _role_presign_allowed(config, role),
+            }
+            for role in allowed_roles
+        },
         "default_role": default_role,
         "must_change_password": bool(current_user.get("must_change_password", False)),
         "disable_deletion": disable_deletion,
@@ -1035,6 +1079,15 @@ async def get_current_user_info(current_user: Dict[str, Any] = Depends(get_curre
         "app_name": APP_NAME,  # Return app name for client
         "app_version": APP_VERSION,
     }
+
+
+def _role_presign_allowed(config: Dict[str, Any], role: str) -> bool:
+    """Whether the role can sign temporary links (false for SSE-C)."""
+    try:
+        config_module.require_role_presign_allowed(role, config)
+    except storage.PresignUnavailable:
+        return False
+    return True
 
 
 @app.get("/api/app-info")
@@ -1742,12 +1795,19 @@ async def get_config(
     def sanitize_role(role: Dict[str, Any]) -> Dict[str, Any]:
         """Remove sensitive secret credentials from role (keep access_key_id as it's not secret)"""
         sanitized = role.copy()
-        # Remove secret_access_key completely from API response (don't show it at all)
-        if "secret_access_key" in sanitized:
-            del sanitized["secret_access_key"]
+        # Remove every role secret completely from the API response (don't show it at all).
+        for key in config_module.ROLE_SECRET_FIELDS:
+            sanitized.pop(key, None)
+        if role.get("sse_kms_key_id"):
+            # Response-only: the Roles form shows "keep current" instead of the hidden key ID.
+            sanitized["sse_kms_key_id_set"] = True
         if role.get("name") in env_role_names:
             # Response-only, like is_read_only: the SPA leaves these roles out of saves.
             sanitized["managed_by_env"] = True
+        elif config_module.sse_key_from_env(role):
+            # Response-only: the SSE-C key is in the environment, so the Roles form locks
+            # the connection fields (the save rule refuses changing them anyway).
+            sanitized["sse_key_from_env"] = True
         # Keep access_key_id, role_arn and profile_name as they're not sensitive
         return sanitized
 
@@ -2158,6 +2218,12 @@ async def update_config(
                 config_module.preserve_role_secrets(config.get("roles", []), current_config.get("roles", []))
             except ValueError as error:
                 raise HTTPException(status_code=400, detail=str(error)) from None
+            try:
+                # The managed-role rule first: its answer ("edit config.json") is the actionable one.
+                config_module.check_sse_managed_roles(config.get("roles", []), current_config.get("roles", []))
+                config_module.check_roles_encryption(config.get("roles", []))
+            except ValueError as error:
+                raise HTTPException(status_code=422, detail=str(error)) from None
 
             if added:
                 try:
@@ -2779,6 +2845,8 @@ async def get_presigned_url(
         )
     except RoleNotFoundError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
+    except storage.PresignUnavailable as e:
+        raise HTTPException(status_code=409, detail={"code": e.code, "message": str(e)}) from None
     except PermissionError as e:
         raise HTTPException(status_code=403, detail=str(e))
     except FileNotFoundError as e:

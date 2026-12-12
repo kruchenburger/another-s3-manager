@@ -170,6 +170,16 @@ def test_noisy_libs_quieted_to_warning(monkeypatch):
         assert logging.getLogger(name).level == logging.WARNING
 
 
+def test_noisy_libs_stay_at_warning_with_debug_log_level(monkeypatch):
+    """botocore's DEBUG request dumps would carry the SSE-C key header; the pin keeps them out (ASM-85)."""
+    monkeypatch.setenv("LOG_LEVEL", "debug")
+    configure_logging()
+    assert logging.getLogger().level == logging.DEBUG
+    for name in ("boto3", "botocore", "urllib3", "s3transfer"):
+        assert logging.getLogger(name).level == logging.WARNING
+        assert logging.getLogger(name).getEffectiveLevel() == logging.WARNING
+
+
 def test_default_log_level_is_info_when_env_unset(monkeypatch):
     monkeypatch.delenv("LOG_LEVEL", raising=False)
     monkeypatch.delenv("LOG_FORMAT", raising=False)

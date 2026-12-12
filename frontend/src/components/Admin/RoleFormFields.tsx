@@ -2,6 +2,7 @@ import {
   Alert,
   Autocomplete,
   Badge,
+  Checkbox,
   Code,
   Group,
   Paper,
@@ -16,9 +17,16 @@ import {
 } from "@mantine/core";
 import { Info } from "lucide-react";
 import type { UseFormReturnType } from "@mantine/form";
-import { roleAllowsDelete } from "@/features/admin/api/roleShape";
+import { roleAllowsDelete, sseKeyEnvFor } from "@/features/admin/api/roleShape";
 import type { AppRole } from "@/types/api";
 import { RoleTypePicker, OPTIONS as ROLE_TYPE_OPTIONS } from "./RoleTypePicker";
+
+const ENCRYPTION_OPTIONS = [
+  { value: "off", label: "Off" },
+  { value: "SSE-S3", label: "SSE-S3 (S3-managed keys)" },
+  { value: "SSE-KMS", label: "SSE-KMS (AWS KMS)" },
+  { value: "SSE-C", label: "SSE-C (customer key)" },
+];
 
 // Public AWS regions (commercial partition only — gov-cloud / cn aren't worth
 // the extra entries; users can still type those in by hand because Autocomplete
@@ -60,6 +68,12 @@ const AWS_REGIONS = [
 interface Props {
   form: UseFormReturnType<AppRole>;
   disabled?: boolean;
+  /**
+   * The role's SSE-C key is set in the environment: everything that decides where the key
+   * goes (credentials, endpoint, TLS, encryption) is read-only; description, buckets and
+   * the delete switch stay editable. The server enforces the same rule.
+   */
+  connectionLocked?: boolean;
   invalidDeletePermission?: boolean;
   mode: "create" | "edit";
   /**
@@ -99,8 +113,17 @@ function RoleTypeSummary({ type }: { type: AppRole["type"] }) {
   );
 }
 
-export function RoleFormFields({ form, disabled, invalidDeletePermission, mode, step }: Props) {
+export function RoleFormFields({
+  form,
+  disabled,
+  connectionLocked,
+  invalidDeletePermission,
+  mode,
+  step,
+}: Props) {
   const type = form.values.type;
+  const locked = disabled || connectionLocked;
+  const keyVariable = sseKeyEnvFor(form.values.name);
   const showType = step === "type" || step === "all";
   const showCredentials = step === "credentials" || step === "all";
   // Type changes break credential schema; not supported in edit mode.
@@ -149,11 +172,19 @@ export function RoleFormFields({ form, disabled, invalidDeletePermission, mode, 
         <>
           {step === "credentials" && <RoleTypeSummary type={type} />}
 
+          {connectionLocked && (
+            <Alert color="gray" variant="light" title="Key from environment">
+              This role reads its SSE-C key from {keyVariable}, so its connection and encryption
+              settings are managed in config.json: edit the file and restart ASM. Description,
+              buckets and the delete switch can still change here.
+            </Alert>
+          )}
+
           {type === "profile" && (
             <TextInput
               label="Profile name"
               required
-              disabled={disabled}
+              disabled={locked}
               description="Name of a profile in ~/.aws/credentials or ~/.aws/config. SSO profiles work too — boto3 resolves them through ~/.aws/config + cached SSO sessions. The container needs that file mounted."
               placeholder="my-prod-profile"
               {...form.getInputProps("profile_name")}
@@ -165,7 +196,7 @@ export function RoleFormFields({ form, disabled, invalidDeletePermission, mode, 
               label="Role ARN"
               placeholder="arn:aws:iam::123456789012:role/MyRole"
               required
-              disabled={disabled}
+              disabled={locked}
               {...form.getInputProps("role_arn")}
             />
           )}
@@ -175,14 +206,14 @@ export function RoleFormFields({ form, disabled, invalidDeletePermission, mode, 
               <TextInput
                 label="Access key ID"
                 required
-                disabled={disabled}
+                disabled={locked}
                 {...form.getInputProps("access_key_id")}
               />
               <PasswordInput
                 label="Secret access key"
                 placeholder={mode === "edit" ? "Leave empty to keep existing secret" : undefined}
                 required={mode === "create"}
-                disabled={disabled}
+                disabled={locked}
                 {...form.getInputProps("secret_access_key")}
               />
               <Autocomplete
@@ -193,7 +224,7 @@ export function RoleFormFields({ form, disabled, invalidDeletePermission, mode, 
                     : "Pick from the list or type a custom value."
                 }
                 placeholder="us-east-1"
-                disabled={disabled}
+                disabled={locked}
                 data={AWS_REGIONS}
                 {...form.getInputProps("region")}
               />
@@ -206,17 +237,17 @@ export function RoleFormFields({ form, disabled, invalidDeletePermission, mode, 
                 label="Endpoint URL"
                 placeholder="https://<account>.r2.cloudflarestorage.com"
                 required
-                disabled={disabled}
+                disabled={locked}
                 {...form.getInputProps("endpoint_url")}
               />
               <Switch
                 label="Use SSL"
-                disabled={disabled}
+                disabled={locked}
                 {...form.getInputProps("use_ssl", { type: "checkbox" })}
               />
               <Switch
                 label="Verify SSL"
-                disabled={disabled}
+                disabled={locked}
                 {...form.getInputProps("verify_ssl", { type: "checkbox" })}
               />
               <Select
@@ -258,12 +289,60 @@ export function RoleFormFields({ form, disabled, invalidDeletePermission, mode, 
                   { value: "virtual", label: "virtual (bucket.host) — most managed S3" },
                   { value: "path", label: "path (host/bucket) — MinIO, Ceph, on-prem" },
                 ]}
-                disabled={disabled}
+                disabled={locked}
                 {...form.getInputProps("addressing_style")}
               />
             </>
           )}
 
+          <Select
+            label="Encryption"
+            description="Server-side encryption for uploads, copies, moves and new folders."
+            data={ENCRYPTION_OPTIONS}
+            allowDeselect={false}
+            disabled={locked}
+            error={form.errors.sse_type}
+            value={form.values.sse_type ?? "off"}
+            onChange={(value) =>
+              form.setFieldValue(
+                "sse_type",
+                !value || value === "off" ? null : (value as AppRole["sse_type"]),
+              )
+            }
+          />
+          {form.values.sse_type === "SSE-KMS" && (
+            <TextInput
+              label="KMS key ID (optional)"
+              placeholder={
+                mode === "edit" && form.values.sse_kms_key_id_set
+                  ? "Leave empty to keep the current key ID"
+                  : "Leave empty for the bucket's default key"
+              }
+              disabled={locked || form.values.sse_kms_key_id_clear === true}
+              {...form.getInputProps("sse_kms_key_id")}
+            />
+          )}
+          {form.values.sse_type === "SSE-KMS" &&
+            mode === "edit" &&
+            form.values.sse_kms_key_id_set && (
+              <Checkbox
+                label="Use the bucket's default key instead of the stored key ID"
+                disabled={locked}
+                {...form.getInputProps("sse_kms_key_id_clear", { type: "checkbox" })}
+              />
+            )}
+          {form.values.sse_type === "SSE-C" && (
+            <TextInput
+              label="Key variable"
+              description={
+                form.values.sse_key_from_env
+                  ? "Set in the environment. Temporary links are off for this role."
+                  : `Set ${keyVariable} to exactly 32 bytes and restart ASM; until then this role can't read or write. Temporary links are off for this role.`
+              }
+              readOnly
+              value={keyVariable}
+            />
+          )}
           <Switch
             label="Allow deleting files"
             description="Turn off to block deleting through ASM for everyone using this role, admins included. Uploading over an existing file is still possible."
