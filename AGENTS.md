@@ -104,6 +104,7 @@ another-s3-manager/
 │       ├── __init__.py
 │       ├── access/          # Access context: authentication, repositories and access policies
 │       ├── storage/          # Storage context: path/prefix rules and upload/TTL checks (pure)
+│       ├── accounts/         # Accounts context: s3manager env → roles (pure)
 │       ├── main.py          # FastAPI app, API endpoints
 │       ├── auth.py           # Web auth dependencies and compatibility exports
 │       ├── config.py         # Config management (config.json)
@@ -167,7 +168,22 @@ call it and translate its error.
   package root (`from another_s3_manager import access`), never `access.service` /
   `access.policies` / `access.errors`. Likewise code outside `storage` imports only its
   package root (`from another_s3_manager import storage`); Storage imports no adapter,
-  config, Access, S3 client or framework.
+  config, Access, S3 client or framework. Accounts follows the same two contracts
+  (`accounts-package-pure`, `accounts-api-only`); Access never imports it directly (only
+  through config's overlay).
+- `accounts/` owns the s3manager environment parser (`s3manager_env.py`, ASM-62): the
+  cloudlena/s3manager `S3_<n>_*` / unnumbered variables become role dicts plus startup
+  warnings and refusals (exit 1, CRITICAL naming the variable). Pure: imports no config,
+  Access, Storage, S3 client or framework (only the stdlib-only name rules in `utils`).
+  Active only when `S3_1_NAME`, `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY` or a true `USE_IAM`
+  is set and `S3MANAGER_COMPAT` is not `off`. `config.py` overlays env roles on every
+  read (listed first, so `roles[0]` is the first instance), strips them on every write,
+  refuses edits to them (422) and excludes them from grant pruning
+  (`role_name_changes`); a same-name file role is `ConfigInvalid` except the untouched
+  `Default` placeholder, which yields. Env roles are read-only, never persisted (secrets
+  stay in env and memory: not in config.json, export, `GET /api/config` or logs), and
+  `GET /api/config` marks them `managed_by_env`. In compat mode startup also refuses the
+  built-in default admin password (`access.admin_password_is_default`).
 - Access also owns current-account validation, account lifecycle and atomic password/session-epoch
   mutations. `principal_for` is the shared status entry point; its private snapshot seam accepts only
   trusted transaction or freshly loaded per-attempt state. `account_identity` is the single
@@ -177,6 +193,9 @@ call it and translate its error.
 - Test layout: each policy once at the service level in `tests/access/`, plus a thin
   mapping test per adapter. Storage rules once in `tests/storage/test_storage_*`, plus a
   thin adapter test (`tests/test_web_storage_adapters.py`, `tests/test_mcp_storage_adapters.py`).
+  s3manager env rules once in `tests/accounts/test_accounts_s3manager_env_*`, publication in
+  `tests/test_config_env_roles.py`, adapters in `tests/test_web_env_roles_adapters.py` and
+  `tests/test_mcp_env_roles.py`; `tests/conftest.py` clears every s3manager variable.
 
 ## Database
 
@@ -375,7 +394,7 @@ Version is derived from git tag via `APP_VERSION` env var. In local development 
 
 | Variable                          | Required | Default                                 | Description                                                                                                                                                                                             |
 | --------------------------------- | -------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `JWT_SECRET_KEY`                  | Yes      | —                                       | JWT signing secret                                                                                                                                                                                      |
+| `JWT_SECRET_KEY`                  | No       | generated                               | JWT signing secret. Unset: generated once into `<DATA_DIR>/jwt_secret` (0600, WARNING names the file); an explicit value always wins                                                                    |
 | `PORT`                            | No       | `8080`                                  | Server port                                                                                                                                                                                             |
 | `UVICORN_HOST`                    | No       | `0.0.0.0`                               | Server bind address                                                                                                                                                                                     |
 | `LOG_LEVEL`                       | No       | `info`                                  | Logging level                                                                                                                                                                                           |
@@ -396,6 +415,7 @@ Version is derived from git tag via `APP_VERSION` env var. In local development 
 | `LOG_FORMAT`                      | No       | `text`                                  | Log output format: `text` or `json` (structured, for log aggregators)                                                                                                                                   |
 | `ACCESS_LOG_EXCLUDE_PATHS`        | No       | `/,/health,/metrics`                    | Comma-separated paths whose successful (status < 400) `uvicorn.access` lines are dropped — silences health-check / uptime-monitor / Prometheus-scrape noise. Errors always logged; empty value logs all |
 | `METRICS_PASSWORD`                | No       | —                                       | Optional basic-auth password for `/metrics` (username `metrics`). If unset, endpoint is open                                                                                                            |
+| `S3MANAGER_COMPAT`                | No       | `auto`                                  | `auto` reads cloudlena/s3manager variables as read-only roles when an s3manager-specific one is set; `off` ignores them. Any other value stops startup                                                  |
 
 ## Features
 
@@ -445,7 +465,9 @@ The React SPA consumes existing backend endpoints plus a small set added for SPA
 - `PUT /api/me/password` — self-service password change (JSON `{current_password, new_password}`); requires current password, rejects identical new password
 - `GET /api/admin/bans` — list active bans (returns `{bans}`)
 - `DELETE /api/admin/bans/{u}` — unban user
-- `GET /api/config` — read whole config including derived `data_dir` / `current_role` / `is_read_only` (response-only)
+- `GET /api/config` — read whole config including derived `data_dir` / `current_role` / `is_read_only` and per-role `managed_by_env` (response-only; the SPA's `toWritableConfig` drops those roles from saves)
+- `GET /api/config/export` — the file config only: roles set by environment variables are never exported
+- `GET /api/app-info` — public; includes `cookie_secure` so the sign-in page can explain a dropped cookie over plain HTTP
 - `POST /api/config` — write config; React strips derived fields via `toWritableConfig()` to avoid persisting runtime values. New role names must be unique, without commas or surrounding whitespace. Grants (`user_roles`, `default_role`) for added names are pruned before saving and for removed names after saving, so a re-created name never inherits old grants. Everywhere else a non-admin's grants are filtered by the current config (`users.effective_allowed_roles`); startup only logs dangling grants
 - `GET /api/me/tokens` — list authenticated user's active MCP tokens (table `api_tokens` kept for backwards compatibility)
 - `POST /api/me/tokens` — create MCP token (returns plaintext token once; stored as SHA-256 hash)
@@ -493,5 +515,6 @@ Copy to a server, set `JWT_SECRET_KEY`, run.
 
 Container is k8s-ready: read-only `config.json` mount via ConfigMap is supported
 (`config.py:is_config_writable()` handles RO gracefully), SQLite DB lives under `DATA_DIR`
-(mount a PVC), secrets via env. Helm charts for kruchenburger services live in a separate
+(mount a PVC), secrets via env. s3manager env roles work unchanged with a read-only ConfigMap
+(they live in memory only). Helm charts for kruchenburger services live in a separate
 repo: [github.com/kruchenburger/helm](https://github.com/kruchenburger/helm) (in progress).

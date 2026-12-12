@@ -7,8 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- s3manager-compatible configuration: the S3 accounts configured for cloudlena/s3manager
+  through environment variables (`S3_1_NAME`, `ENDPOINT`, `ACCESS_KEY_ID`, …) appear as
+  read-only roles, so its compose file works after changing the image. Unsupported
+  options and unknown `S3_<n>_*` variables (including a per-instance `BUCKET_NAME`)
+  are named at startup; `SSE_TYPE` and `ROOT_URL` stop startup with exit code 1 before
+  the server starts. Turn it off with `S3MANAGER_COMPAT=off`. Guide: "From s3manager
+  to ASM in 2 minutes".
+- A Documentation link on the sign-in page and in the user menu.
+- When `JWT_SECRET_KEY` is unset, ASM generates a signing key once into
+  `<DATA_DIR>/jwt_secret` (mode 0600) and logs a warning naming the file instead of
+  refusing to start. An explicit `JWT_SECRET_KEY` always wins.
+- The sign-in page explains why sign-in won't stick when it is opened over plain HTTP
+  (not localhost) while `COOKIE_SECURE` is on.
+
 ### Security
 
+- With s3manager compatibility active, ASM refuses to start while the `admin` password
+  is the built-in default (s3manager had no sign-in); the error names the
+  `ADMIN_PASSWORD` line to add, or `ADMIN_PASSWORD_FORCE` when the password was last
+  set in the web UI and `ADMIN_PASSWORD` is therefore not applied.
+- `JWT_SECRET_KEY` values shipped as placeholders in the templates
+  (`change-me-to-a-long-random-secret`, `PASTE_GENERATED_KEY_HERE`) are refused like
+  the old documented one. Without `DATA_DIR`, an unreadable `config.json` stops startup
+  instead of generating the signing key in another directory.
 - MCP tools now apply the same key and folder rules as the web API. `upload_file`,
   `read_file`, `get_object_metadata`, `presigned_url`, `copy_object`, `delete_file`,
   `list_files` and `bucket_summary` refuse a leading `/`, a `..` path segment and
@@ -33,6 +57,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A `default`-type role now honours its `region` field.
+- Configuration export no longer includes roles set by environment variables.
 - `..` is refused only as a whole path segment on every route, so names such as
   `a..b.txt` can be uploaded, listed, downloaded, linked, deleted, chosen as a new
   name when moving, used as a move destination and created as folders (the web UI

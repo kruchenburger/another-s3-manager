@@ -13,13 +13,13 @@ import {
   Title,
 } from "@mantine/core";
 import { useForm } from "@mantine/form";
-import { AlertCircle, Github } from "lucide-react";
+import { AlertCircle, BookOpen, Github } from "lucide-react";
 import { useNavigate, useLocation } from "react-router-dom";
 import { useLogin } from "@/features/auth/hooks/useLogin";
 import { useMe } from "@/features/auth/hooks/useMe";
 import { useAppInfo } from "@/hooks/useAppInfo";
 import { CubeLogo } from "@/components/CubeLogo/CubeLogo";
-import { GITHUB_URL } from "@/constants/links";
+import { DOCS_URL, GITHUB_URL } from "@/constants/links";
 import { getErrorMessage } from "@/utils/apiError";
 import classes from "./LoginPage.module.css";
 
@@ -29,6 +29,20 @@ import { useSessionIdentity } from "@/features/auth/hooks/useSessionIdentity";
 
 interface LocationState {
   from?: string;
+}
+
+const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+/** Secure cookies are dropped over plain HTTP (browsers exempt only localhost). */
+export function cookieDroppedOverHttp(
+  cookieSecure: boolean | undefined,
+  where: Pick<Location, "protocol" | "hostname"> = window.location,
+): boolean {
+  return (
+    cookieSecure === true &&
+    where.protocol === "http:" &&
+    !LOCAL_HOSTS.has(where.hostname)
+  );
 }
 
 const SSO_ERRORS: Record<string, string> = {
@@ -113,6 +127,13 @@ export function LoginPage() {
               ? "Sign-in options are unavailable. Reload this page to try again."
               : "Loading sign-in options…"}
           </Text>
+        )}
+        {cookieDroppedOverHttp(appInfo?.cookie_secure) && (
+          <Alert color="yellow" icon={<AlertCircle size={16} />} mb="md">
+            This page is open over plain HTTP, so your browser won't keep the
+            sign-in. Open ASM over HTTPS, or set COOKIE_SECURE=false on a
+            trusted network.
+          </Alert>
         )}
         {auth?.oidc_enabled && (
           <Stack gap="sm" mb="md">
@@ -218,6 +239,21 @@ export function LoginPage() {
                 link label already says "GitHub". */}
             <Github size={12} aria-hidden="true" />
             <span>Source on GitHub</span>
+          </Group>
+        </Anchor>
+        <Text size="xs" c="dimmed">
+          ·
+        </Text>
+        <Anchor
+          href={DOCS_URL}
+          target="_blank"
+          rel="noopener noreferrer"
+          size="xs"
+          c="dimmed"
+        >
+          <Group gap={4} wrap="nowrap" align="center">
+            <BookOpen size={12} aria-hidden="true" />
+            <span>Documentation</span>
           </Group>
         </Anchor>
       </Group>

@@ -1,8 +1,10 @@
 import {
   ActionIcon,
+  Anchor,
   Badge,
   Button,
   Group,
+  Popover,
   Stack,
   Table,
   Text,
@@ -18,7 +20,10 @@ import {
   useSaveConfig,
 } from "@/features/admin/hooks/useAdminConfig";
 import { toWritableConfig } from "@/features/admin/api/configShape";
-import { roleAllowsDelete, stripIrrelevantFields } from "@/features/admin/api/roleShape";
+import {
+  roleAllowsDelete,
+  stripIrrelevantFields,
+} from "@/features/admin/api/roleShape";
 import { ConfirmDeleteModal } from "@/components/Confirm/ConfirmDeleteModal";
 import { EmptyState } from "@/components/EmptyState/EmptyState";
 import { RoleDrawer } from "@/components/Admin/RoleDrawer";
@@ -27,6 +32,16 @@ import { getErrorMessage } from "@/utils/apiError";
 import type { AppConfig, AppRole } from "@/types/api";
 import { roleTypeMeta } from "@/components/Admin/roleTypeMeta";
 import classes from "@/components/rowActions.module.css";
+import { docsPage } from "@/constants/links";
+
+const ENV_ROLE_HINT =
+  "Set by environment variables. Change them and restart to edit this role.";
+
+/** Why a row's Edit/Delete is disabled, or null when it isn't. */
+function lockedReason(role: AppRole, readOnly: boolean): string | null {
+  if (role.managed_by_env) return ENV_ROLE_HINT;
+  return readOnly ? "Roles are read-only (managed via ConfigMap)" : null;
+}
 
 export function RolesPage() {
   const { data: config, isLoading, error } = useAdminConfig();
@@ -78,12 +93,17 @@ export function RolesPage() {
   // Not-found redirect: if the URL points at a role that doesn't exist in the
   // loaded config, bounce back to the list and notify. We can only do this
   // once `config` is loaded — otherwise we'd false-trigger during the load.
+  // Same bounce for a role set by environment variables: it can't be edited here.
+  const editIsEnvRole = editRole?.managed_by_env === true;
   useEffect(() => {
     if (editRoleName && config && !editRole) {
       notifications.show({
         message: `Role "${editRoleName}" not found`,
         color: "red",
       });
+      navigate("/admin/roles", { replace: true });
+    } else if (editRoleName && editIsEnvRole) {
+      notifications.show({ message: ENV_ROLE_HINT });
       navigate("/admin/roles", { replace: true });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -95,10 +115,13 @@ export function RolesPage() {
   ): void => {
     if (!config) return;
 
+    // Role lists start from the writable roles, so roles set by environment
+    // variables never travel in a save payload.
+    const writable = toWritableConfig(config);
     if (opts.mode === "create") {
       const next: AppConfig = {
-        ...toWritableConfig(config),
-        roles: [...config.roles, role],
+        ...writable,
+        roles: [...writable.roles, role],
       };
       runWithToasts(save, next, `Role ${role.name} created`, () =>
         navigate("/admin/roles"),
@@ -120,8 +143,8 @@ export function RolesPage() {
     };
     const cleaned = stripIrrelevantFields(merged);
     const next: AppConfig = {
-      ...toWritableConfig(config),
-      roles: config.roles.map((r) =>
+      ...writable,
+      roles: writable.roles.map((r) =>
         r.name === opts.previousName ? cleaned : r,
       ),
     };
@@ -149,9 +172,10 @@ export function RolesPage() {
   const onConfirmDelete = (): void => {
     if (!deleteTarget) return;
     const targetName = deleteTarget.name;
+    const writable = toWritableConfig(config);
     const next: AppConfig = {
-      ...toWritableConfig(config),
-      roles: config.roles.filter((r) => r.name !== targetName),
+      ...writable,
+      roles: writable.roles.filter((r) => r.name !== targetName),
     };
     runWithToasts(save, next, `Role ${targetName} deleted`, () =>
       setDeleteTarget(undefined),
@@ -209,7 +233,42 @@ export function RolesPage() {
                 <Table.Tr key={r.name} className={classes.row}>
                   <Table.Td>
                     {r.name}
-                    {!roleAllowsDelete(r) && <Badge ml="xs" variant="light" color="gray">no delete</Badge>}
+                    {!roleAllowsDelete(r) && (
+                      <Badge ml="xs" variant="light" color="gray">
+                        no delete
+                      </Badge>
+                    )}
+                    {r.managed_by_env && (
+                      // Click-to-open like FieldLabelWithHelp: a Tooltip can't hold a link.
+                      <Popover width={280} position="top" withArrow shadow="md">
+                        <Popover.Target>
+                          <Badge
+                            ml="xs"
+                            variant="light"
+                            color="gray"
+                            component="button"
+                            type="button"
+                          >
+                            From environment
+                          </Badge>
+                        </Popover.Target>
+                        <Popover.Dropdown>
+                          <Stack gap={4}>
+                            <Text size="xs" c="dimmed">
+                              {ENV_ROLE_HINT}
+                            </Text>
+                            <Anchor
+                              href={docsPage("migrating-from-s3manager")}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              size="xs"
+                            >
+                              How it works
+                            </Anchor>
+                          </Stack>
+                        </Popover.Dropdown>
+                      </Popover>
+                    )}
                   </Table.Td>
                   <Table.Td>
                     {(() => {
@@ -256,13 +315,7 @@ export function RolesPage() {
                   </Table.Td>
                   <Table.Td>
                     <Group gap={4} className={classes.actions}>
-                      <Tooltip
-                        label={
-                          readOnly
-                            ? "Roles are read-only (managed via ConfigMap)"
-                            : "Edit"
-                        }
-                      >
+                      <Tooltip label={lockedReason(r, readOnly) ?? "Edit"}>
                         {/* <span> so the Tooltip still fires while the ActionIcon
                             is disabled (read-only) — disabled controls drop
                             pointer events; mirrors the UsersPage pattern. */}
@@ -270,7 +323,7 @@ export function RolesPage() {
                           <ActionIcon
                             variant="subtle"
                             aria-label={`Edit ${r.name}`}
-                            disabled={readOnly}
+                            disabled={lockedReason(r, readOnly) !== null}
                             onClick={() =>
                               navigate(
                                 `/admin/roles/${encodeURIComponent(r.name)}`,
@@ -281,19 +334,13 @@ export function RolesPage() {
                           </ActionIcon>
                         </span>
                       </Tooltip>
-                      <Tooltip
-                        label={
-                          readOnly
-                            ? "Roles are read-only (managed via ConfigMap)"
-                            : "Delete"
-                        }
-                      >
+                      <Tooltip label={lockedReason(r, readOnly) ?? "Delete"}>
                         <span>
                           <ActionIcon
                             variant="subtle"
                             color="red"
                             aria-label={`Delete ${r.name}`}
-                            disabled={readOnly}
+                            disabled={lockedReason(r, readOnly) !== null}
                             onClick={() => setDeleteTarget(r)}
                           >
                             <Trash2 size={16} />
@@ -318,7 +365,7 @@ export function RolesPage() {
       />
 
       <RoleDrawer
-        opened={drawerMode !== null}
+        opened={drawerMode !== null && !editIsEnvRole}
         mode={renderMode}
         initialRole={editRole}
         config={config}

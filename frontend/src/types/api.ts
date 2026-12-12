@@ -106,6 +106,8 @@ export interface AppInfo {
     oidc_display_name: string;
     local_login: "all" | "admins" | "off";
   };
+  // Whether session cookies carry the Secure flag (COOKIE_SECURE).
+  cookie_secure?: boolean;
   app_name: string;
   app_description: string;
   app_version: string;
@@ -204,6 +206,9 @@ export interface AppRole {
   verify_ssl?: boolean;
   addressing_style?: "auto" | "virtual" | "path";
   allowed_buckets?: string[];
+  // Response-only (GET /api/config): the role is set by environment variables,
+  // read-only in the UI and left out of save payloads.
+  managed_by_env?: boolean;
 }
 
 export interface PasswordPolicy {

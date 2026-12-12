@@ -16,6 +16,33 @@ os.environ.setdefault("AWS_DEFAULT_REGION", "us-east-1")
 os.environ.setdefault("COOKIE_SECURE", "false")
 
 
+# Every unnumbered s3manager variable plus S3MANAGER_COMPAT (numbered S3_<n>_* are cleared by prefix).
+S3MANAGER_ENV_NAMES = (
+    "S3MANAGER_COMPAT",
+    "ENDPOINT",
+    "REGION",
+    "ACCESS_KEY_ID",
+    "SECRET_ACCESS_KEY",
+    "USE_IAM",
+    "IAM_ENDPOINT",
+    "USE_SSL",
+    "SKIP_SSL_VERIFICATION",
+    "SIGNATURE_TYPE",
+    "BUCKET_LOOKUP",
+    "PRESIGN_URL",
+    "BUCKETS",
+    "ALLOW_DELETE",
+    "LIST_RECURSIVE",
+    "SHOW_VERSIONS",
+    "SHOW_METADATA",
+    "BUCKET_NAME",
+    "SSE_TYPE",
+    "SSE_KEY",
+    "TIMEOUT",
+    "ROOT_URL",
+)
+
+
 def _default_config() -> Dict[str, Any]:
     return {
         "roles": [{"name": "Default", "type": "default", "description": "Use default AWS credentials"}],
@@ -82,6 +109,12 @@ def isolated_environment(monkeypatch, tmp_path):
     monkeypatch.delenv("ADMIN_PASSWORD_FORCE", raising=False)
     monkeypatch.delenv("AWS_ACCESS_KEY_ID", raising=False)
     monkeypatch.delenv("AWS_SECRET_ACCESS_KEY", raising=False)
+    # s3manager compatibility (ASM-62): a runner's environment must never activate it.
+    for name in list(os.environ):
+        if name.startswith("S3_") and name[3:4].isdigit():
+            monkeypatch.delenv(name, raising=False)
+    for name in S3MANAGER_ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
 
     # Reload modules that cache file paths or config to ensure isolation
     import another_s3_manager.config as config_module

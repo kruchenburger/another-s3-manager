@@ -1,9 +1,10 @@
 import { Avatar, Menu, Text, UnstyledButton, Group } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
-import { Key, KeyRound, LogOut, Shield } from "lucide-react";
+import { BookOpen, Key, KeyRound, LogOut, Shield } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { useMe } from "@/features/auth/hooks/useMe";
 import { useLogout } from "@/features/auth/hooks/useLogout";
+import { DOCS_URL } from "@/constants/links";
 
 export function UserMenu() {
   const { data: me } = useMe();
@@ -73,6 +74,15 @@ export function UserMenu() {
             Admin Console
           </Menu.Item>
         )}
+        <Menu.Item
+          component="a"
+          href={DOCS_URL}
+          target="_blank"
+          rel="noopener noreferrer"
+          leftSection={<BookOpen size={14} />}
+        >
+          Documentation
+        </Menu.Item>
         <Menu.Divider />
         <Menu.Item
           color="red"

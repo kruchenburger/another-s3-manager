@@ -80,6 +80,9 @@ to a prefix, and deletion is switched on or off per instance or per role, not pe
 
 ## Configuration
 
+Coming from [cloudlena/s3manager](https://github.com/cloudlena/s3manager)? Keep your environment: its `S3_1_…`
+variables become read-only roles. See [From s3manager to ASM in 2 minutes](https://kruchenburger.github.io/another-s3-manager/migrating-from-s3manager/).
+
 Configure roles through the web UI (**Admin console → Roles**; global settings live under
 **Admin console → Settings**) or by editing `config.json`:
 
@@ -138,7 +141,7 @@ supported up to `max_file_size` (S3's per-object maximum is 5 TB). The MCP
 
 | Variable                          | Description                                                                                                                                                      | Default              |
 | --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------- |
-| `JWT_SECRET_KEY`                  | **Required.** Secret for JWT tokens                                                                                                                              | —                    |
+| `JWT_SECRET_KEY`                  | Secret for JWT tokens. If unset, one is generated once into `<DATA_DIR>/jwt_secret` (keep `DATA_DIR` on a persistent volume)                                     | generated            |
 | `ADMIN_PASSWORD`                  | Admin password — seeds the admin on first boot and re-applies on change, until the password is set from the UI or CLI (see [Authentication](#authentication))    | `change_me_pls`      |
 | `ADMIN_PASSWORD_FORCE`            | One-shot override: `1`/`true`/`yes` makes the next start apply `ADMIN_PASSWORD` even over a UI- or CLI-set password. Remove it afterwards                        | unset                |
 | `PORT`                            | Server port                                                                                                                                                      | `8080`               |
@@ -154,6 +157,7 @@ supported up to `max_file_size` (S3's per-object maximum is 5 TB). The MCP
 | `LOG_FORMAT`                      | Log output: `text` or `json` (for log aggregators)                                                                                                               | `text`               |
 | `ACCESS_LOG_EXCLUDE_PATHS`        | Comma-separated paths whose successful (status < 400) access logs are dropped — silences health-check / uptime-monitor / Prometheus-scrape noise. Empty logs all | `/,/health,/metrics` |
 | `METRICS_PASSWORD`                | Basic-auth password for `/metrics` (endpoint is open if unset)                                                                                                   | —                    |
+| `S3MANAGER_COMPAT`                | `auto`: cloudlena/s3manager variables (`S3_1_NAME`, `ACCESS_KEY_ID`, …) become read-only roles when present; `off` ignores them                                  | `auto`               |
 
 ### Optional OpenID Connect configuration
 
