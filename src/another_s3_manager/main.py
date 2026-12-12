@@ -101,8 +101,9 @@ from another_s3_manager.metrics import (
     upload_rejected_total,
     users_gauge,
 )
-from another_s3_manager.s3_client import (
+from another_s3_manager.storage_service import (
     clear_s3_clients_cache,
+    create_folder_for_role,
     delete_object_for_role,
     iter_object_for_role,
     list_buckets_for_role,
@@ -112,7 +113,7 @@ from another_s3_manager.s3_client import (
     role_uses_temporary_credentials,
     upload_fileobj_for_role,
 )
-from another_s3_manager.s3_client import (
+from another_s3_manager.storage_service import (
     generate_presigned_url_for_role as s3_generate_presigned_url_for_role,
 )
 from another_s3_manager.users import (
@@ -3103,7 +3104,7 @@ async def create_folder(
     bucket = _move_bucket(bucket_name)
     await _move_call(move_jobs.require_access, current_user, role, bucket)
     payload = await _move_payload(request, FolderRequest)
-    return await _move_call(move_jobs.s3_client.create_folder_for_role, role, bucket, payload.path, current_user)
+    return await _move_call(create_folder_for_role, role, bucket, payload.path, current_user)
 
 
 @app.post("/api/buckets/{bucket_name}/move/preflight", response_model=MovePreflightResponse)

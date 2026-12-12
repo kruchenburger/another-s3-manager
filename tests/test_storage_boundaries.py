@@ -55,3 +55,40 @@ def test_storage_public_api_declares_its_exports():
     assert storage.__all__
     for name in storage.__all__:
         assert hasattr(storage, name), name
+
+
+def test_adapters_reach_the_s3_client_only_through_the_storage_service():
+    contracts = _contracts()
+    contract = contracts["adapters-use-storage-service"]
+    adapters = set(contracts["adapters-independent"]["modules"])
+    assert set(contract["source_modules"]) == adapters
+    assert contract["forbidden_modules"] == ["another_s3_manager.s3_client"]
+    assert not contract.get("ignore_imports")
+    assert "another_s3_manager.storage_service" in contracts["storage-no-adapters"]["source_modules"]
+
+
+def test_storage_service_declares_its_exports():
+    from another_s3_manager import s3_client, storage_service
+
+    assert storage_service.__all__
+    for name in storage_service.__all__:
+        assert callable(getattr(storage_service, name)), name
+        # Each operation is still a facade over the S3 client function it is named after.
+        target = "_validate_bucket_access" if name == "validate_bucket_access" else name
+        assert callable(getattr(s3_client, target)), name
+
+
+def test_storage_service_forwards_the_call_unchanged_to_the_s3_client(monkeypatch):
+    from another_s3_manager import s3_client, storage_service
+
+    seen = []
+
+    def fake(*args, **kwargs):
+        seen.append((args, kwargs))
+        return "result"
+
+    monkeypatch.setattr(s3_client, "list_objects_recursive_for_role", fake)
+    monkeypatch.setattr(s3_client, "_validate_bucket_access", fake)
+    assert storage_service.list_objects_recursive_for_role("r", "b", "p", {}, max_keys=5) == "result"
+    assert storage_service.validate_bucket_access("r", "b", {}) == "result"
+    assert seen == [(("r", "b", "p", {}), {"max_keys": 5}), (("r", "b", {}), {})]

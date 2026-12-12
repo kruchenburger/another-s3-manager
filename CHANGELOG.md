@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of it; now it is refused with HTTP 422 on save, and a `config.json` with one returns 503
   until fixed. Names are trimmed and lowercased; duplicates and invalid names are refused.
 
+- The console password recovery (`reset-admin-password`, legacy and `--local` modes) now
+  enforces a password policy even when `config.json` can't be read: it falls back to the
+  default policy (8 characters, upper, lower, digit) instead of skipping the check.
+
 ## [1.4.1] - 2026-12-13
 
 ### Added
