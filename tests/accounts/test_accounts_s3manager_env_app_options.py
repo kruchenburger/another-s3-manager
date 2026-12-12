@@ -83,14 +83,42 @@ def test_tz_and_port_are_silent():
     assert report.warnings == () and report.errors == ()
 
 
-@pytest.mark.parametrize("value", ["SSE", "KMS", "SSE-C"])
-def test_sse_types_refused(value):
-    report = parse(SSE_TYPE=value, SSE_KEY="k" * 32)
-    assert report.errors == (
-        f"SSE_TYPE={value}: ASM does not apply server-side encryption to uploads; enable default encryption "
-        "on the bucket and remove SSE_TYPE and SSE_KEY",
-    )
-    assert report.warnings == ()
+@pytest.mark.parametrize(
+    ("env", "fields"),
+    [
+        ({"SSE_TYPE": "SSE"}, {"sse_type": "SSE-S3"}),
+        ({"SSE_TYPE": "KMS"}, {"sse_type": "SSE-KMS"}),
+        ({"SSE_TYPE": "KMS", "SSE_KEY": "alias/team-key"}, {"sse_type": "SSE-KMS", "sse_kms_key_id": "alias/team-key"}),
+        ({"SSE_TYPE": "SSE-C", "SSE_KEY": "k" * 32}, {"sse_type": "SSE-C", "sse_customer_key_env": "SSE_KEY"}),
+    ],
+)
+def test_sse_types_mapped_on_every_role(env, fields):
+    report = parse(**env)
+    assert report.errors == () and report.warnings == ()
+    for role in report.roles:
+        assert {key: value for key, value in role.items() if key.startswith("sse_")} == fields
+    # The SSE-C key itself never enters a role: the role names its variable.
+    assert all("k" * 32 not in role.values() for role in report.roles)
+
+
+def test_sse_key_ignored_with_sse_warns():
+    report = parse(SSE_TYPE="SSE", SSE_KEY="secret-kms-key-id")
+    assert report.errors == ()
+    assert report.warnings == ("SSE_KEY is ignored with SSE_TYPE=SSE; its value is not logged",)
+    assert all("sse_kms_key_id" not in role for role in report.roles)
+
+
+def test_sse_c_without_key_refused():
+    report = parse(SSE_TYPE="SSE-C")
+    assert report.errors == ("SSE_TYPE=SSE-C needs SSE_KEY (exactly 32 bytes)",)
+    assert report.roles == ()
+
+
+@pytest.mark.parametrize("value", ["sse", "kms", "SSE-S3", "aws:kms"])
+def test_sse_type_is_case_sensitive_like_upstream(value):
+    report = parse(SSE_TYPE=value)
+    assert report.warnings == ("SSE_TYPE has an unknown value and is ignored (s3manager treats it as off)",)
+    assert all("sse_type" not in role for role in report.roles)
 
 
 def test_unknown_sse_type_warns():

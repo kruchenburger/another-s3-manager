@@ -5,14 +5,16 @@ Configuration management module
 import json
 import logging
 import os
+import re
 import tempfile
 import threading
 from contextlib import contextmanager
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from another_s3_manager import access, accounts
+from another_s3_manager import access, accounts, storage
 from another_s3_manager.constants import (
     CONFIG_FILE,
     DEFAULT_MAX_CLIENT_LOAD,
@@ -116,6 +118,7 @@ def load_config(force_reload: bool = False) -> Dict[str, Any]:
                 raise ValueError("Configuration must be an object")
             access.oidc_settings(new_config)
             _check_env_role_conflicts(new_config)
+            check_roles_encryption(new_config.get("roles", []))
         except ValueError as error:
             raise ConfigInvalid(str(error)) from None
         for role in new_config.get("roles", []):
@@ -159,9 +162,30 @@ _DEFAULT_ROLE_PLACEHOLDER = {"name": "Default", "type": "default", "description"
 _REDACTED_SECRET = "***REDACTED***"
 
 
+# The s3manager variable an environment role's encryption field comes from (error texts).
+_ENV_SSE_VARIABLES = {"sse_type": "SSE_TYPE", "sse_kms_key_id": "SSE_KEY", "sse_customer_key_env": "SSE_KEY"}
+
+
 def env_bootstrap() -> accounts.EnvBootstrap:
-    """The s3manager environment report, for the startup adapter."""
-    return accounts.parse_s3manager_env(os.environ)
+    """The s3manager environment report, for the startup adapter.
+
+    The parser only maps `SSE_TYPE`/`SSE_KEY` to role fields; the Storage encryption rules
+    (key length, HTTPS) run here, and a refusal joins `errors` (so `roles` becomes empty and
+    startup exits naming the variable, never its value).
+    """
+    report = accounts.parse_s3manager_env(os.environ)
+    errors: list[str] = []
+    for role, source in zip(report.roles, report.sources):
+        try:
+            resolve_role_encryption(role)
+        except storage.InvalidEncryption as error:
+            where = source if error.field == "endpoint" else _ENV_SSE_VARIABLES.get(error.field, error.field)
+            line = f"{where}: {error.reason}"
+            if line not in errors:
+                errors.append(line)
+    if not errors:
+        return report
+    return replace(report, roles=(), sources=(), errors=report.errors + tuple(errors))
 
 
 def env_roles() -> tuple[dict, ...]:
@@ -232,17 +256,20 @@ def role_name_changes(payload_names, old_config: Dict[str, Any]) -> tuple[set, s
 def _env_role_unchanged(sent: Dict[str, Any], synthesized: Dict[str, Any]) -> bool:
     """A repeated environment role must be exactly what GET /api/config showed.
 
-    GET hides the secret and adds managed_by_env: True, so a missing, empty or redacted
-    secret and that marker are accepted; every other field (description included) must match.
-    Any other secret is refused, even the real one: accepting it would confirm a guess.
+    GET hides every ROLE_SECRET_FIELDS value and adds managed_by_env: True (and
+    sse_kms_key_id_set when a key ID exists), so a missing, empty or redacted secret and those
+    markers are accepted; every other field (description included) must match. Any other
+    secret is refused, even the real one: accepting it would confirm a guess.
     """
     sent = dict(sent)
     if sent.get("managed_by_env") is True:
         del sent["managed_by_env"]
-    expected = {key: value for key, value in synthesized.items() if key != "secret_access_key"}
-    secret = sent.pop("secret_access_key", None)
-    if secret not in (None, "", _REDACTED_SECRET):
-        return False
+    if "sse_kms_key_id_set" in sent and sent["sse_kms_key_id_set"] is bool(synthesized.get("sse_kms_key_id")):
+        del sent["sse_kms_key_id_set"]
+    expected = {key: value for key, value in synthesized.items() if key not in ROLE_SECRET_FIELDS}
+    for key in ROLE_SECRET_FIELDS:
+        if sent.pop(key, None) not in (None, "", _REDACTED_SECRET):
+            return False
     return sent == expected
 
 
@@ -306,16 +333,33 @@ def resolve_global_read_cap(config: Dict[str, Any]):
     return config.get("mcp_global_max_read_bytes", access.MAX_READ_BYTES_CEILING)
 
 
+# Role fields of server-side encryption (ASM-85); `sse_kms_key_id_set` is response-only.
+_ROLE_SSE_FIELDS = ("sse_type", "sse_kms_key_id", "sse_customer_key_env")
+
+
 def merge_role_security_fields(new_roles: list[dict], old_roles: list[dict]) -> None:
-    """Preserve omitted role security fields and reject non-boolean input."""
+    """Preserve omitted role security fields and reject non-boolean input.
+
+    An omitted encryption field keeps its stored value, so an older client never turns
+    encryption off by leaving it out; only an explicit `"sse_type": null` does. A kept key ID
+    or key variable is dropped when the sent `sse_type` no longer uses it.
+    """
     existing = {role.get("name"): role for role in old_roles}
     for role in new_roles:
+        old = existing.get(role.get("name"), {})
         if "allow_delete" not in role:
-            old = existing.get(role.get("name"), {})
             if "allow_delete" in old:
                 role["allow_delete"] = old["allow_delete"]
         if "allow_delete" in role and type(role["allow_delete"]) is not bool:
             raise ValueError("allow_delete must be boolean")
+        role.pop("sse_kms_key_id_set", None)
+        kept = {key for key in _ROLE_SSE_FIELDS if key not in role and key in old}
+        for key in kept:
+            role[key] = deepcopy(old[key])
+        if "sse_kms_key_id" in kept and role.get("sse_type") != "SSE-KMS":
+            del role["sse_kms_key_id"]
+        if "sse_customer_key_env" in kept and role.get("sse_type") != "SSE-C":
+            del role["sse_customer_key_env"]
 
 
 # Role types whose saves carry a secret access key.
@@ -325,12 +369,15 @@ _SECRET_KEY_ROLE_TYPES = ("credentials", "s3_compatible")
 def preserve_role_secrets(new_roles: list[dict], old_roles: list[dict]) -> None:
     """Keep a stored secret that a save sends blank or redacted; a new role must send one.
 
-    The one home of the preserve-on-blank rule for role secrets (`POST /api/config`).
-    A sent secret is trimmed. Raises ValueError with the operator-facing reason; the web
-    route answers 400 with it.
+    The one home of the preserve-on-blank rule for ROLE_SECRET_FIELDS (`POST /api/config`).
+    A sent secret is trimmed. `secret_access_key` is required for credentials and
+    s3_compatible roles; `sse_kms_key_id` is optional (blank on a new role, or without a
+    stored one, means the bucket's default KMS key) and is kept only with SSE-KMS. Raises
+    ValueError with the operator-facing reason; the web route answers 400 with it.
     """
     existing = {role.get("name"): role for role in old_roles}
     for role in new_roles:
+        _preserve_kms_key_id(role, existing.get(role.get("name")))
         role_type = role.get("type")
         if role_type not in _SECRET_KEY_ROLE_TYPES:
             continue
@@ -345,6 +392,75 @@ def preserve_role_secrets(new_roles: list[dict], old_roles: list[dict]) -> None:
         if not stored or stored == _REDACTED_SECRET:
             raise ValueError(f"secret_access_key is required for role '{name}'. Please provide it.")
         role["secret_access_key"] = stored
+
+
+def _preserve_kms_key_id(role: dict, old: Optional[dict]) -> None:
+    if "sse_kms_key_id" not in role:
+        return
+    value = role["sse_kms_key_id"]
+    if isinstance(value, str) and value.strip() not in ("", _REDACTED_SECRET):
+        role["sse_kms_key_id"] = value.strip()
+        return
+    if value is not None and not isinstance(value, str):
+        return  # left as sent: the encryption rule refuses it with its reason
+    stored = (old or {}).get("sse_kms_key_id")
+    if role.get("sse_type") == "SSE-KMS" and isinstance(stored, str) and stored not in ("", _REDACTED_SECRET):
+        role["sse_kms_key_id"] = stored
+    else:
+        del role["sse_kms_key_id"]
+
+
+# Role fields whose values are secrets: hidden from GET /api/config (and logs), accepted
+# back as missing, empty or redacted, and preserved on blank. The one list for all three.
+ROLE_SECRET_FIELDS = ("secret_access_key", "sse_kms_key_id")
+
+# The variables a role may name for its SSE-C key. Anything else (OIDC_CLIENT_SECRET,
+# JWT_SECRET_KEY, ...) is refused: ASM would send that value to the role's endpoint.
+_SSE_KEY_ENV = re.compile(r"SSE_KEY|ASM_SSE_KEY_[A-Z0-9_]{1,64}")
+
+
+def resolve_role_encryption(role: Dict[str, Any]) -> storage.Encryption:
+    """A role's server-side encryption, with its SSE-C key read from the variable it names.
+
+    The only environment read for SSE. Raises storage.InvalidEncryption (a ValueError) naming
+    the field or variable, never a value.
+    """
+    key_env = role.get("sse_customer_key_env")
+    customer_key = None
+    if role.get("sse_type") == "SSE-C" and key_env is not None:
+        if not isinstance(key_env, str) or not _SSE_KEY_ENV.fullmatch(key_env):
+            raise storage.InvalidEncryption(
+                "sse_customer_key_env", "must be SSE_KEY or ASM_SSE_KEY_<NAME> (A-Z, 0-9 and _)"
+            )
+        value = os.environ.get(key_env, "")
+        if not value:
+            raise storage.InvalidEncryption(key_env, "is not set; it must hold the 32-byte SSE-C key")
+        # Raw bytes as the process received them (upstream uses []byte(SSE_KEY)).
+        customer_key = value.encode("utf-8", "surrogateescape")
+    return storage.encryption_from_role(role, customer_key)
+
+
+def check_roles_encryption(roles: list) -> None:
+    """Refuse the first role whose encryption settings are invalid (ValueError naming the role)."""
+    for role in roles or []:
+        if not isinstance(role, dict):
+            continue
+        try:
+            resolve_role_encryption(role)
+        except storage.InvalidEncryption as error:
+            raise ValueError(f"role '{role.get('name')}': {error}") from None
+
+
+def role_encryption_summary(role: Dict[str, Any]) -> Optional[str]:
+    """The startup log text for a role's encryption, or None when off; never a key or key ID."""
+    mode = role.get("sse_type")
+    if mode == "SSE-KMS":
+        return "SSE-KMS (key ID set)" if role.get("sse_kms_key_id") else "SSE-KMS (default key)"
+    if mode == "SSE-C":
+        return f"SSE-C (key from {role.get('sse_customer_key_env')})"
+    if mode == "SSE-S3":
+        return "SSE-S3"
+    return None
 
 
 def is_deletion_disabled(config: Optional[Dict[str, Any]] = None) -> bool:

@@ -91,6 +91,11 @@ def storage_target_fingerprint(role: dict) -> str:
         "use_path_style",
         "use_ssl",
         "verify_ssl",
+        # Encryption (ASM-85): a change rebuilds the client and a running move answers ROLE_CHANGED.
+        # The key ID only enters this hash; the SSE-C key can't change at runtime, so its variable name is enough.
+        "sse_type",
+        "sse_kms_key_id",
+        "sse_customer_key_env",
     )
     target = {key: role.get(key) for key in fields}
     return hashlib.sha256(json.dumps(target, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -114,6 +119,30 @@ def require_storage_target(role: str, fingerprint: str | None, cfg: dict, client
     ):
         raise MoveError("ROLE_CHANGED", 409)
     return expected
+
+
+def _register_encryption_handlers(client, enc: storage.Encryption) -> None:
+    """Apply the role's SSE parameters to every S3 request, before the client is published.
+
+    The single place SSE reaches a request. `provide-client-params` runs before botocore's
+    own `before-parameter-build` SSE-C handlers, which still base64-encode the key and add
+    its MD5. It covers every caller at once (web, MCP, move jobs, s3transfer's multipart and
+    copy internals, SDK retries); no caller passes SSE parameters itself.
+    """
+    if enc.mode is None:
+        return
+    for operation in storage.SSE_OPERATIONS:
+        extra = storage.sse_request_params(enc, operation)
+        if not extra:
+            continue
+
+        def provide(params, _extra=extra, **kwargs):
+            for key, value in _extra.items():
+                params.setdefault(key, value)
+
+        client.meta.events.register(
+            f"provide-client-params.s3.{operation}", provide, unique_id=f"asm-encryption-{operation}"
+        )
 
 
 _delete_guard_state = threading.local()
@@ -806,8 +835,12 @@ def get_s3_client(role_name: Optional[str] = None) -> AnyType:
         try:
             role_type = role.get("type", "unknown")
             logger.debug(f"Creating S3 client for role '{role_name or 'default'}' (type: {role_type})")
+            from another_s3_manager.config import resolve_role_encryption
+
+            encryption = resolve_role_encryption(role)
             client = _create_s3_client_from_role(role)
             _register_delete_handlers(client)
+            _register_encryption_handlers(client, encryption)
         except Exception:
             logger.error(
                 f"Failed to create S3 client for role '{role_name or 'default'}'",
@@ -2142,6 +2175,14 @@ def generate_presigned_url_for_role(
     """
     _validate_bucket_access(role, bucket, user_dict)
     validated_role = validate_role_access(role, user_dict)
+    # A temporary link can't send an SSE-C key: refuse before any client is built.
+    # (An unknown role is refused by get_s3_client below, as before.)
+    from another_s3_manager.config import load_config as _load_config
+    from another_s3_manager.config import resolve_role_encryption
+
+    role_config = next((r for r in _load_config().get("roles", []) if r.get("name") == validated_role), None)
+    if role_config is not None:
+        storage.require_presign_allowed(resolve_role_encryption(role_config), role=validated_role)
 
     params: Dict[str, Any] = {"Bucket": bucket, "Key": path}
     utf8_content_type = _utf8_text_content_type_for(path)

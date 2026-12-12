@@ -35,7 +35,7 @@ NOISY = {
 
 
 @settings(max_examples=60, deadline=None)
-@given(secret=SECRET, sse_key=SECRET, other_secret=SECRET, sse_type=st.sampled_from(["", "KMS", "SSE-C", "AES"]))
+@given(secret=SECRET, sse_key=SECRET, other_secret=SECRET, sse_type=st.sampled_from(["", "SSE", "KMS", "SSE-C", "AES"]))
 def test_no_diagnostic_contains_secret_values(secret, sse_key, other_secret, sse_type):
     env = {
         **NOISY,
@@ -65,7 +65,7 @@ def test_templates_only_interpolate_non_secret_fields():
 
 def test_errors_yield_no_roles():
     report = parse_s3manager_env(
-        {"S3_1_NAME": "ok", "S3_1_ACCESS_KEY_ID": "AK", "S3_1_SECRET_ACCESS_KEY": "SK-value", "SSE_TYPE": "KMS"}
+        {"S3_1_NAME": "ok", "S3_1_ACCESS_KEY_ID": "AK", "S3_1_SECRET_ACCESS_KEY": "SK-value", "S3_1_USE_SSL": "yes"}
     )
     assert report.active is True
     assert report.errors and report.roles == () and report.sources == ()

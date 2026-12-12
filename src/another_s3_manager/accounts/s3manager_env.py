@@ -26,7 +26,8 @@ _GO_BOOL_SPELLINGS = "1, t, T, TRUE, true, True, 0, f, F, FALSE, false, False"
 
 AWS_DEFAULT_ENDPOINT = "s3.amazonaws.com"
 _VIRTUAL_HOST_SUFFIXES = ("amazonaws.com", "storage.googleapis.com")
-_REFUSED_SSE_TYPES = frozenset({"SSE", "KMS", "SSE-C"})
+# s3manager SSE_TYPE (exact, case-sensitive) -> the ASM role sse_type (ASM-85).
+_SSE_TYPES = {"SSE": "SSE-S3", "KMS": "SSE-KMS", "SSE-C": "SSE-C"}
 _COMPAT_VALUES = frozenset({"auto", "off"})
 
 # Every per-instance setting s3manager v0.13.0 reads (S3_<n>_<suffix>); anything else is a typo.
@@ -75,10 +76,7 @@ _TEMPLATES = {
     "signature_invalid": "{var} must be V4, V4Streaming or V2 (got {value!r})",
     "lookup_invalid": "{var} must be Auto, Path or DNS (got {value!r})",
     "bucket_name_invalid": "BUCKET_NAME contains an invalid bucket name {value!r}",
-    "sse_refused": (
-        "SSE_TYPE={value}: ASM does not apply server-side encryption to uploads; enable default encryption "
-        "on the bucket and remove SSE_TYPE and SSE_KEY"
-    ),
+    "sse_c_key_missing": "SSE_TYPE=SSE-C needs SSE_KEY (exactly 32 bytes)",
     "root_url_refused": (
         "ROOT_URL: ASM must be served at the root of its host name; use a separate host name instead of a "
         "path prefix and remove ROOT_URL"
@@ -107,6 +105,7 @@ _TEMPLATES = {
     "show_metadata_ignored": "SHOW_METADATA=false is ignored: ASM does not hide object metadata",
     "sse_type_unknown": "SSE_TYPE has an unknown value and is ignored (s3manager treats it as off)",
     "sse_key_ignored": "SSE_KEY is ignored without SSE_TYPE; its value is not logged",
+    "sse_key_ignored_with_sse": "SSE_KEY is ignored with SSE_TYPE=SSE; its value is not logged",
     "instance_bucket_name_ignored": (
         "{var} is ignored: s3manager has no per-instance bucket name; BUCKET_NAME (unnumbered) applies to every role"
     ),
@@ -343,13 +342,27 @@ def _app_options(environ: Mapping[str, str], report: _Report) -> dict:
                 buckets.append(bucket)
         if buckets:
             extra["allowed_buckets"] = buckets
+    # Fields only: the key length and the HTTPS rule are Storage rules, checked by config.
     sse_type = _get(environ, "SSE_TYPE")
-    if sse_type in _REFUSED_SSE_TYPES:
-        report.refuse("sse_refused", value=sse_type)
+    sse_key = _get(environ, "SSE_KEY")
+    if sse_type == "SSE":
+        extra["sse_type"] = _SSE_TYPES[sse_type]
+        if sse_key:
+            report.warn("sse_key_ignored_with_sse")
+    elif sse_type == "KMS":
+        extra["sse_type"] = _SSE_TYPES[sse_type]
+        if sse_key:
+            extra["sse_kms_key_id"] = sse_key
+    elif sse_type == "SSE-C":
+        if sse_key:
+            extra["sse_type"] = _SSE_TYPES[sse_type]
+            extra["sse_customer_key_env"] = "SSE_KEY"
+        else:
+            report.refuse("sse_c_key_missing")
     else:
         if sse_type:
             report.warn("sse_type_unknown")
-        if _get(environ, "SSE_KEY"):
+        if sse_key:
             report.warn("sse_key_ignored")
     if _get(environ, "TIMEOUT"):
         report.warn("timeout_ignored")
