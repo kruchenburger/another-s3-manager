@@ -5,8 +5,8 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, waitFor } from "@testing-library/react";
 import { MantineProvider } from "@mantine/core";
 import { MemoryRouter, Routes, Route } from "react-router-dom";
-import { LoginPage } from "@/pages/LoginPage/LoginPage";
-import { GITHUB_URL } from "@/constants/links";
+import { LoginPage, cookieDroppedOverHttp } from "@/pages/LoginPage/LoginPage";
+import { DOCS_URL, GITHUB_URL } from "@/constants/links";
 
 const useAppInfoMock = vi.fn();
 const useMeMock = vi.fn();
@@ -120,6 +120,39 @@ describe("LoginPage parity additions", () => {
     expect(link).toHaveAttribute("target", "_blank");
     expect(link).toHaveAttribute("rel", "noopener noreferrer");
   });
+
+  it("renders the Documentation link in the footer band", () => {
+    renderLogin();
+    const link = screen.getByRole("link", { name: /documentation/i });
+    expect(link).toHaveAttribute("href", DOCS_URL);
+    expect(link).toHaveAttribute("target", "_blank");
+    expect(link).toHaveAttribute("rel", "noopener noreferrer");
+  });
+
+  it("shows no plain-HTTP hint on localhost", () => {
+    useAppInfoMock.mockReturnValue({
+      data: { app_name: "ASM", cookie_secure: true },
+    });
+    renderLogin();
+    expect(screen.queryByText(/plain HTTP/)).not.toBeInTheDocument();
+  });
+
+  it.each([
+    [true, "http:", "192.168.1.10", true],
+    [true, "http:", "nas.lan", true],
+    [true, "https:", "nas.lan", false],
+    [true, "http:", "localhost", false],
+    [true, "http:", "127.0.0.1", false],
+    [false, "http:", "nas.lan", false],
+    [undefined, "http:", "nas.lan", false],
+  ])(
+    "explains a dropped Secure cookie (secure=%s, %s//%s) -> %s",
+    (secure, protocol, hostname, expected) => {
+      expect(cookieDroppedOverHttp(secure, { protocol, hostname })).toBe(
+        expected,
+      );
+    },
+  );
 
   it("does NOT render app_description as a tagline on login", () => {
     // The earlier round briefly added a tagline under the heading;

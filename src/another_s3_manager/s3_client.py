@@ -21,6 +21,7 @@ from botocore.exceptions import ClientError, CredentialRetrievalError, MetadataR
 from botocore.session import Session as BotocoreSession
 
 from another_s3_manager import access as access_service
+from another_s3_manager import storage
 from another_s3_manager.access import AccessDenied
 from another_s3_manager.config import load_config
 from another_s3_manager.constants import S3_USE_SSL, S3_VERIFY_SSL
@@ -390,6 +391,10 @@ def _create_s3_client_from_role(role: Dict[str, Any]) -> AnyType:
             "verify": verify_ssl,
             "config": boto_config,
         }
+        # Same rule as the credentials branch; needed for s3manager USE_IAM + REGION roles.
+        region = role.get("region")
+        if region and region.strip():
+            client_kwargs["region_name"] = region.strip()
         if endpoint_url:
             client_kwargs["endpoint_url"] = endpoint_url
         return _new_boto3_session().client("s3", **client_kwargs)
@@ -1163,7 +1168,7 @@ def list_objects_for_role(role: str, bucket: str, path: str, user_dict: Dict[str
     _validate_bucket_access(role, bucket, user_dict)
     validated_role = validate_role_access(role, user_dict)
 
-    prefix = path + "/" if path else ""
+    prefix = storage.folder_prefix(path)
 
     def fetch_files(s3_client):
         files = []
@@ -1653,7 +1658,7 @@ def list_objects_paginated_for_role(
     # constraints, but the helper is called directly from tests too.
     max_keys = max(1, min(max_keys, 1000))
 
-    prefix = path + "/" if path else ""
+    prefix = storage.folder_prefix(path)
 
     def fetch(s3_client) -> Dict[str, Any]:
         directories: list = []
@@ -1773,7 +1778,7 @@ def list_objects_client_load_for_role(
 
     # `base` is the folder prefix used to strip child names; `s3_prefix` is what
     # S3 filters on. name_prefix="" → s3_prefix == base (normal folder listing).
-    base = path + "/" if path else ""
+    base = storage.folder_prefix(path)
     s3_prefix = base + name_prefix
 
     def fetch(s3_client) -> Dict[str, Any]:
@@ -2167,12 +2172,9 @@ def create_folder_for_role(role: str, bucket: str, path: str, user_dict: Dict[st
     """Create a marker only when neither the file nor the folder exists."""
     from another_s3_manager.errors import MoveError
     from another_s3_manager.move_jobs import name_exists, require_access, s3_unit
-    from another_s3_manager.utils import validate_new_name, validate_source_key
 
     require_access(user_dict, role, bucket)
-    validate_source_key(path)
-    validate_new_name(path.rsplit("/", 1)[-1])
-    validate_source_key(path + "/")
+    storage.check_folder_path(path)
     if s3_unit(role, "list", lambda client: name_exists(client, bucket, path)):
         raise MoveError("ALREADY_EXISTS", 409)
     s3_unit(role, "put", lambda client: client.put_object(Bucket=bucket, Key=path + "/", Body=b""))

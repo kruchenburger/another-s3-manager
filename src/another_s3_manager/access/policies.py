@@ -3,6 +3,21 @@
 import os
 from collections.abc import Collection
 
+# MCP read caps in bytes. Mirrors the CHECK constraint on api_tokens.max_read_bytes (1..10 MiB);
+# models.py keeps its own literal because persistence must not import Access.
+MAX_READ_BYTES_CEILING = 10 * 1024 * 1024
+DEFAULT_TOKEN_READ_BYTES = 1024 * 1024
+
+
+def effective_read_cap(token_max_read_bytes: int, global_cap) -> int:
+    """The bytes an MCP read may return: the token's cap, never above the instance-wide cap."""
+    return min(token_max_read_bytes, global_cap)
+
+
+def read_cap_in_range(value: int) -> bool:
+    """A per-token or instance-wide read cap must be 1..MAX_READ_BYTES_CEILING."""
+    return 1 <= value <= MAX_READ_BYTES_CEILING
+
 
 def effective_allowed_roles(stored: list[str], config_role_names: Collection[str]) -> list[str]:
     """Return stored grants that still exist in configuration, preserving order."""

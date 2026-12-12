@@ -1,0 +1,70 @@
+# Migration smoke for s3manager compatibility (ASM-62): one environment block, two images.
+#
+# The `app` service keeps an s3manager-style environment. Run it first with
+# APP_IMAGE=docker.io/cloudlena/s3manager:v0.13.0 (proves the block is valid s3manager
+# config: http://127.0.0.1:8080/local/buckets lists "smoke"), then with an ASM image
+# (the same accounts appear as the read-only role "local").
+#
+#   SMOKE_ADMIN_PASSWORD=... APP_IMAGE=<image> \
+#     docker compose -f docker/docker-compose.s3manager-compat.yml up -d
+#
+# The MinIO secret deliberately differs from the access key, so
+# `docker compose ... logs app | grep -c Sm0ke-Secret-9f2c` proves it is never logged (expect 0).
+# Offline check (starts nothing):
+#   SMOKE_ADMIN_PASSWORD=x docker compose -f docker/docker-compose.s3manager-compat.yml config --quiet
+
+name: asm-s3manager-compat
+
+services:
+  minio:
+    # Same pinned image and healthcheck as docker/docker-compose.minio.yml.
+    image: cgr.dev/chainguard/minio@sha256:0dab2f9fee1c1139ae8753b5e35bb4461af2a276cfe0923a2504c75a6170bc64
+    environment:
+      MINIO_ROOT_USER: smokeadmin
+      MINIO_ROOT_PASSWORD: "Sm0ke-Secret-9f2c"
+    command: server /data
+    healthcheck:
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/9000"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  minio-seed:
+    image: cgr.dev/chainguard/minio-client@sha256:3c8a8e5c1d88e308f689bd2706984c0095477cd44dcfc5772a5c617074721eaf
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint:
+      - /bin/sh
+      - -euc
+      - |
+        mc alias set local http://minio:9000 smokeadmin "Sm0ke-Secret-9f2c"
+        mc mb --ignore-existing local/smoke
+        echo a | mc pipe local/smoke/a.txt
+        echo b | mc pipe local/smoke/dir/b.txt
+
+  app:
+    image: ${APP_IMAGE:-ghcr.io/kruchenburger/another-s3-manager:latest}
+    depends_on:
+      minio-seed:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      # s3manager configuration, unchanged between the two images.
+      S3_1_NAME: local
+      S3_1_ENDPOINT: minio:9000
+      S3_1_ACCESS_KEY_ID: smokeadmin
+      S3_1_SECRET_ACCESS_KEY: "Sm0ke-Secret-9f2c"
+      S3_1_USE_SSL: "false"
+      ALLOW_DELETE: "false"
+      LIST_RECURSIVE: "true"
+      TZ: Europe/Berlin
+      # The lines ASM adds: sign-in is mandatory, and this stand is plain HTTP.
+      ADMIN_PASSWORD: "${SMOKE_ADMIN_PASSWORD:?set SMOKE_ADMIN_PASSWORD}"
+      COOKIE_SECURE: "false"
+    volumes:
+      - asm-data:/app/data
+
+volumes:
+  asm-data:

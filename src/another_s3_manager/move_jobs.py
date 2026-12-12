@@ -17,17 +17,11 @@ from botocore.exceptions import ClientError
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from another_s3_manager import access as access_service
-from another_s3_manager import config, s3_client
+from another_s3_manager import config, s3_client, storage
 from another_s3_manager.access import AccessDenied
 from another_s3_manager.errors import MoveError, safe_move_error, safe_storage_logging
 from another_s3_manager.metrics import move_jobs_total, s3_objects_total, safe_role_label
 from another_s3_manager.move_reservations import acquire, release, reserve
-from another_s3_manager.utils import (
-    build_destination_key,
-    is_same_or_descendant,
-    validate_new_name,
-    validate_source_key,
-)
 
 MULTIPART_THRESHOLD = 5 * 1024**3
 _active_job = ContextVar("active_move_job", default=None)
@@ -43,12 +37,12 @@ class MoveItem(BaseModel):
     @field_validator("path")
     @classmethod
     def exact_key(cls, value):
-        return validate_source_key(value)
+        return storage.exact_key(value)
 
     @field_validator("new_name")
     @classmethod
     def new_name_valid(cls, value):
-        return validate_new_name(value) if value is not None else None
+        return storage.new_name(value) if value is not None else None
 
 
 class MoveRequest(BaseModel):
@@ -59,9 +53,8 @@ class MoveRequest(BaseModel):
     @field_validator("destination")
     @classmethod
     def destination_valid(cls, value):
-        if ".." in value:
-            raise ValueError("NAME_DOT_DOT")
-        return validate_source_key(value, allow_root=True)
+        storage.reject_dot_dot(value)
+        return storage.exact_key(value, allow_root=True)
 
     @model_validator(mode="after")
     def names_only_for_single(self):
@@ -142,11 +135,11 @@ def name_exists(client, bucket, key):
 def roots_for(request: MoveRequest) -> tuple[tuple[str, str, str], ...]:
     roots = []
     for item in request.items:
-        target = build_destination_key(request.destination, item.path, item.kind, item.new_name)
-        source = item.path + ("/" if item.kind == "folder" else "")
+        target = storage.destination_key(request.destination, item.path, item.kind, item.new_name)
+        source = storage.folder_prefix(item.path) if item.kind == "folder" else item.path
         if target == source:
             raise MoveError("SAME_LOCATION")
-        if item.kind == "folder" and is_same_or_descendant(request.destination, item.path):
+        if item.kind == "folder" and storage.is_same_or_descendant(request.destination, item.path):
             raise MoveError("DESCENDANT")
         roots.append((source, target, item.kind))
     for i, (source, target, kind) in enumerate(roots):
@@ -246,8 +239,8 @@ def enumerate_sources(role, bucket, roots, *, allow_missing=False):
             had_object = False
             for obj in objects:
                 had_object = True
-                key = validate_source_key(obj["Key"])
-                dest = validate_source_key(target + key[len(source) :])
+                key = storage.exact_key(obj["Key"])
+                dest = storage.exact_key(target + key[len(source) :])
                 found[key] = Entry(key, dest, obj["ETag"], obj["Size"], obj.get("LastModified"))
                 if len(found) > limit:
                     raise MoveError("TOO_MANY_OBJECTS", objects=len(found))
@@ -279,7 +272,7 @@ def build_plan(user, role, bucket, request):
             raise MoveError("CONFLICT", 409)
     parents = tuple(sorted({item.path.rpartition("/")[0] for item in request.items if "/" in item.path}))
     for parent in parents:
-        validate_source_key(parent + "/")
+        storage.exact_key(parent + "/")
     # The listing must come from one target: a change while enumerating invalidates the plan.
     s3_client.require_storage_target(role, storage_fingerprint, config.load_config(force_reload=True))
     return Plan(entries, roots, parents, storage_fingerprint)

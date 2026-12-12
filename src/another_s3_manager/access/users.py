@@ -310,6 +310,32 @@ def sync_admin_password_from_env() -> bool:
         return True
 
 
+def admin_password_is_default() -> bool:
+    """True when the built-in `admin` would sign in with the public default password.
+
+    Checked after `sync_admin_password_from_env`. An empty users table counts too: the lazy
+    first-request seed would then create `admin` from ADMIN_PASSWORD or the default.
+    Only a local, enabled `admin` matters; one bcrypt verify at most.
+    """
+    from another_s3_manager.access.passwords import verify_password
+
+    with session_scope() as session:
+        admin = session.execute(select(User).where(User.username == "admin")).scalar_one_or_none()
+        if admin is None:
+            if session.execute(select(User.id).limit(1)).first() is not None:
+                return False
+            return os.getenv("ADMIN_PASSWORD") in (None, "", DEFAULT_ADMIN_PASSWORD)
+        if admin.auth_source != "local" or admin.is_disabled:
+            return False
+        return verify_password(DEFAULT_ADMIN_PASSWORD, admin.password_hash)
+
+
+def admin_password_set_via() -> str | None:
+    """How the built-in `admin` password was last set ("env", "ui", "cli", "unknown"); None without one."""
+    with session_scope() as session:
+        return session.execute(select(User.password_set_via).where(User.username == "admin")).scalar_one_or_none()
+
+
 def reset_admin_password(new_password_hash: str) -> str:
     """Break-glass reset of the 'admin' user — used by the reset_admin_password CLI.
 

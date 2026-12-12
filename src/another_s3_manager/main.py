@@ -13,6 +13,7 @@ import base64
 import json
 import logging
 import os
+import re
 import secrets as _secrets
 import sys
 import time
@@ -48,12 +49,13 @@ from pydantic import BaseModel, Field, ValidationError, field_validator
 from starlette.concurrency import run_in_threadpool
 
 import another_s3_manager.config as config_module
-from another_s3_manager import move_jobs
+from another_s3_manager import move_jobs, storage
 from another_s3_manager import users as users_module
 from another_s3_manager.api_tokens import count_active_tokens
 from another_s3_manager.auth import (
     apply_oidc_cookie_operations,
     clear_session_cookie,
+    cookies_secure,
     get_current_admin_user,
     get_current_user,
     get_jwt_secret_key,
@@ -77,7 +79,6 @@ from another_s3_manager.constants import (
     PASSWORD_SET_VIA_UI,
     PRESIGNED_STS_WARNING_THRESHOLD,
     PRESIGNED_URL_HARD_CEILING,
-    PRESIGNED_URL_MIN_TTL,
     STATIC_DIR,
 )
 from another_s3_manager.errors import (
@@ -125,9 +126,8 @@ from another_s3_manager.users import (
 from another_s3_manager.utils import (
     format_boto_error,
     format_content_disposition,
+    is_valid_new_role_name,
     sanitize_bucket_name,
-    sanitize_path,
-    sanitize_search_prefix,
     validate_password,
 )
 
@@ -136,7 +136,7 @@ try:
     get_jwt_secret_key()
 except ValueError as e:
     print(f"ERROR: {e}")
-    print("Please set the JWT_SECRET_KEY environment variable.")
+    print("Set the JWT_SECRET_KEY environment variable, or make DATA_DIR writable so ASM can generate one.")
     print("Generate one with: python -c 'import secrets; print(secrets.token_urlsafe(32))'")
     sys.exit(1)
 
@@ -151,6 +151,22 @@ except ValueError as e:
 
 # Set up logging
 logger = logging.getLogger(__name__)
+
+
+def refuse_invalid_s3manager_env() -> None:
+    """Stop with one CRITICAL line per refusal when the s3manager environment can't be honoured.
+
+    Runs at import, before uvicorn starts, so a refusal is a plain exit 1 and never a
+    lifespan traceback. Names, booleans and enumerated settings only: never a secret.
+    """
+    report = config_module.env_bootstrap()
+    if report.active and report.errors:
+        for line in report.errors:
+            logger.critical("s3manager environment: %s", line)
+        sys.exit(1)
+
+
+refuse_invalid_s3manager_env()
 
 
 def _run_alembic_upgrade() -> None:
@@ -223,6 +239,18 @@ def _report_dangling_role_grants() -> None:
         logger.warning("Dangling role grants report failed; continuing startup", exc_info=True)
 
 
+def _warn_default_placeholder_yielded() -> None:
+    """The first-boot `Default` placeholder now resolves to environment credentials: say whom it reaches."""
+    try:
+        if not config_module.default_placeholder_yielded():
+            return
+        holders = users_module.count_grants_by_role().get("Default", 0)
+    except Exception:
+        logger.warning("Default role yield check failed; continuing startup", exc_info=True)
+        return
+    logger.warning("role Default now uses credentials from the environment; %d user(s) hold a grant to it", holders)
+
+
 def _warn_legacy_config_location() -> None:
     """Loudly flag a config still read from the pre-ASM-67 package-dir location."""
     from another_s3_manager import constants
@@ -255,6 +283,19 @@ def run_startup_tasks() -> None:
 
     _warn_legacy_config_location()
 
+    # s3manager-compatible environment (ASM-62): refusals stop startup before anything is
+    # served; names, booleans and enumerated settings only are logged, never a secret.
+    refuse_invalid_s3manager_env()  # already passed at import; repeated for a changed environment
+    compat = config_module.env_bootstrap()
+    if compat.active:
+        for line in compat.warnings:
+            logger.warning("s3manager environment: %s", line)
+        logger.info(
+            "s3manager environment: %d role(s) from environment: %s",
+            len(compat.roles),
+            ", ".join(role["name"] for role in compat.roles),
+        )
+
     # 1. DB migrations — must complete before any request hits a model
     try:
         _run_alembic_upgrade()
@@ -277,6 +318,7 @@ def run_startup_tasks() -> None:
         logger.warning("JSON migration failed; DB is still usable", exc_info=True)
 
     _report_dangling_role_grants()
+    _warn_default_placeholder_yielded()
 
     # 3. One-time migration: legacy global config.default_role → per-user records
     try:
@@ -300,12 +342,40 @@ def run_startup_tasks() -> None:
         # (Unlike the alembic step, which IS fatal: a missing column breaks every query.)
         logger.warning("ADMIN_PASSWORD startup sync failed; continuing startup", exc_info=True)
 
+    # s3manager had no sign-in, so a swapped deployment must not open with a public default.
+    if compat.active and access_service.admin_password_is_default():
+        logger.critical(_compat_default_admin_refusal())
+        sys.exit(1)
+
     if os.getenv("ADMIN_PASSWORD", DEFAULT_ADMIN_PASSWORD) == DEFAULT_ADMIN_PASSWORD:
         logger.warning(
             f"ADMIN_PASSWORD is the default '{DEFAULT_ADMIN_PASSWORD}'. CHANGE IT before exposing "
             "this app — admin is exempt from auto-ban and there is no application-level rate limit "
             "on /api/login."
         )
+
+
+def _compat_default_admin_refusal() -> str:
+    """The refusal names the one compose line that fixes it, including when ADMIN_PASSWORD isn't applied."""
+    refusal = (
+        "s3manager environment: refusing to start while the admin password is the built-in default "
+        "(s3manager had no sign-in; ASM does). "
+    )
+    env_password = os.getenv("ADMIN_PASSWORD") or DEFAULT_ADMIN_PASSWORD
+    set_via = access_service.admin_password_set_via()
+    if env_password != DEFAULT_ADMIN_PASSWORD and set_via not in (None, "env"):
+        # The sync never overrides a password set outside the environment (provenance rule).
+        where = {"ui": "in the web UI", "cli": "with the reset CLI"}.get(set_via, "outside the environment")
+        return refusal + (
+            f"ADMIN_PASSWORD is set but not applied because the admin password was last set {where}. "
+            'Add this line under environment: in your compose file once: ADMIN_PASSWORD_FORCE: "1", '
+            "restart, then remove it."
+        )
+    return refusal + 'Add this line under environment: in your compose file: ADMIN_PASSWORD: "<a strong password>"'
+
+
+# Set by serve() once startup has run before uvicorn; the lifespan then skips it.
+_startup_done = False
 
 
 @asynccontextmanager
@@ -323,7 +393,11 @@ async def lifespan(app_: FastAPI):
     The startup work itself lives in run_startup_tasks() — see its docstring for
     why it is a separate, directly-callable function.
     """
-    run_startup_tasks()
+    if _startup_done:
+        install_access_log_filter()  # uvicorn configured its access logger after startup ran
+    else:
+        # Hosts other than serve() (an ASGI server CLI, tests): a refusal propagates as usual.
+        run_startup_tasks()
     log_cookie_mode()
     oidc_settings = access_service.oidc_startup(load_config(force_reload=True))
     oidc_task = None
@@ -488,7 +562,9 @@ async def _upload_body_guard(request: Request, call_next):
         # 3. Bound the declared size (413). The handler re-checks the true
         #    spooled size as defense-in-depth against under-reported values.
         max_file_size = resolve_max_file_size()
-        if declared_size > max_file_size:
+        try:
+            storage.check_upload_size(declared_size, max_file_size)
+        except storage.UploadTooLarge:
             upload_rejected_total.labels(reason="size_limit").inc()
             size_mb = max_file_size / (1024 * 1024)
             return JSONResponse(
@@ -941,11 +1017,7 @@ async def get_current_user_info(current_user: Dict[str, Any] = Depends(get_curre
     # multipart POST and show a useful error per file. Without this, the
     # browser uploads up to the limit, the backend rejects with 400, and the
     # user sees a generic toast that doesn't say "this file is N MB, limit is M".
-    max_file_size_from_config = config.get("max_file_size")
-    if max_file_size_from_config is None:
-        max_file_size = int(os.getenv("MAX_FILE_SIZE", str(100 * 1024 * 1024)))
-    else:
-        max_file_size = int(max_file_size_from_config)
+    max_file_size = resolve_max_file_size(config)
     return {
         "username": current_user.get("username"),
         "is_admin": is_admin,
@@ -970,6 +1042,8 @@ async def get_app_info():
     """Get application information (public endpoint)"""
     return {
         "auth": access_service.oidc_runtime(load_config(), public=True),
+        # Lets the sign-in page explain a dropped Secure cookie on plain HTTP.
+        "cookie_secure": cookies_secure(),
         "app_name": APP_NAME,
         "app_description": APP_DESCRIPTION,
         "app_version": APP_VERSION,
@@ -1118,7 +1192,9 @@ class CreateTokenRequest(BaseModel):
 
     name: str = Field(..., min_length=1, max_length=100)
     is_read_only: bool = True
-    max_read_bytes: int = Field(default=1_048_576, ge=1, le=10_485_760)
+    max_read_bytes: int = Field(
+        default=access_service.DEFAULT_TOKEN_READ_BYTES, ge=1, le=access_service.MAX_READ_BYTES_CEILING
+    )
 
 
 class AdminCreateTokenRequest(CreateTokenRequest):
@@ -1651,22 +1727,16 @@ async def get_config(
     else:
         enable_lazy_loading = bool(enable_lazy_loading)
 
-    # Get max_file_size from config file, fallback to environment variable, then default
-    max_file_size = config.get("max_file_size")
-    if max_file_size is None:
-        max_file_size = int(os.getenv("MAX_FILE_SIZE", str(100 * 1024 * 1024)))
-    else:
-        max_file_size = int(max_file_size)
-
-    # Get max_client_load from config file, fallback to environment variable, then default
-    max_client_load = config.get("max_client_load")
-    if max_client_load is None:
-        max_client_load = int(os.getenv("MAX_CLIENT_LOAD", "10000"))
-    else:
-        max_client_load = int(max_client_load)
+    # Limits resolve config → env → default in config.py, their single home.
+    max_file_size = resolve_max_file_size(config)
+    max_client_load = config_module.resolve_max_client_load(config)
 
     # Resolve presigned URL TTL bounds (config → env → hardcoded defaults).
     presigned_url_default_ttl, presigned_url_max_ttl = resolve_presigned_ttls(config)
+    # Show the default the routes actually grant (Storage clamps it into [floor, max]).
+    presigned_url_default_ttl = storage.clamp_presigned_ttl(presigned_url_default_ttl, presigned_url_max_ttl)
+
+    env_role_names = config_module.env_role_names()
 
     # Create a safe copy without secret credentials
     def sanitize_role(role: Dict[str, Any]) -> Dict[str, Any]:
@@ -1675,6 +1745,9 @@ async def get_config(
         # Remove secret_access_key completely from API response (don't show it at all)
         if "secret_access_key" in sanitized:
             del sanitized["secret_access_key"]
+        if role.get("name") in env_role_names:
+            # Response-only, like is_read_only: the SPA leaves these roles out of saves.
+            sanitized["managed_by_env"] = True
         # Keep access_key_id, role_arn and profile_name as they're not sensitive
         return sanitized
 
@@ -1715,7 +1788,7 @@ async def get_config(
             "mcp_enabled": config.get("mcp_enabled", True),
             "mcp_disable_writes": config.get("mcp_disable_writes", False),
             "mcp_text_extensions": config.get("mcp_text_extensions", []),
-            "mcp_global_max_read_bytes": config.get("mcp_global_max_read_bytes", 10_485_760),
+            "mcp_global_max_read_bytes": config_module.resolve_global_read_cap(config),
             "mcp_summary_max_keys": config.get("mcp_summary_max_keys", 50_000),
             "mcp_summary_prefix_scan_pages": config.get("mcp_summary_prefix_scan_pages", 20),
             "mcp_list_page_size": config.get("mcp_list_page_size", 1000),
@@ -1778,7 +1851,8 @@ async def export_config(current_user: Dict[str, Any] = Depends(get_current_user)
             status_code=status.HTTP_403_FORBIDDEN, detail="Admin privileges required to export configuration"
         )
 
-    config = load_config(force_reload=True)
+    # File roles only: environment roles (and their secrets) never land in a downloaded file.
+    config = config_module.file_config()
 
     # Return as JSON response with download headers
     from fastapi.responses import Response
@@ -1827,7 +1901,7 @@ async def update_config(
                 name = role.get("name")
                 if not isinstance(name, str):
                     raise HTTPException(status_code=400, detail=f"Invalid role name: {name!r}")
-                if name not in old_names and (not name or name != name.strip() or "," in name):
+                if name not in old_names and not is_valid_new_role_name(name):
                     raise HTTPException(status_code=400, detail=f"Invalid role name: {name!r}")
                 if name not in old_names and name in new_names:
                     raise HTTPException(status_code=400, detail=f"Duplicate role name: {name!r}")
@@ -1836,8 +1910,7 @@ async def update_config(
                 config = config_module.merge_and_validate_update(config, old_config)
             except ValueError as error:
                 raise HTTPException(422, detail=str(error)) from None
-            added = set(new_names) - old_names
-            removed = old_names - set(new_names)
+            added, removed = config_module.role_name_changes(new_names, old_config)
 
             # Handle enable_lazy_loading - if provided, validate and use it; otherwise preserve existing or use env var/default
             if "enable_lazy_loading" in config:
@@ -1869,7 +1942,7 @@ async def update_config(
                     config["max_file_size"] = current_config["max_file_size"]
                 else:
                     # Use env var or default if not in config
-                    config["max_file_size"] = int(os.getenv("MAX_FILE_SIZE", str(100 * 1024 * 1024)))
+                    config["max_file_size"] = resolve_max_file_size({})
 
             try:
                 if "move_max_objects" in config:
@@ -1899,7 +1972,7 @@ async def update_config(
                     config["max_client_load"] = current_config["max_client_load"]
                 else:
                     # Use env var or default if not in config
-                    config["max_client_load"] = int(os.getenv("MAX_CLIENT_LOAD", "10000"))
+                    config["max_client_load"] = config_module.resolve_max_client_load({})
 
             # Handle presigned URL TTLs — validate when provided, preserve when omitted.
             _current_for_ttl = old_config
@@ -1910,11 +1983,11 @@ async def update_config(
                         val = int(config[field_name])
                     except (ValueError, TypeError):
                         raise HTTPException(status_code=400, detail=f"{field_name} must be a valid integer")
-                    if val < PRESIGNED_URL_MIN_TTL or val > PRESIGNED_URL_HARD_CEILING:
+                    if val < storage.PRESIGNED_URL_MIN_TTL or val > PRESIGNED_URL_HARD_CEILING:
                         raise HTTPException(
                             status_code=400,
                             detail=(
-                                f"{field_name} must be between {PRESIGNED_URL_MIN_TTL} "
+                                f"{field_name} must be between {storage.PRESIGNED_URL_MIN_TTL} "
                                 f"and {PRESIGNED_URL_HARD_CEILING} seconds"
                             ),
                         )
@@ -1988,7 +2061,7 @@ async def update_config(
             if "mcp_global_max_read_bytes" in config:
                 v = config["mcp_global_max_read_bytes"]
                 # Explicitly reject booleans (bool is a subclass of int in Python)
-                if isinstance(v, bool) or not isinstance(v, int) or v < 1 or v > 10_485_760:
+                if isinstance(v, bool) or not isinstance(v, int) or not access_service.read_cap_in_range(v):
                     raise HTTPException(status_code=422, detail="mcp_global_max_read_bytes must be 1..10485760")
             # MCP big-bucket ergonomics keys (2026-07-12): positive ints within UI
             # bounds. POST rejects garbage; the READ path additionally clamps
@@ -2343,8 +2416,8 @@ async def list_files(
     try:
         try:
             bucket_name = sanitize_bucket_name(bucket_name)
-            path = sanitize_path(path)
-            search_prefix = sanitize_search_prefix(search) if isinstance(search, str) and search else ""
+            path = storage.folder_path(path, mode="strict")
+            search_prefix = storage.search_prefix(search)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
 
@@ -2365,7 +2438,8 @@ async def list_files(
         # listing doesn't stall every other request.
         if client_load:
             cfg = load_config()
-            chunk = max_keys if max_keys is not None else int(cfg.get("max_client_load", 10000))
+            # env_fallback=False: this listing never read MAX_CLIENT_LOAD (spec D6), kept until unified.
+            chunk = max_keys if max_keys is not None else config_module.resolve_max_client_load(cfg, env_fallback=False)
             page = await run_in_threadpool(
                 list_objects_client_load_for_role,
                 role,
@@ -2446,7 +2520,7 @@ async def upload_file(
         # Validate and sanitize inputs
         try:
             bucket_name = sanitize_bucket_name(bucket_name)
-            key = sanitize_path(key)
+            key = storage.object_key(key, mode="strict")
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
 
@@ -2467,10 +2541,14 @@ async def upload_file(
 
         # Defense-in-depth: the middleware bounded the DECLARED Content-Length,
         # but a client can under-report it. Reject on the true spooled size.
-        if size > max_file_size:
+        try:
+            storage.check_upload_size(size, max_file_size)
+        except storage.UploadTooLarge:
             upload_rejected_total.labels(reason="size_limit").inc()
             size_mb = max_file_size / (1024 * 1024)
-            raise HTTPException(status_code=413, detail=f"File size exceeds maximum allowed size of {size_mb}MB")
+            raise HTTPException(
+                status_code=413, detail=f"File size exceeds maximum allowed size of {size_mb}MB"
+            ) from None
 
         # Check if file extension should have Content-Disposition: inline so it
         # opens in the browser (instead of downloading) when served via CDN /
@@ -2606,7 +2684,7 @@ async def download_file(
         # Validate and sanitize inputs
         try:
             bucket_name = sanitize_bucket_name(bucket_name)
-            path = sanitize_path(path)
+            path = storage.object_key(path, mode="strict")
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
 
@@ -2710,22 +2788,22 @@ async def get_presigned_url(
     config = load_config(force_reload=False)
     default_ttl, max_ttl = resolve_presigned_ttls(config)
 
-    if expires_in is None:
-        granted_ttl = default_ttl
-    else:
-        if expires_in < PRESIGNED_URL_MIN_TTL or expires_in > max_ttl:
-            raise HTTPException(
-                status_code=400,
-                detail={
-                    "code": "INVALID_EXPIRES_IN",
-                    "message": (f"expires_in must be between {PRESIGNED_URL_MIN_TTL} and {max_ttl} seconds"),
-                },
-            )
-        granted_ttl = expires_in
+    try:
+        granted_ttl = storage.grant_presigned_ttl(
+            expires_in, default_ttl=default_ttl, max_ttl=max_ttl, out_of_range="reject"
+        )
+    except storage.PresignedTtlOutOfRange as error:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "INVALID_EXPIRES_IN",
+                "message": f"expires_in must be between {error.minimum} and {error.maximum} seconds",
+            },
+        ) from None
 
     try:
         bucket_name = sanitize_bucket_name(bucket_name)
-        path = sanitize_path(path)
+        path = storage.object_key(path, mode="strict")
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -2795,30 +2873,14 @@ async def delete_file(
         if error.code == "DELETION_DISABLED":
             raise _delete_access_error(error, early=True) from None
     try:
-        # A trailing "/" is the directory-delete signal delete_object_for_role
-        # relies on (recursive delete vs. exact single-key delete) — capture it
-        # from the RAW query value before sanitize_path strips every leading
-        # and trailing "/" for path-traversal safety.
-        wants_recursive_delete = path.rstrip().endswith("/")
-
-        # Validate and sanitize inputs
+        # Validate and sanitize inputs. storage.delete_target keeps the trailing "/"
+        # directory-delete signal (recursive vs. exact single-key delete) and
+        # refuses the bucket root.
         try:
             bucket_name = sanitize_bucket_name(bucket_name)
-            path = sanitize_path(path)
+            path = storage.delete_target(path, mode="strict")
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
-
-        if not path:
-            raise HTTPException(status_code=400, detail="Cannot delete root path")
-
-        # Restore the directory signal sanitize_path just stripped. Without
-        # this, a folder delete would reach delete_object_for_role as a bare
-        # key (no trailing slash) and either 404 (exact-key miss) or, pre-fix,
-        # silently prefix-match and delete unrelated siblings. Guarded by
-        # `not path.endswith("/")` so this stays a no-op if sanitize_path ever
-        # stops stripping the trailing slash (e.g. under test monkeypatching).
-        if wants_recursive_delete and not path.endswith("/"):
-            path = path + "/"
 
         # The role-specific delete policy is enforced inside delete_object_for_role,
         # after its role/bucket access check and before every delete call.
@@ -2866,14 +2928,7 @@ class FolderRequest(BaseModel):
     @field_validator("path")
     @classmethod
     def validate_folder_path(cls, value):
-        from another_s3_manager.utils import validate_new_name, validate_source_key
-
-        if ".." in value:
-            raise ValueError("NAME_DOT_DOT")
-        validate_source_key(value)
-        validate_new_name(value.rsplit("/", 1)[-1])
-        validate_source_key(value + "/")
-        return value
+        return storage.new_folder_path(value)
 
 
 class MoveStartRequest(move_jobs.MoveRequest):
@@ -3081,8 +3136,10 @@ async def serve_spa(full_path: str):
     if full_path in _RESERVED_EXACT or full_path.startswith(_RESERVED_PREFIXES):
         raise HTTPException(status_code=404, detail="Not found")
 
-    # Block path traversal at the route level (sanitize_path is for S3 keys)
-    if ".." in full_path or full_path.startswith("/"):
+    # Block path traversal at the route level (storage path rules are for S3 keys). Only a whole
+    # ".." segment is traversal: deep links such as /r/x/b/y/p/report..dir must reload; the
+    # resolve() containment check below still guards the file read.
+    if full_path.startswith("/") or ".." in re.split(r"[/\\]", full_path):
         raise HTTPException(status_code=400, detail="Invalid path")
 
     if full_path:
@@ -3110,10 +3167,22 @@ def _account_error(error):
     return HTTPException(status_code=status_code, detail=detail)
 
 
-if __name__ == "__main__":  # pragma: no cover
+def serve() -> None:
+    """The image entry point (`python -m another_s3_manager.main`).
+
+    Startup runs before uvicorn, so a refusal is its CRITICAL lines and a plain exit with
+    its code: no lifespan traceback and no uvicorn exit 3.
+    """
+    global _startup_done
     import uvicorn
 
+    run_startup_tasks()
+    _startup_done = True
     port = int(os.getenv("PORT", "8080"))
     log_level = str(os.getenv("LOG_LEVEL", "info")).lower()
     host = str(os.getenv("UVICORN_HOST", "0.0.0.0"))
     uvicorn.run(app, host=host, port=port, log_level=log_level)
+
+
+if __name__ == "__main__":  # pragma: no cover
+    serve()

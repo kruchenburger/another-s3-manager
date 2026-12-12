@@ -23,6 +23,7 @@ from starlette.requests import Request
 import another_s3_manager.config as _config_module
 from another_s3_manager import access as access_service
 from another_s3_manager import s3_client as _s3_client
+from another_s3_manager import storage as _storage
 from another_s3_manager.access import AccessDenied
 from another_s3_manager.errors import (
     CredentialsExpiredError,
@@ -138,6 +139,44 @@ class McpError(Exception):
         # suffix parts already end in punctuation.
         message = self.message if self.message.rstrip().endswith((".", "!", "?", ":")) else f"{self.message}."
         return " ".join([f"{self.code}: {message}", *suffix])
+
+
+# Storage path refusals → MCP codes (the one MCP mapping table for InvalidPath). The message is the
+# same text the web routes answer with.
+_INVALID_PATH_CODES = {
+    "PATH_TRAVERSAL": "INVALID_PATH",
+    "PATH_INVALID_CHARS": "INVALID_PATH",
+    "FOLDER_KEY": "INVALID_PATH",
+    "KEY_TOO_LONG": "KEY_TOO_LONG",
+    "ROOT_PATH": "ROOT_PATH",
+}
+# Folder-scoped tools: "" is the bucket root, so a leading "/" gets a pointer to it.
+_FOLDER_TOOLS = frozenset({"list_files", "bucket_summary"})
+
+
+def _checked_path(rule, raw: str, tool: str, **options) -> str:
+    """Apply a Storage path rule with the web's strict mode; a refusal becomes a clear McpError."""
+    try:
+        return rule(raw, mode="strict", **options)
+    except _storage.InvalidPath as error:
+        message = str(error)
+        if error.code == "FOLDER_KEY":
+            message = (
+                'Invalid path: folder keys (ending in "/") are not supported here; '
+                "use list_files to browse a folder or delete_file to delete one"
+            )
+        elif tool in _FOLDER_TOOLS and error.code == "PATH_TRAVERSAL" and raw.strip().startswith("/"):
+            message = (
+                'Invalid path: a leading "/" is not allowed; paths are relative to the bucket root, '
+                'use "" for the root itself'
+            )
+        # An unknown code (a newer Storage rule) still reaches the agent as a clear INVALID_PATH.
+        raise McpError(_INVALID_PATH_CODES.get(error.code, "INVALID_PATH"), message, {"tool": tool}) from None
+
+
+def _checked_object_key(raw: str, tool: str) -> str:
+    """An exact object key for an object tool: a trailing "/" (a folder) is refused, never stripped."""
+    return _checked_path(_storage.object_key, raw, tool, allow_folder_key=False)
 
 
 def _unexpected_tool_error(tool: str, error: Exception) -> McpError:
@@ -517,6 +556,20 @@ BucketParam = Annotated[
     ),
 ]
 
+# Path rules shared with the web routes (Storage strict mode), appended to every path parameter.
+_PATH_RULES = (
+    ' Surrounding whitespace is trimmed. A leading "/", a `..` path segment (`a..b.txt` is an ordinary '
+    "name) or control characters are refused with INVALID_PATH; keys over 1024 UTF-8 bytes with KEY_TOO_LONG. "
+    "Backslashes and look-alike characters are literal key bytes."
+)
+_OBJECT_KEY_RULES = (
+    _PATH_RULES + ' A trailing "/" names a folder and is refused with INVALID_PATH — use list_files or '
+    "delete_file for folders."
+)
+_FOLDER_PATH_RULES = (
+    _PATH_RULES + ' A trailing "/" is optional. "" is the bucket root; "/" is refused — pass "" for the root.'
+)
+
 
 # ---------------------------------------------------------------------------
 # FastMCP instance — must be created at module level (not inside a factory)
@@ -728,7 +781,7 @@ async def list_files(
                 'use "reports" to scope to that directory. "" (default) lists the bucket root. '
                 "Non-recursive mode returns one level directly under the prefix, with sub-directories "
                 "as `is_directory: true` entries; recursive mode returns a flat list of every key "
-                "under the prefix."
+                "under the prefix." + _FOLDER_PATH_RULES
             )
         ),
     ] = "",
@@ -826,9 +879,7 @@ async def list_files(
             if recursive:
                 # Normalize path → S3 prefix (no leading slash; trailing slash
                 # only if non-empty so we don't accidentally match other names).
-                prefix = path.strip("/")
-                if prefix:
-                    prefix += "/"
+                prefix = _storage.folder_prefix(_checked_path(_storage.folder_path, path, "list_files"))
                 result = await run_in_threadpool(
                     _s3_client.list_objects_recursive_for_role,
                     role,
@@ -866,7 +917,7 @@ async def list_files(
                 # trailing-slash form, so this tool was steering agents
                 # straight into it. The recursive branch already normalizes
                 # via path.strip("/") above; mirror that here.
-                normalized_path = path.strip("/")
+                normalized_path = _checked_path(_storage.folder_path, path, "list_files")
                 files = await run_in_threadpool(_s3_client.list_objects_for_role, role, bucket, normalized_path, user)
                 result = {"files": files}
                 if len(files) > effective_max_keys:
@@ -950,7 +1001,7 @@ async def bucket_summary(
                 "Directory-style prefix (a full path segment, not a partial name) to scope the "
                 'summary, normalized to end with "/". "" (default) summarizes the whole bucket. Pass '
                 '"some/subdir" to drill into just that subtree — a partial name like "some/sub" will '
-                "NOT match it."
+                "NOT match it." + _FOLDER_PATH_RULES
             )
         ),
     ] = "",
@@ -981,9 +1032,7 @@ async def bucket_summary(
         max_keys = int(config.get("mcp_summary_max_keys", 50_000))
         prefix_scan_pages = int(config.get("mcp_summary_prefix_scan_pages", 20))
         # Normalize path → S3 prefix, exactly like list_files recursive mode.
-        prefix = path.strip("/")
-        if prefix:
-            prefix += "/"
+        prefix = _storage.folder_prefix(_checked_path(_storage.folder_path, path, "bucket_summary"))
         try:
             result = await run_in_threadpool(
                 _s3_client.summarize_bucket_for_role,
@@ -1090,7 +1139,7 @@ async def upload_file(
         Field(
             description=(
                 'Full S3 key to write to (not a prefix), e.g. "reports/2026/q1.csv". Creates the '
-                "object if absent, OVERWRITES it if present — there is no existence check first."
+                "object if absent, OVERWRITES it if present — there is no existence check first." + _OBJECT_KEY_RULES
             )
         ),
     ],
@@ -1099,12 +1148,10 @@ async def upload_file(
         Field(
             description=(
                 "File content, base64-encoded (standard alphabet, padded; no embedded newlines/whitespace "
-                "— those are rejected as INVALID_INPUT). The whole string is decoded FULLY INTO SERVER "
-                "MEMORY before upload — keep this to the low-MB range. There is NO server-enforced size "
-                "ceiling on this path (unlike the web UI's upload route, which is bounded by the "
-                "operator-configured max_file_size): a multi-GB payload will not be rejected, it will "
-                "exhaust server RAM. S3's 5 GB single-PutObject cap is only the absolute hard stop, not a "
-                "safe practical target."
+                "— those are rejected as INVALID_INPUT). The decoded size is bounded by the server's "
+                "operator-configured max_file_size (default 100 MB, the same limit as the web UI's upload "
+                "route): a larger payload is rejected with FILE_TOO_LARGE before it is decoded. The whole "
+                "string is decoded into server memory before upload, so prefer the low-MB range."
             )
         ),
     ],
@@ -1135,7 +1182,9 @@ async def upload_file(
         # docstring for why this used to be a hand-copy and isn't anymore.
         max_file_size = _config_module.resolve_max_file_size(config)
         estimated_size = _estimate_base64_decoded_size(content_base64)
-        if estimated_size > max_file_size:
+        try:
+            _storage.check_upload_size(estimated_size, max_file_size)
+        except _storage.UploadTooLarge:
             upload_rejected_total.labels(reason="size_limit").inc()
             raise McpError(
                 "FILE_TOO_LARGE",
@@ -1151,6 +1200,7 @@ async def upload_file(
             content = base64.b64decode(content_base64, validate=True)
         except (binascii.Error, ValueError) as e:
             raise McpError("INVALID_INPUT", f"content_base64 is not valid base64: {e}", {"tool": "upload_file"})
+        path = _checked_object_key(path, "upload_file")
         try:
             await run_in_threadpool(_s3_client.put_object_for_role, role, bucket, path, content, user)
         except (PermissionError, RoleNotFoundError) as e:
@@ -1217,9 +1267,10 @@ async def delete_file(
         str,
         Field(
             description=(
-                'Full S3 key to delete. A path ending in "/" deletes the entire folder recursively '
-                "(every key under that prefix), not just one object — there is no confirmation step, "
-                "this is DESTRUCTIVE."
+                'Full S3 key to delete. A path whose very last character is "/" deletes the entire folder '
+                "recursively (every key under that prefix), not just one object — there is no confirmation "
+                'step, this is DESTRUCTIVE ("logs/ " with trailing whitespace is the single key "logs"). '
+                '"" is the bucket root and is refused with ROOT_PATH.' + _PATH_RULES
             )
         ),
     ],
@@ -1243,6 +1294,7 @@ async def delete_file(
         token, user = await authenticate_mcp_request(_get_current_request())
         config = _config_module.load_config(force_reload=False)
         assert_write_allowed(token, "delete_file", config)
+        path = _checked_path(_storage.delete_target, path, "delete_file")
         try:
             _s3_client._validate_bucket_access(role, bucket, user)
             assert_write_allowed(token, "delete_file", config, role)
@@ -1289,7 +1341,7 @@ async def delete_file(
 async def read_file(
     role: RoleParam,
     bucket: BucketParam,
-    path: Annotated[str, Field(description="Full S3 key to read (not a prefix).")],
+    path: Annotated[str, Field(description="Full S3 key to read (not a prefix)." + _OBJECT_KEY_RULES)],
     force_text: Annotated[
         bool,
         Field(
@@ -1324,10 +1376,10 @@ async def read_file(
     try:
         token, user = await authenticate_mcp_request(_get_current_request())
         config = _config_module.load_config(force_reload=False)
-        effective_max = min(
-            token.max_read_bytes,
-            config.get("mcp_global_max_read_bytes", 10_485_760),
+        effective_max = access_service.effective_read_cap(
+            token.max_read_bytes, _config_module.resolve_global_read_cap(config)
         )
+        path = _checked_object_key(path, "read_file")
 
         try:
             size = await run_in_threadpool(_s3_client.head_object_for_role, role, bucket, path, user)
@@ -1495,7 +1547,9 @@ async def copy_object(
             )
         ),
     ],
-    source_path: Annotated[str, Field(description="Full S3 key of the object to copy FROM (not a prefix).")],
+    source_path: Annotated[
+        str, Field(description="Full S3 key of the object to copy FROM (not a prefix)." + _OBJECT_KEY_RULES)
+    ],
     dest_bucket: Annotated[
         str,
         Field(
@@ -1510,7 +1564,7 @@ async def copy_object(
         Field(
             description=(
                 "Full S3 key to copy TO (not a prefix). OVERWRITES any existing object at this key; "
-                "there is no existence check first."
+                "there is no existence check first." + _OBJECT_KEY_RULES
             )
         ),
     ],
@@ -1550,6 +1604,8 @@ async def copy_object(
         token, user = await authenticate_mcp_request(_get_current_request())
         config = _config_module.load_config(force_reload=False)
         assert_write_allowed(token, "copy_object", config)
+        source_path = _checked_object_key(source_path, "copy_object")
+        dest_path = _checked_object_key(dest_path, "copy_object")
         try:
             if delete_source:
                 result = await run_in_threadpool(
@@ -1658,7 +1714,10 @@ async def get_object_metadata(
     path: Annotated[
         str,
         Field(
-            description="Full S3 key to inspect (not a prefix). No object bytes are downloaded — only a HEAD request."
+            description=(
+                "Full S3 key to inspect (not a prefix). No object bytes are downloaded — only a HEAD request."
+                + _OBJECT_KEY_RULES
+            )
         ),
     ],
 ) -> dict:
@@ -1669,6 +1728,7 @@ async def get_object_metadata(
     start = time.perf_counter()
     try:
         token, user = await authenticate_mcp_request(_get_current_request())
+        path = _checked_object_key(path, "get_object_metadata")
         try:
             meta = await run_in_threadpool(_s3_client.get_object_metadata_for_role, role, bucket, path, user)
         except FileNotFoundError:
@@ -1725,31 +1785,40 @@ async def get_object_metadata(
 async def presigned_url(
     role: RoleParam,
     bucket: BucketParam,
-    path: Annotated[str, Field(description="Full S3 key to generate a download link for (not a prefix).")],
+    path: Annotated[
+        str, Field(description="Full S3 key to generate a download link for (not a prefix)." + _OBJECT_KEY_RULES)
+    ],
     expires_in: Annotated[
-        int,
+        int | None,
         Field(
             description=(
-                "Requested link lifetime in seconds. CLAMPED to [60, presigned_url_max_ttl] from server "
-                "config (default max 604800 = 7 days) — an out-of-range value is silently adjusted into "
-                "that window, never rejected."
+                "Requested link lifetime in seconds. Omit it to get the server's configured default "
+                "(presigned_url_default_ttl, 3600 unless the operator changed it). CLAMPED to "
+                "[60, presigned_url_max_ttl] from server config (default max 604800 = 7 days, never "
+                "above that SigV4 ceiling) — an out-of-range value is silently adjusted into that "
+                "window, never rejected."
             )
         ),
-    ] = 3600,
+    ] = None,
 ) -> dict:
     """Generate a time-limited download URL for an object (read-only).
 
     Anyone holding the URL can fetch the object until it expires — hand it to a
     user instead of returning raw file bytes (works for binary files too).
-    `expires_in` (seconds) is clamped to [60, presigned_url_max_ttl] from server
-    config (default max 7 days)."""
+    `expires_in` (seconds) defaults to the server's presigned_url_default_ttl and
+    is clamped to [60, presigned_url_max_ttl] from server config (max 7 days).
+    The path follows the same key rules as upload_file (INVALID_PATH, KEY_TOO_LONG)."""
     error_code = "none"
     start = time.perf_counter()
     try:
         token, user = await authenticate_mcp_request(_get_current_request())
         config = _config_module.load_config(force_reload=False)
-        max_ttl = int(config.get("presigned_url_max_ttl", 604800))
-        clamped = max(60, min(int(expires_in), max_ttl))
+        # Same bounds and default as the web route; MCP clamps out-of-range lifetimes (documented above).
+        default_ttl, max_ttl = _config_module.resolve_presigned_ttls(config)
+        clamped = _storage.grant_presigned_ttl(
+            expires_in, default_ttl=default_ttl, max_ttl=max_ttl, out_of_range="clamp"
+        )
+        path = _checked_object_key(path, "presigned_url")
         try:
             # generate_presigned_url_for_role is local crypto, but get_s3_client()
             # underneath can perform a blocking STS assume_role call or refresh

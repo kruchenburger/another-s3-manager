@@ -58,6 +58,21 @@ def test_create_s3_client_default(mocker):
     assert "endpoint_url" not in kwargs
 
 
+def test_default_role_passes_region_when_set(mocker):
+    module = reload_s3_client()
+    patched_client = _mock_session_client(mocker, return_value=Mock("default"))
+    module._create_s3_client_from_role({"type": "default", "region": " eu-west-1 "})
+    assert patched_client.call_args.kwargs["region_name"] == "eu-west-1"
+
+
+@pytest.mark.parametrize("role", [{"type": "default"}, {"type": "default", "region": "  "}])
+def test_default_role_without_region_unchanged(mocker, role):
+    module = reload_s3_client()
+    patched_client = _mock_session_client(mocker, return_value=Mock("default"))
+    module._create_s3_client_from_role(role)
+    assert "region_name" not in patched_client.call_args.kwargs
+
+
 def test_create_s3_client_profile(mocker):
     module = reload_s3_client()
     session_mock = mocker.MagicMock()

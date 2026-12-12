@@ -1,22 +1,145 @@
 """Transport-independent HS256 session signing and decoding."""
 
+import logging
 import os
 import re
 import secrets
+import threading
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any, Dict, Optional
 
 from jose import JWTError, jwt
 
+from another_s3_manager import constants
 from another_s3_manager.constants import ACCESS_TOKEN_EXPIRE_MINUTES, JWT_ALGORITHM
+
+logger = logging.getLogger(__name__)
+
+JWT_SECRET_FILE_NAME = "jwt_secret"
+# Placeholders shipped in the docs and templates (the old README, docker-compose.example.yml,
+# .env.example): a deployment that copied one verbatim signs sessions with a public key.
+PLACEHOLDER_SECRETS = frozenset(
+    {"your-secret-key-change-in-production", "change-me-to-a-long-random-secret", "PASTE_GENERATED_KEY_HERE"}
+)
+_generated_secrets: dict[str, str] = {}
+_generated_lock = threading.Lock()
 
 
 def get_jwt_secret_key() -> str:
-    """Get JWT secret key. Raises error if not set."""
+    """The HS256 signing key: JWT_SECRET_KEY when set, else one generated once under DATA_DIR.
+
+    An explicit value always wins. Without one, 48 random bytes are written once to
+    `<DATA_DIR>/jwt_secret` (mode 0600, created exclusively) and reused on every restart.
+    Raises ValueError for a shipped placeholder (in the variable or the file), when the data
+    directory can't be resolved, or when the file can't be created or read.
+    """
     jwt_secret_key = os.getenv("JWT_SECRET_KEY", None)
-    if not jwt_secret_key or jwt_secret_key.strip() == "" or jwt_secret_key == "your-secret-key-change-in-production":
-        raise ValueError("JWT_SECRET_KEY environment variable is required and must be set")
-    return jwt_secret_key
+    if jwt_secret_key and jwt_secret_key.strip():
+        if jwt_secret_key.strip() in PLACEHOLDER_SECRETS:
+            raise ValueError("JWT_SECRET_KEY is a documented placeholder; set a random value or unset it")
+        return jwt_secret_key
+    return _generated_jwt_secret(_secret_dir() / JWT_SECRET_FILE_NAME)
+
+
+def _secret_dir() -> Path:
+    """DATA_DIR, else config.json's data_dir; never a silent fallback when the config can't be read.
+
+    constants.get_data_dir() swallows config errors and falls back to another directory, which
+    would mint a second key (and end every session) whenever config.json is briefly broken.
+    """
+    if not os.getenv("DATA_DIR"):
+        from another_s3_manager import config as config_module  # lazy: config imports Access
+
+        try:
+            config_module.load_config(force_reload=False)
+        except Exception as error:
+            raise ValueError(
+                "JWT_SECRET_KEY is not set and config.json could not be read to find the data directory "
+                f"({error.__class__.__name__}: {error}); fix config.json, or set DATA_DIR or JWT_SECRET_KEY"
+            ) from None
+    return constants.get_data_dir()
+
+
+def _generated_jwt_secret(path: Path) -> str:
+    key = str(path)
+    cached = _generated_secrets.get(key)
+    if cached:
+        return cached
+    with _generated_lock:
+        cached = _generated_secrets.get(key)
+        if cached:
+            return cached
+        try:
+            if not path.exists():
+                _create_secret_file(path)
+            value = path.read_text(encoding="utf-8").strip()
+        except OSError as error:
+            raise ValueError(
+                f"JWT_SECRET_KEY is not set and the signing key file {path} could not be created or read "
+                f"({error.strerror or error.__class__.__name__})"
+            ) from None
+        regenerate = f"delete {path} to generate a new key (existing sessions will be signed out)"
+        if len(value) < 32:
+            raise ValueError(
+                f"JWT_SECRET_KEY is not set and the signing key file {path} is empty or too short; {regenerate}"
+            )
+        if value in PLACEHOLDER_SECRETS:
+            raise ValueError(f"the signing key file {path} holds a documented placeholder; {regenerate}")
+        _generated_secrets[key] = value
+        return value
+
+
+def _create_secret_file(path: Path) -> bool:
+    """Publish a fresh key atomically: the final name never holds a partial key.
+
+    The key is written and fsynced to a private temp file (O_EXCL, 0600) in the same
+    directory, then hard-linked to the final name, which fails if another process already
+    published its complete key. False when another process won.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    value = secrets.token_urlsafe(48)
+    temporary = path.parent / f".jwt_secret-{secrets.token_hex(8)}.tmp"
+    try:
+        _write_exclusive(temporary, value)
+        try:
+            os.link(temporary, path)
+        except FileExistsError:
+            return False  # another process won the race; its complete key is the one to use
+        except OSError:
+            # Hard links unsupported (some network or FAT filesystems).
+            if not _publish_without_link(temporary, path, value):
+                return False
+    finally:
+        temporary.unlink(missing_ok=True)
+    logger.warning(
+        "JWT_SECRET_KEY is not set; generated a signing key in %s. Keep DATA_DIR on a persistent volume "
+        "(or set JWT_SECRET_KEY): otherwise every session ends when the container is recreated.",
+        path,
+    )
+    return True
+
+
+def _write_exclusive(path: Path, value: str) -> None:
+    descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        handle.write(value)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _publish_without_link(temporary: Path, path: Path, value: str) -> bool:
+    """Exclusive fallback without hard links. False when the final name already exists."""
+    try:
+        if os.name == "nt":
+            os.rename(temporary, path)  # atomic, and refuses an existing target on Windows
+        else:
+            # No exclusive rename in the standard library: create exclusively and write; a
+            # crash here leaves a short file that the reader refuses with the delete hint.
+            _write_exclusive(path, value)
+    except FileExistsError:
+        return False
+    return True
 
 
 def generate_csrf_token() -> str:

@@ -88,10 +88,11 @@ def test_main_import_without_dotenv(monkeypatch):
         importlib.reload(module)
 
 
-def test_main_exits_when_secret_missing(monkeypatch):
+def test_main_exits_when_secret_is_placeholder(monkeypatch):
+    # A missing JWT_SECRET_KEY now generates a persistent key file (ASM-62);
+    # a shipped placeholder value must still stop the import.
     module = importlib.import_module("another_s3_manager.main")
-    monkeypatch.delenv("JWT_SECRET_KEY", raising=False)
-    monkeypatch.setenv("JWT_SECRET_KEY", "")
+    monkeypatch.setenv("JWT_SECRET_KEY", "your-secret-key-change-in-production")
 
     def fake_exit(code):
         raise SystemExit(code)
@@ -1133,29 +1134,6 @@ def test_me_includes_disable_deletion_from_config(app_client, mocker):
     me_response = app_client.get("/api/me")
     assert me_response.status_code == status.HTTP_200_OK
     assert me_response.json()["disable_deletion"] is True
-
-
-def test_me_includes_disable_deletion_from_env(app_client, mocker, monkeypatch):
-    """DISABLE_DELETION env var should win over config (matches /api/config behaviour)."""
-    mocker.patch(
-        "another_s3_manager.main.load_config",
-        return_value={"roles": [], "disable_deletion": False},
-    )
-    monkeypatch.setenv("DISABLE_DELETION", "true")
-    _, _ = login(app_client)
-
-    me_response = app_client.get("/api/me")
-    assert me_response.status_code == status.HTTP_200_OK
-    assert me_response.json()["disable_deletion"] is True
-
-
-def test_me_disable_deletion_defaults_false(app_client, mocker, monkeypatch):
-    """Neither env nor config set → disable_deletion is False."""
-    mocker.patch("another_s3_manager.main.load_config", return_value={"roles": []})
-    monkeypatch.delenv("DISABLE_DELETION", raising=False)
-    _, _ = login(app_client)
-
-    assert app_client.get("/api/me").json()["disable_deletion"] is False
 
 
 def test_delete_user_cannot_delete_self(app_client):

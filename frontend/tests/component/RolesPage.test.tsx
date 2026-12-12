@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import { MantineProvider } from "@mantine/core";
-import { Notifications } from "@mantine/notifications";
+import { Notifications, notifications } from "@mantine/notifications";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Routes, Route } from "react-router-dom";
 import { RolesPage } from "@/pages/admin/RolesPage";
@@ -333,4 +333,83 @@ it.each([null, "false", 0])("shows no delete for invalid permission %s", async (
   } as unknown as Awaited<ReturnType<typeof getConfig>>);
   renderPage();
   expect(await screen.findByText("no delete")).toBeInTheDocument();
+});
+
+describe("RolesPage roles set by environment variables", () => {
+  const envRole = {
+    name: "local",
+    type: "s3_compatible" as const,
+    description: "Set by environment variables (S3_1_*)",
+    endpoint_url: "http://minio:9000",
+    access_key_id: "smokeadmin",
+    managed_by_env: true,
+  };
+  const envConfig = { ...baseConfig, roles: [envRole, r2Role] };
+
+  beforeEach(() => {
+    vi.mocked(getConfig).mockReset();
+    vi.mocked(saveConfig).mockReset();
+    // Toasts from earlier tests share Mantine's global store and its queue.
+    notifications.clean();
+    notifications.cleanQueue();
+  });
+
+  it("shows the From environment badge with its explanation and docs link", async () => {
+    vi.mocked(getConfig).mockResolvedValue(envConfig);
+    renderPage();
+    const badge = await screen.findByRole("button", {
+      name: "From environment",
+    });
+    expect(screen.getAllByText("From environment")).toHaveLength(1);
+    fireEvent.click(badge);
+    expect(
+      await screen.findByText(
+        "Set by environment variables. Change them and restart to edit this role.",
+      ),
+    ).toBeInTheDocument();
+    // Popover content is in a transitioning portal (not yet "accessible" in
+    // jsdom), so check the anchor element itself.
+    const link = screen.getByText("How it works").closest("a");
+    expect(link).toHaveAttribute(
+      "href",
+      "https://kruchenburger.github.io/another-s3-manager/migrating-from-s3manager/",
+    );
+    expect(link).toHaveAttribute("target", "_blank");
+    expect(link).toHaveAttribute("rel", "noopener noreferrer");
+  });
+
+  it("disables Edit and Delete for the env role only", async () => {
+    vi.mocked(getConfig).mockResolvedValue(envConfig);
+    renderPage();
+    await screen.findByText("local");
+    expect(screen.getByRole("button", { name: /edit local/i })).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: /delete local/i }),
+    ).toBeDisabled();
+    expect(screen.getByRole("button", { name: /edit R2/i })).toBeEnabled();
+    expect(screen.getByRole("button", { name: /add role/i })).toBeEnabled();
+  });
+
+  it("leaves the env role out when deleting another role", async () => {
+    vi.mocked(getConfig).mockResolvedValue(envConfig);
+    vi.mocked(saveConfig).mockResolvedValue(undefined);
+    renderPage();
+    await screen.findByText("R2");
+    fireEvent.click(screen.getByRole("button", { name: /delete R2/i }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: /^delete$/i }));
+    await waitFor(() => expect(saveConfig).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(saveConfig).mock.calls[0]![0].roles).toEqual([]);
+  });
+
+  it("bounces a direct edit URL for an env role with the same explanation", async () => {
+    vi.mocked(getConfig).mockResolvedValue(envConfig);
+    renderAt("/admin/roles/local");
+    expect(
+      await screen.findByText(
+        "Set by environment variables. Change them and restart to edit this role.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/edit role/i)).not.toBeInTheDocument();
+  });
 });
