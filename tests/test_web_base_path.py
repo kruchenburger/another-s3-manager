@@ -549,3 +549,54 @@ def test_matching_public_url_starts_and_logs_the_base(monkeypatch, tmp_path, mai
     messages = [r.getMessage() for r in main_log.records]
     assert "serving under base path /teamx (from BASE_PATH)" in messages
     assert not [r for r in main_log.records if r.levelno == logging.CRITICAL]
+
+
+def _subprocess_env(tmp_path, **extra):
+    import os
+
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("S3_", "OIDC_"))
+        and key not in ("BASE_PATH", "ROOT_URL", "PUBLIC_URL", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY")
+    }
+    env.update(
+        {
+            "DATA_DIR": str(tmp_path),
+            "S3_FILE_MANAGER_CONFIG": str(tmp_path / "config.json"),
+            "JWT_SECRET_KEY": "test-secret-key",
+            **extra,
+        }
+    )
+    return env
+
+
+def _run_python(code, env):
+    import subprocess
+    import sys
+
+    result = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=120)
+    return result.returncode, result.stdout + result.stderr
+
+
+def test_import_refusal_text_survives_the_production_log_filter(tmp_path):
+    # caplog bypasses logging_setup's redaction; the real process log must still name the variable.
+    code, output = _run_python("import another_s3_manager.main", _subprocess_env(tmp_path, BASE_PATH="/api"))
+    assert code == 1, output
+    assert "BASE_PATH: must not start with /api: ASM serves that path itself" in output
+    assert "redacted" not in output and "Traceback" not in output
+
+
+def test_serve_public_url_refusal_text_survives_the_production_log_filter(tmp_path):
+    env = _subprocess_env(
+        tmp_path,
+        BASE_PATH="/teamx",
+        OIDC_ISSUER="https://op.example",
+        OIDC_CLIENT_ID="asm",
+        COOKIE_SECURE="true",
+        PUBLIC_URL="https://asm.example",
+    )
+    code, output = _run_python("from another_s3_manager.main import serve; serve()", env)
+    assert code == 1, output
+    assert "PUBLIC_URL must be https://asm.example/teamx when ASM is served under /teamx" in output
+    assert "redacted" not in output and "Traceback" not in output

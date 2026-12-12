@@ -180,7 +180,7 @@ def refuse_invalid_base_path() -> str:
     try:
         return config_module.base_path()
     except ValueError as exc:
-        logger.critical("%s", exc)
+        logger.critical("%s", str(exc))  # the text, not the exception: the log filter redacts exceptions
         sys.exit(1)
 
 
