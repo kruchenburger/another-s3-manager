@@ -20,7 +20,7 @@ buckets this role should expose.
 | Other S3-compatible service | `s3_compatible` | Both keys and a required `endpoint_url`                            |
 
 Only **Other S3-compatible service** shows the endpoint, SSL and addressing
-controls. The backend also accepts `endpoint_url` on a `credentials` role
+controls. The backend also accepts `endpoint_url` on the other role types
 in `config.json`. To enter the endpoint through the UI, use `s3_compatible`.
 
 ## Connect MinIO
@@ -82,8 +82,9 @@ objects. Check the effect of any other policies on the same identity.
 
 Without a bucket list, ASM calls `ListBuckets`, which requires
 `s3:ListAllMyBuckets` on `*`. Uploads and copies need `s3:PutObject` on
-the destination. Moves also need `s3:DeleteObject` on the source. Reading
-a specific version can require `s3:GetObjectVersion`. Check the
+the destination. Moves also need `s3:DeleteObject` on the source. MCP moves
+on versioned buckets use the optional `s3:GetObjectVersion` to copy the exact
+source version, and fall back to an unpinned copy without it. Check the
 [AWS action reference](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html)
 for additional requirements such as encryption keys.
 

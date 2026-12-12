@@ -16,6 +16,9 @@ A sync can leave the originals in place. Plan source removal separately
 if the goal is a move. For MinIO server administration, `mc` also provides
 the `admin` command.
 
+GitHub marks [minio/mc](https://github.com/minio/mc) as archived since
+2026-07-14, so check that the client still matches your server version.
+
 ## For interactive work
 
 Choose ASM when colleagues need previews, drag-and-drop uploads or

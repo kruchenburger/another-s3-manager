@@ -14,6 +14,7 @@ since 2026-04-25.
 
 - For MinIO administration from a terminal, evaluate
   [mc admin](https://github.com/minio/mc#readme) against your server version.
+  GitHub marks `minio/mc` as archived since 2026-07-14.
 - For a graphical admin interface, [georgmangold/console](https://github.com/georgmangold/console#readme)
   forks the older console. Its author describes it as a personal educational
   project. Review maintenance and compatibility before granting it admin access.
