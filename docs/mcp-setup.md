@@ -3,18 +3,18 @@ title: "MCP client setup and reference for Another S3 Manager"
 description: "Connect Claude Desktop, Cursor, Codex or a custom agent to the Another S3 Manager MCP server: tokens, tools, read-only modes, limits and errors."
 ---
 
-# MCP Setup Guide
+# MCP setup guide
 
-This guide explains how to configure AI agents (Claude Desktop, Cursor,
-Codex, custom SDK agents) to access your another-s3-manager instance via
-the MCP (Model Context Protocol) server.
+Configure AI agents (Claude Desktop, Cursor, Codex, custom SDK agents) to
+reach your another-s3-manager instance through its MCP (Model Context
+Protocol) server.
 
 ## Concepts
 
 ### Tokens
 
 MCP tokens authenticate AI agents the same way session cookies authenticate
-the web UI — they grant [the same permissions](mcp.md#start-with-a-read-only-token) (roles, allowed buckets,
+the web UI. They grant [the same permissions](mcp.md#start-with-a-read-only-token) (roles, allowed buckets,
 admin flags) as the user who created them. They are MCP-only and cannot be
 used as Bearer tokens against the regular `/api/*` web endpoints, which
 require the cookie + CSRF flow. Each token:
@@ -22,7 +22,8 @@ require the cookie + CSRF flow. Each token:
 - Has a per-token cap on `read_file` size (`max_read_bytes`, default 1 MB,
   hard ceiling 10 MB)
 - Can be marked **read-only** (allows list/read tools, blocks upload/delete)
-- Is shown as plaintext only once — at creation. Lose it = revoke + recreate.
+- Is shown as plaintext only once, at creation. If you lose it, revoke it and
+  create a new one.
 - Can be revoked at any time without affecting your web sessions.
 
 Per-user limit: 10 active tokens. Revoked tokens don't count toward the limit.
@@ -31,8 +32,8 @@ Per-user limit: 10 active tokens. Revoked tokens don't count toward the limit.
 
 There are two layers:
 
-- **Per-token `is_read_only`** flag (set when you create the token)
-- **Server-level `mcp_disable_writes`** config (admin-only, kill-switch
+- Per-token `is_read_only` flag (set when you create the token)
+- Server-level `mcp_disable_writes` config (admin-only, kill-switch
   for all writes regardless of per-token settings)
 
 Either being on blocks all write operations.
@@ -52,12 +53,12 @@ Either being on blocks all write operations.
 | `copy_object(role, source_bucket, source_path, dest_bucket, dest_path, delete_source=false)` | Server-side copy within a role; `delete_source=true` moves/renames (write tool)                                                           |
 | `delete_file(role, bucket, path)`                                                            | Delete (write tool)                                                                                                                       |
 
-`list_files` is bounded in BOTH modes by `mcp_list_page_size` /
-`mcp_list_max_page_size` — a listing longer than the effective cap is cut,
+`list_files` is bounded in both modes by `mcp_list_page_size` /
+`mcp_list_max_page_size`. A listing longer than the effective cap is cut,
 with `is_truncated: true` and a `hint` added to the response. In recursive
 mode, page through with `next_continuation_token`. In non-recursive mode
 there is no continuation token (S3's delimiter listing doesn't offer one at
-the granularity this tool needs) — the hint instead points at `bucket_summary`
+the granularity this tool needs). The hint points at `bucket_summary`
 or `list_files(..., recursive=True)` to see the rest.
 
 ### Path rules
@@ -85,11 +86,11 @@ is omitted. That default and any requested value outside the allowed range are
 clamped, not rejected: the minimum is 60 seconds and the maximum is
 `presigned_url_max_ttl`, at most 7 days.
 
-### The `bucket_summary` honesty contract
+### Partial results in `bucket_summary`
 
-`bucket_summary` never guesses. When the bucket (or the scanned prefix) is
-larger than `mcp_summary_max_keys`, the response says so explicitly instead
-of silently reporting incomplete numbers as if they were the whole picture:
+When the bucket (or the scanned prefix) is larger than
+`mcp_summary_max_keys`, `bucket_summary` says so in the response and never
+reports a partial count as a total:
 
 | Field                  | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -101,23 +102,23 @@ of silently reporting incomplete numbers as if they were the whole picture:
 
 Rule of thumb for an agent: if `complete` is `false`, treat every number
 outside `total_objects`/`total_bytes` (null) and `"complete"`-coverage
-prefixes as a lower bound, not a total — read `note` for specifics, then
+prefixes as a lower bound. Read `note` for specifics, then
 narrow with `path` or ask an admin to raise `mcp_summary_max_keys`.
 
 `read_file` returns text content. Binary files error with `BINARY_CONTENT`
 unless `force_text=true` is passed (in which case undecoded bytes become
-`�` replacement chars) — for binary files, prefer `presigned_url` to hand out
-a download link instead.
+`�` replacement chars). For binary files, prefer `presigned_url`, which hands
+out a download link.
 
 Write tools (`upload_file`, `copy_object`, `delete_file`) are blocked for
 read-only tokens and when `mcp_disable_writes` is set; `delete_file` and
-`copy_object` with `delete_source=true` are additionally blocked when
+`copy_object` with `delete_source=true` are also blocked when
 `disable_deletion` is set or the role has `allow_delete: false` (absent means
 allowed). The role restriction also binds administrators. It does not prevent
 uploading or copying over an existing key. A move rechecks deletion permission
 after copying: if permission was revoked, the copy stays and the response says
 `Copied, source kept`, with `moved: false` and `source_kept_reason`. `copy_object` copies within one role's credentials
-only (both buckets must be in the role's allowed_buckets) — cross-role /
+only (both buckets must be in the role's allowed_buckets). Cross-role and
 cross-provider copy is not supported.
 `copy_object` returns `ROLE_CHANGED` when the role's storage settings change mid-copy.
 
@@ -141,10 +142,10 @@ and the final HEAD still compares the VersionId before deleting.
 Once the copy has succeeded, a later failure never hides it: an S3 403 returns
 `copied: true`, `moved: false`, `S3_ACCESS_DENIED`; any other failure before the
 source is confirmed deleted (5xx, network, credentials) returns
-`SOURCE_DELETE_FAILED` — check the source, it may still exist.
+`SOURCE_DELETE_FAILED`: check the source, it may still exist.
 
 For versioned sources the copy is pinned to the source's `VersionId`, but
-deletion never names a version: with versioning **enabled** it creates a delete
+deletion never names a version: with versioning enabled it creates a delete
 marker, so the key disappears without exposing a previous version and all
 versions are retained (an external write after the final HEAD is hidden by the
 marker but stays available by its `VersionId`).
@@ -159,18 +160,18 @@ Remaining window (accepted, best-effort): writes handled by this ASM process
 share the reservation, but external clients and other replicas are not
 coordinated. Between the final HEAD and the DELETE:
 
-- on a backend that ignores `If-Match` on DELETE — MinIO RELEASE.2026-10-23 does —
-  an external overwrite of an unversioned source is lost;
+- on a backend that ignores `If-Match` on DELETE (MinIO RELEASE.2026-10-23
+  does), an external overwrite of an unversioned source is lost;
 - on any backend, an external overwrite that keeps the same bytes but changes
   only metadata (same ETag) passes `If-Match` and is lost.
 
-A bucket with versioning **suspended** behaves like an unversioned one here: its
+A bucket with versioning suspended behaves like an unversioned one here: its
 objects carry the `null` version, which a new write replaces in place, so `null`
 does not identify one state. An external rewrite with the same bytes but
 different metadata can then be copied and later restored without any check
 noticing it; the destination keeps the rewritten metadata.
 
-Enable bucket versioning (status **Enabled**, not Suspended) to keep that data:
+Enable bucket versioning (status Enabled, not Suspended) to keep that data:
 deletes then only add a marker, and every write gets its own version.
 
 ### Partial directory deletion
@@ -185,28 +186,23 @@ A permission revoked while deleting stops further requests immediately.
 ### Tool annotations (auto-approval hints)
 
 All ten tools advertise MCP `readOnlyHint`/`destructiveHint`/`idempotentHint`
-annotations so a client (e.g. Claude Desktop) can auto-approve reads while
-still gating writes — the 7 read tools (`list_roles`, `list_buckets`,
+annotations so a client (e.g. Claude Desktop) can auto-approve reads and
+still ask before writes. The 7 read tools (`list_roles`, `list_buckets`,
 `list_files`, `bucket_summary`, `read_file`, `get_object_metadata`,
-`presigned_url`) are `readOnlyHint: true`; the 3 write tools
+`presigned_url`) are `readOnlyHint: true`. The 3 write tools
 (`upload_file`, `copy_object`, `delete_file`) are not, and all three are
-additionally flagged `destructiveHint: true` — none of them checks whether
+also flagged `destructiveHint: true`: none of them checks whether
 something already exists at the destination before overwriting it (S3
 `PutObject`/`CopyObject` semantics), and `delete_file` removes an object
-outright. None of the three write tools advertises `idempotentHint` —
-`upload_file`'s repeat `PutObject` on a bucket with S3 object versioning
-enabled mints a new object version instead of leaving the bucket unchanged,
-so the "no additional effect on repeat" claim does not hold for every
-bucket this generic S3 manager (AWS/R2/MinIO/Wasabi) can point at.
+outright. None of the three write tools advertises `idempotentHint`. A
+repeated `upload_file` on a bucket with S3 object versioning enabled creates
+a new object version, so "no additional effect on repeat" does not hold for
+every bucket ASM can point at (AWS, R2, MinIO, Wasabi).
 
-**One caveat if your client auto-approves read-only tools:** `presigned_url`
-is annotated `readOnlyHint: true` because it never modifies the bucket — but
-unlike the other read tools, it doesn't just describe state, it _mints_ a
-live, shareable, credential-bearing download URL that anyone holding it can
-use until it expires. Annotations are hints, not a security boundary — treat
-`presigned_url` as worth a manual look before auto-approving it, not
-something that's safe to blanket-approve just because it's technically
-read-only.
+If your client auto-approves read-only tools, review `presigned_url` by hand.
+It is annotated `readOnlyHint: true` because it never modifies the bucket, but
+it creates a live, shareable, credential-bearing download URL that anyone
+holding it can use until it expires. Annotations are hints and enforce nothing.
 
 ## Claude Desktop
 
@@ -229,7 +225,7 @@ Edit `~/Library/Application Support/Claude/claude_desktop_config.json`
 
 Note: `"type": "http"` is required by clients that don't auto-detect
 Streamable HTTP transport (VS Code MCP, some SDK builds). Both `/mcp` and
-`/mcp/` work — the bare form is served directly, with no redirect.
+`/mcp/` work. The bare form is served directly, with no redirect.
 
 Restart Claude Desktop. The tools should appear under the MCP icon.
 
@@ -294,35 +290,35 @@ The file's extension or content sniff suggests it's binary. Either:
 
 ### `FILE_TOO_LARGE`
 
-Reused for two different tools with two different limits — check which tool
-raised it:
+Two tools raise this error, each with its own limit. Check which one raised
+it:
 
-- **`read_file`**: the file exceeds the smaller of (per-token cap,
+- `read_file`: the file exceeds the smaller of (per-token cap,
   server-level `mcp_global_max_read_bytes`). Either:
   - Use the `presigned_url` tool to hand out a time-limited download link and
-    fetch the file directly — this bypasses the read cap and works for binary
-    files too (the same escape hatch `read_file` suggests on `BINARY_CONTENT`)
+    fetch the file directly. This bypasses the read cap and works for binary
+    files too, as `read_file` suggests on `BINARY_CONTENT`
   - Make a new token with a higher `max_read_bytes` (admin can raise the
     per-token cap up to 10 MB)
   - Use a non-MCP download path (web UI, direct S3 client) for large files
-- **`upload_file`**: the payload exceeds the server-wide `max_file_size`
-  setting (the same limit the web UI's upload form enforces — there is no
+- `upload_file`: the payload exceeds the server-wide `max_file_size`
+  setting (the same limit the web UI's upload form enforces; there is no
   per-token override for uploads). Reduce the file size or ask an admin to
   raise `max_file_size` in Settings. A request whose declared size is
   clearly over the limit may instead be rejected at the transport level
-  (HTTP 413 on the `/mcp` request itself, before `upload_file` even runs) —
+  (HTTP 413 on the `/mcp` request itself, before `upload_file` runs): the
   same limit, enforced earlier.
 
 ## Security best practices
 
-- **Never commit tokens to source control.** Treat them like passwords.
-- **Use read-only tokens** unless write access is explicitly needed. The
+- Never commit tokens to source control. Treat them like passwords.
+- Use read-only tokens unless write access is explicitly needed. The
   default in the create modal is read-only for this reason.
-- **Rotate periodically.** Revoke + create a new token every few months,
-  especially after personnel changes or device migrations.
-- **One token per agent.** Don't share tokens across multiple AI clients
-  — if one is compromised, you can revoke without affecting others.
-- **Use HTTPS only.** The token is passed in a header; without TLS, it's
+- Revoke and replace tokens every few months, and after personnel changes or
+  device migrations.
+- Use one token per agent. If one is compromised, you can revoke it without
+  affecting the others.
+- Use HTTPS only. The token is passed in a header; without TLS, it's
   visible in transit.
 
 ## Self-host configuration reference
@@ -341,6 +337,6 @@ Set in `data/config.json` or via the admin Settings page:
 | `mcp_list_max_page_size`        | `10000`            | Hard ceiling on the `max_keys` an agent may request via `list_files`; larger values are clamped, not rejected.                                                                                     |
 
 MCP tool calls are covered by Prometheus metrics (`as3m_mcp_tool_calls_total`,
-`as3m_mcp_tool_response_bytes`, etc.) — see [observability.md](observability.md).
+`as3m_mcp_tool_response_bytes`, etc.). See [observability.md](observability.md).
 
 [MCP threat model](mcp.md#threat-model)

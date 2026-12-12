@@ -5,8 +5,8 @@ description: "Give people and AI agents access to selected buckets. Run ASM in D
 
 # Another S3 Manager
 
-A self-hosted web UI for existing S3 buckets. One container, access granted
-per bucket, no AWS credentials on anyone's computer.
+A self-hosted web UI for existing S3 buckets, in one container. Access is
+per bucket; users need no AWS credentials.
 
 [Start with Docker](quick-start.md) · [Connect a bucket](providers.md) ·
 [Set up an AI agent](mcp.md) · [Compare tools](comparisons/index.md)
