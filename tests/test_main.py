@@ -88,10 +88,11 @@ def test_main_import_without_dotenv(monkeypatch):
         importlib.reload(module)
 
 
-def test_main_exits_when_secret_missing(monkeypatch):
+def test_main_exits_when_secret_is_placeholder(monkeypatch):
+    # A missing JWT_SECRET_KEY now generates a persistent key file (ASM-62);
+    # a shipped placeholder value must still stop the import.
     module = importlib.import_module("another_s3_manager.main")
-    monkeypatch.delenv("JWT_SECRET_KEY", raising=False)
-    monkeypatch.setenv("JWT_SECRET_KEY", "")
+    monkeypatch.setenv("JWT_SECRET_KEY", "your-secret-key-change-in-production")
 
     def fake_exit(code):
         raise SystemExit(code)
