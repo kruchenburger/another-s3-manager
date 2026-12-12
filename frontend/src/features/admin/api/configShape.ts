@@ -8,13 +8,16 @@ import type { AppConfig } from "@/types/api";
  *     future deployments (constants.py:get_data_dir falls back to config).
  *   - `current_role`: response-only, computed per-request from per-user perms.
  *   - `is_read_only`: filesystem capability check, never config data.
+ *   - roles with `managed_by_env`: synthesized from environment variables.
  *
  * The save payload is built via explicit allowlist for the same reason
  * (a contract inherited from the pre-Phase-7 vanilla admin page).
  */
 export function toWritableConfig(config: AppConfig): AppConfig {
   return {
-    roles: config.roles,
+    // Roles set by environment variables are read-only and never persisted:
+    // the server re-adds them on every read, so a save leaves them out.
+    roles: config.roles.filter((r) => !r.managed_by_env),
     ...(config.auth !== undefined ? { auth: config.auth } : {}),
     ...(config.mcp_oauth !== undefined ? { mcp_oauth: config.mcp_oauth } : {}),
     enable_lazy_loading: config.enable_lazy_loading,

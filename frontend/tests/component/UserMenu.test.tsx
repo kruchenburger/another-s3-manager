@@ -20,6 +20,7 @@ vi.mock("@/features/auth/hooks/useLogout", () => ({
 }));
 
 import { UserMenu } from "@/components/AppShell/UserMenu";
+import { DOCS_URL } from "@/constants/links";
 
 function renderMenu() {
   return render(
@@ -62,5 +63,18 @@ describe("UserMenu logout", () => {
     );
     expect(screen.getByText(/close the tab manually/i)).toBeInTheDocument();
     expect(navigateMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("UserMenu documentation link", () => {
+  it("opens the documentation site in a new tab", async () => {
+    renderMenu();
+    fireEvent.click(screen.getByRole("button", { name: /user menu/i }));
+    const item = await screen.findByRole("menuitem", {
+      name: /documentation/i,
+    });
+    expect(item).toHaveAttribute("href", DOCS_URL);
+    expect(item).toHaveAttribute("target", "_blank");
+    expect(item).toHaveAttribute("rel", "noopener noreferrer");
   });
 });
