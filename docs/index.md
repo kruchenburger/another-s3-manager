@@ -1,52 +1,41 @@
 ---
-title: "Another S3 Manager: self-hosted web UI and MCP server for S3"
-description: "Another S3 Manager (ASM) is a self-hosted web UI and MCP server for S3 and S3-compatible storage. Users and roles live in the app, credentials stay on the server."
+title: "Another S3 Manager | Self-hosted S3 file browser and MCP server"
+description: "Give people and AI agents access to selected buckets. Run ASM in Docker, connect storage and decide who can browse, upload or move files."
 ---
 
 # Another S3 Manager
 
-Another S3 Manager (ASM) is a small, self-hosted web UI for the files inside your
-S3 and S3-compatible buckets. It also runs an MCP server so AI agents can browse the
-same storage. It is MIT licensed and ships as one container with SQLite.
+Another S3 Manager (ASM) lets people browse, preview, upload and share files
+in existing S3 buckets. Run one container, connect your storage and grant
+access by bucket. Your team can sign in without configuring AWS credentials
+on each computer.
 
-![ASM file browser with folders, bulk actions and a grid view with image previews](assets/hero.png)
+[Start with Docker](quick-start.md) · [Connect a bucket](providers.md) ·
+[Set up an AI agent](mcp.md)
 
-## What it is for
+![ASM file browser showing folders, bulk actions and image previews](assets/hero.png)
 
-ASM fits when **several people need access to different buckets** and you do not
-want to hand out storage keys:
+## Give a team access
 
-- Storage credentials stay on the server, in *roles*. Users sign in with a password or
-  through [single sign-on](sso.md) and never see the keys.
-- A user is granted roles, and a role can be limited to a list of buckets.
-- Deleting can be switched off for the whole instance or for a single role.
-- AI agents connect through [MCP](mcp.md) with a token that belongs to a user.
+Suppose editors need to upload photos and reviewers only need to read them.
+Create two [storage connections](providers.md) to the same bucket, one with
+write permissions and one with read-only credentials. ASM calls each connection
+a **role**. Grant reviewers only the second role.
 
-## What you get
+- Manage [users and roles](users-roles-permissions.md) locally or configure
+  [OpenID Connect sign-in](sso.md).
+- [Move or rename files and folders](folders-and-move.md) and track progress.
+- Use **Copy URL** to share a temporary download link. Anyone with the link
+  can use it while it remains valid.
 
-- Table and grid file browser, upload (including drag and drop), download, previews of
-  images, video, PDF and text.
-- [Folders and move](folders-and-move.md): new folder, move with an optional new name,
-  drag and drop, progress tracking.
-- Share links (presigned URLs) with a lifetime of up to 7 days.
-- [Users, roles and permissions](users-roles-permissions.md), admin console, password policy.
-- [OIDC single sign-on](sso.md) with role mapping from ID-token claims.
-- [Prometheus metrics](observability.md) and a ready-made Grafana dashboard.
+## Check the limits before deploying
 
-## What it is not
+ASM runs as a single instance with SQLite. It has no per-user upload or
+delete switches and no folder-level access rules. Disabling deletion still
+allows overwrites when the storage credentials permit them.
 
-ASM is **not an admin console for the storage itself**. It works with the data inside
-buckets. It does not create or delete buckets, edit bucket policies, or manage
-versioning, lifecycle, encryption or storage users. Other limits:
+Use your storage provider's tools to create or delete buckets, edit policies,
+manage storage users or configure versioning, lifecycle and encryption.
 
-- one instance on SQLite (no clustering);
-- access control is per bucket: a role cannot be limited to a prefix;
-- deletion is switched on or off per instance or per role, not per user.
-
-If that is not what you need, read the [honest comparison with the alternatives](comparisons/index.md).
-
-## Next steps
-
-1. [Quick start](quick-start.md): one `docker run` and you are in the UI.
-2. [Connect a provider](providers.md): AWS S3, MinIO and other S3-compatible services.
-3. [Set up users and roles](users-roles-permissions.md).
+[Compare alternatives](comparisons/index.md) · [Deployment FAQ](faq.md) ·
+[Monitor ASM](observability.md) · [Release notes](changelog.md)

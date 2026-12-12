@@ -73,3 +73,5 @@ CI runs the same in the opt-in `e2e-ministack` job.
   op returns the typed 403 in the UI (the boundary no local emulator enforces).
 - **R2 / DigitalOcean Spaces / Wasabi** — region handling, addressing style,
   presigned charset, friendly-403 copy, against a real endpoint.
+
+[Storage provider setup](providers.md)

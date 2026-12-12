@@ -57,9 +57,12 @@ exclude_docs: |
   requirements.txt
 
 validation:
-  omitted_files: info
-  absolute_links: warn
-  unrecognized_links: info
+  nav:
+    omitted_files: warn
+  links:
+    absolute_links: warn
+    unrecognized_links: warn
+    anchors: warn
 
 nav:
   - Home: index.md

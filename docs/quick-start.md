@@ -1,81 +1,71 @@
 ---
-title: "Quick start: run Another S3 Manager with Docker or Docker Compose"
-description: "Run Another S3 Manager in one docker run command or with Docker Compose, log in, add your first storage role and fix the admin password."
+title: "Run Another S3 Manager with Docker or Compose"
+description: "Start a local instance, sign in as admin, connect an existing bucket and check access with a second account."
 ---
 
 # Quick start
 
-You need Docker. The image is published for amd64 and arm64.
+Choose one method below. Both use the published image and a persistent
+volume for the SQLite database and configuration. You can sign in before
+connecting storage.
 
 ## Docker
 
+In Bash, enter a new admin password when prompted. Save it in your password
+manager. The command needs OpenSSL and a free local port 8080.
+
 ```bash
-docker run -d -p 8080:8080 \
-  -e JWT_SECRET_KEY=$(openssl rand -base64 32) \
+read -rsp 'New admin password: ' ADMIN_PASSWORD && echo
+docker run -d --name asm -p 127.0.0.1:8080:8080 \
+  -e JWT_SECRET_KEY="$(openssl rand -hex 32)" \
+  -e ADMIN_PASSWORD="${ADMIN_PASSWORD:?Enter a nonempty password}" \
   -e COOKIE_SECURE=false \
-  -v s3m-data:/app/data \
+  -v asm-data:/app/data \
   ghcr.io/kruchenburger/another-s3-manager:latest
+unset ADMIN_PASSWORD
 ```
 
-Open <http://localhost:8080> and sign in as `admin` with the password `change_me_pls`.
-Change it right away (see [the admin password](#the-admin-password)).
-
-!!! note "COOKIE_SECURE=false is for plain HTTP only"
-    The session cookie is marked `Secure` by default, so a browser drops it on
-    `http://`. For local testing over HTTP set `COOKIE_SECURE=false`. Behind HTTPS
-    leave it at the default.
-
-State (the SQLite database, `config.json`) lives in the `s3m-data` volume. The
-container runs as a non-root user (uid 1001). With a host bind mount on Linux, run
-`mkdir -p data && sudo chown 1001:1001 data` first.
+Keep the volume when replacing the container. This example generates a
+new signing key on creation. Recreating it with a different key invalidates
+existing web sessions. For ongoing use, supply a persistent secret instead.
 
 ## Docker Compose
 
-Copy [`docker-compose.example.yml`](https://github.com/kruchenburger/another-s3-manager/blob/main/docker-compose.example.yml)
-to your server, set `JWT_SECRET_KEY`, and run:
+1. Save the [self-hosting template](https://github.com/kruchenburger/another-s3-manager/blob/main/docker-compose.example.yml)
+   as `docker-compose.yml` in a private directory.
+2. Replace both placeholders under `environment`. Use a fresh value from
+   `openssl rand -hex 32` for `JWT_SECRET_KEY` and a different strong password
+   for `ADMIN_PASSWORD`. Keep the file out of version control.
+3. For this local HTTP example, change the port mapping to
+   `"127.0.0.1:8080:8080"` and add `COOKIE_SECURE: "false"` under `environment`.
+4. In that directory, run `docker compose up -d`.
 
-```bash
-docker compose up -d
-```
+## Check the first connection
 
-It pulls the published image from GHCR. To pin a version, replace `latest` with a
-release tag.
-
-## Add your first storage
-
-1. Open **Admin console → Roles** and create a role. Pick how ASM gets credentials
-   (default chain, named profile, assume role, or access keys) and, for non-AWS
-   services, an endpoint URL. See [Providers](providers.md).
-2. Grant the role to a user under **Admin console → Users**. Admins see every role.
-3. Pick the role and bucket in the sidebar and browse.
+1. Open <http://127.0.0.1:8080> and sign in as `admin` with the password you set.
+2. Open **Admin Console → Roles** and [add a connection](providers.md).
+   Limit it to one existing test bucket.
+3. Select the role and bucket in the sidebar. Open a file you know is there.
+4. Under **Admin Console → Users**, grant a non-admin user that role.
+   Sign in as that user in a separate browser profile and check which buckets
+   appear. Admins see every role.
 
 ## The admin password
 
-`ADMIN_PASSWORD` seeds the built-in `admin` user on first boot. Changing the env var
-and restarting applies the new value until someone sets the password from the UI or
-CLI; after that the database wins. To hand control back to the environment, set
-`ADMIN_PASSWORD_FORCE=1` for one restart and then remove it.
+On a fresh volume, `ADMIN_PASSWORD` seeds the local `admin` account. ASM
+reapplies it on startup while the environment manages the password. Once
+you set the password through the UI or CLI, ordinary restarts preserve it.
 
-Lost the admin password? Reset it from inside the container:
+To reset the local admin password interactively, run
+`docker exec -it asm python -m another_s3_manager.reset_admin_password`.
+For Compose, use `docker compose exec app python -m another_s3_manager.reset_admin_password`.
+For an OIDC account, follow the [SSO recovery instructions](sso.md).
 
-```bash
-docker compose exec app python -m another_s3_manager.reset_admin_password
-```
+<!-- prettier-ignore -->
+!!! warning "Before allowing remote access"
+    Use HTTPS, restore `COOKIE_SECURE=true` and restrict direct access to
+    the application port. Configure authentication and login rate limits
+    at your reverse proxy. Admins are exempt from ASM's username bans.
 
-## Put it behind something
-
-ASM is an admin tool, not a public service. Brute-force defense is a per-username ban
-(three failed attempts, one hour; admins are exempt) and there is no IP rate limit.
-For internet exposure, put it behind an authenticated reverse proxy or a tunnel such as
-Cloudflare Access, or add a WAF rate limit on `POST /api/login`. Or use
-[single sign-on](sso.md).
-
-## Kubernetes
-
-The container works on Kubernetes: mount `config.json` read-only from a ConfigMap,
-put `DATA_DIR` on a PVC, pass secrets through env. No Helm chart is published yet.
-
-## Configuration reference
-
-Every environment variable is listed in the
-[README](https://github.com/kruchenburger/another-s3-manager#environment-variables).
+See [production deployment](https://github.com/kruchenburger/another-s3-manager#production-deployment)
+and [backups](faq.md#how-do-i-back-up-asm).

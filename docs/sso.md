@@ -556,3 +556,5 @@ affected flows blocked; fixture tests are not IdP startup evidence. No
 Google/Entra tenants or MCP OAuth clients are required. Full suites/builds and
 fake-OP browser validation stay in remote CI. Release review, CI and accepted
 smoke precede the owner's `v1.3.2` tag; ASM has no `-rc`.
+
+[Users, roles and permissions](users-roles-permissions.md)

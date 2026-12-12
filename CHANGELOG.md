@@ -9,9 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- A documentation site built with MkDocs Material and published to GitHub Pages:
-  quick start, providers, roles and permissions, MCP threat model, folders and
-  moves, SSO, migration from s3manager, comparisons, FAQ and this changelog.
+- Added a MkDocs Material site with Docker setup instructions, storage and
+  access guides, MCP security guidance, migration steps and tool comparisons.
 
 ## [1.3.3] - 2026-12-10
 

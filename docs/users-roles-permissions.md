@@ -1,75 +1,59 @@
 ---
-title: "Users, roles and permissions in Another S3 Manager"
-description: "How access works in Another S3 Manager: roles are storage connections, users are granted roles, roles limit buckets, and deletion can be switched off per instance or role."
+title: "Grant bucket access and control deletion in ASM"
+description: "Assign storage roles to users, understand what admins can do and choose between blocking deletion and enforcing read-only storage."
 ---
 
 # Users, roles and permissions
 
-## The model in one paragraph
+A user signs in to ASM. A [role](providers.md) tells ASM how to connect
+to storage. Granting a role lets a user operate through that connection
+subject to both ASM rules and the storage policy.
 
-A **role** is a storage connection (type, endpoint, credentials, optional bucket
-allow-list). A **user** is granted roles. An **admin** gets every role. That is the
-whole model: there is no per-user upload or delete permission and no prefix scoping.
+## Give someone access to one bucket
 
-## Who can see what
+1. In **Admin Console → Roles**, create a connection and set
+   `allowed_buckets` to the single bucket name, for example `["reports"]`.
+2. In **Admin Console → Users**, grant that role to a non-admin account.
+   Check its other roles for overlapping access.
+3. Sign in as that user and verify the bucket list. An admin account
+   automatically gets every configured role.
 
-- A non-admin sees only the roles granted to them, and inside a role only the buckets
-  in its `allowed_buckets` (empty means every bucket the credentials can list).
-- Grants to roles that no longer exist in the config are ignored, and are pruned when
-  a role is removed or created again under the same name, so a re-created name never
-  inherits old grants.
+An empty or omitted `allowed_buckets` removes the bucket restriction.
+ASM has no prefix rules or per-user upload and delete permissions.
+For different access levels to the same bucket, use separate roles with
+different storage credentials.
 
 ## Switching off deletion
 
-Deletion has two gates, both enforced in one place for the web UI, moves and MCP:
+| Setting                                                                            | Who it affects                             |
+| ---------------------------------------------------------------------------------- | ------------------------------------------ |
+| `DISABLE_DELETION=true` in the environment or `"disable_deletion": true` in config | Everyone on this instance                  |
+| `"allow_delete": false` on a role                                                  | Everyone using that role, including admins |
 
-| Gate | Scope | How |
-| --- | --- | --- |
-| Instance | everyone | env `DISABLE_DELETION=true` or config `disable_deletion` |
-| Role | everyone using the role, **admins included** | `"allow_delete": false` on the role |
+Either instance setting blocks deletion even if a role allows it. Omitting
+`allow_delete` permits deletion at the role level. A non-boolean value
+denies it, including the string `"true"`.
 
-```json
-{ "name": "Archive", "type": "assume_role",
-  "role_arn": "arn:aws:iam::123456789012:role/Archive",
-  "allow_delete": false }
-```
+These checks cover file and folder deletion, [moves and cleanup](folders-and-move.md),
+and MCP `delete_file` and `copy_object` with `delete_source=true`.
+ASM checks access again before destructive storage requests, including retries.
+A change during a job can stop later requests. It cannot undo completed ones.
 
-Details:
+<!-- prettier-ignore -->
+!!! warning "Blocking deletion still permits overwrites"
+    Uploading or copying to an existing key can replace its contents.
+    For read-only access, use [storage credentials with read permissions only](providers.md#aws-iam-policy-for-browsing-and-downloading).
 
-- It blocks deleting files and folders, the delete half of a move, cleanup of partial
-  copies, and the MCP `delete_file` and `copy_object` with `delete_source`.
-- If the field is absent the role allows deletion. A non-boolean value denies it.
-- The instance-wide gate always wins.
-- ASM rechecks the gate before every destructive S3 request, including SDK retries,
-  so a change made mid-operation takes effect.
-- **It does not stop overwriting.** Uploading or copying over an existing key is still
-  allowed.
+## Change or withdraw access
 
-The UI reads the result from `/api/me` and disables Delete controls instead of letting
-you click into an error.
+- **Disable** blocks sign-in and invalidates web sessions. Enabling the
+  account again can restore unrevoked MCP tokens. Revoke tokens individually
+  if they should remain unusable.
+- **Change a local password** to invalidate existing web sessions.
+  Signing out only clears the browser cookie.
+- **Remove a role grant** to withdraw access through that role. Treat
+  previously issued download links as usable until they expire.
 
-## Accounts and passwords
-
-- Admins can create, edit, disable and delete users and reset their passwords.
-  Disabling an account ends its web sessions; enabling it restores unrevoked MCP
-  tokens but not old sessions.
-- Any user can change their own password (current password required). A password
-  change signs the user out everywhere.
-- Password policy is configurable, and an account can be forced to change its password
-  at first login.
-- Failed logins: three failures within an hour ban a non-admin username for an hour.
-  Admins are exempt, so the predictable `admin` name cannot be locked out by a stranger.
-  There is no IP rate limit; do that at the proxy.
-
-Sessions are a JWT in an `httpOnly`, `Secure`, `SameSite=Strict` cookie, with CSRF
-protection on every mutating request.
-
-## Single sign-on
-
-With OIDC, accounts are created at first login and roles come from ID-token claims.
-See [Single sign-on](sso.md).
-
-## MCP tokens
-
-Each user can create tokens for AI agents; they carry that user's roles and buckets.
-See [MCP for AI agents](mcp.md).
+For accounts provisioned at sign-in, review [OIDC mapping and account recovery](sso.md).
+Deleting an account can allow it to be created again at the next eligible
+login. Disable it to prevent that. See also [MCP token restrictions](mcp.md).

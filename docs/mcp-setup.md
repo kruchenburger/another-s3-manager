@@ -14,7 +14,7 @@ the MCP (Model Context Protocol) server.
 ### Tokens
 
 MCP tokens authenticate AI agents the same way session cookies authenticate
-the web UI — they grant the same permissions (roles, allowed buckets,
+the web UI — they grant [the same permissions](mcp.md#start-with-a-read-only-token) (roles, allowed buckets,
 admin flags) as the user who created them. They are MCP-only and cannot be
 used as Bearer tokens against the regular `/api/*` web endpoints, which
 require the cookie + CSRF flow. Each token:
@@ -317,3 +317,5 @@ Set in `data/config.json` or via the admin Settings page:
 
 MCP tool calls are covered by Prometheus metrics (`as3m_mcp_tool_calls_total`,
 `as3m_mcp_tool_response_bytes`, etc.) — see [observability.md](observability.md).
+
+[MCP threat model](mcp.md#threat-model)

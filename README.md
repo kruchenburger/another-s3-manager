@@ -4,7 +4,7 @@ Lightweight, self-hosted web UI for managing files across multiple S3-compatible
 
 Works with **AWS S3**, **MinIO**, **Cloudflare R2**, **Wasabi**, and any S3-compatible API.
 
-📖 **Documentation:** [kruchenburger.github.io/another-s3-manager](https://kruchenburger.github.io/another-s3-manager/): quick start, roles and permissions, MCP for AI agents, SSO and honest comparisons with the alternatives.
+[Read the documentation](https://kruchenburger.github.io/another-s3-manager/) for Docker setup, storage connections, user access, MCP and comparisons with other S3 tools.
 
 <p align="center">
   <a href="https://github.com/kruchenburger/another-s3-manager/releases"><img src="https://img.shields.io/github/v/release/kruchenburger/another-s3-manager?label=release" alt="Latest release"></a>

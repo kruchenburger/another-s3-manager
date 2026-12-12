@@ -1,39 +1,45 @@
 ---
-title: "Migrating from cloudlena/s3manager to Another S3 Manager"
-description: "How to move from cloudlena/s3manager to Another S3 Manager: what maps to what, what is manual today, and what ASM does not do that s3manager does."
+title: "Switch from cloudlena/s3manager to Another S3 Manager"
+description: "Recreate connections, map endpoint and TLS settings, then verify user access before retiring s3manager."
 ---
 
-# Migrating from cloudlena/s3manager
+# Migrate from cloudlena/s3manager
 
-[cloudlena/s3manager](https://github.com/cloudlena/s3manager) is configured entirely
-through environment variables and has no login. ASM keeps connections in the app and
-puts users in front of them.
+Keep your objects in their existing buckets. The migration changes the UI
+and the accounts people use to sign in.
 
-!!! info "No automatic import, no env compatibility"
-    ASM cannot read s3manager's environment variables or config today. A compatibility
-    mode was considered (ticket ASM-62) and **is not built**. Migration is manual, and
-    for a handful of accounts it takes minutes.
+<!-- prettier-ignore -->
+!!! note "Manual setup required"
+    ASM cannot import s3manager's `S3_1_…` environment variables.
+    Environment compatibility (ASM-62) has not been implemented.
 
-## Map the concepts
+## Map one connection at a time
 
-| s3manager | ASM |
-| --- | --- |
-| An account defined by env vars (endpoint, keys, region, SSL) | A **role** of type `credentials` with `endpoint_url`, `use_ssl`, `verify_ssl`, `path_style` |
-| Everyone who can reach the app sees every account | Users are granted roles; roles can list `allowed_buckets` |
-| No login | Local users, or [OIDC single sign-on](sso.md) |
-| Config changes need a restart | Roles are edited in the admin console |
+For a custom endpoint with keys, choose **Admin Console → Roles → Other
+S3-compatible service** (`s3_compatible`). The `credentials` form has
+no endpoint field.
 
-## Steps
+| [s3manager settings](https://github.com/cloudlena/s3manager#readme) | ASM role                                                                                                          |
+| ------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `S3_1_NAME`                                                         | A distinct role name                                                                                              |
+| `S3_1_ENDPOINT` and `S3_1_USE_SSL`                                  | Include the scheme in `endpoint_url`, for example `https://objects.example.org`. Match **Use SSL** to the scheme. |
+| `S3_1_SKIP_SSL_VERIFICATION`                                        | The sense is reversed. Keep **Verify SSL** on when skip is false.                                                 |
+| `S3_1_ACCESS_KEY_ID`, `S3_1_SECRET_ACCESS_KEY`                      | Supply the corresponding key pair or issue a new pair for ASM.                                                    |
+| `S3_1_REGION`                                                       | Set the provider's region.                                                                                        |
 
-1. [Run ASM](quick-start.md) next to s3manager (different port) and change the admin password.
-2. For each s3manager account, create a role in **Admin console → Roles** with the same
-   endpoint and keys. Test it by opening a bucket.
-3. Optionally set `allowed_buckets` on each role.
-4. Create users and grant roles, or configure [SSO](sso.md).
-5. Retire s3manager when everyone is on ASM. Your data stays in the buckets; nothing is migrated.
+Check [addressing style](providers.md#connect-minio) and set
+`allowed_buckets` for each role. For standard AWS connections, choose
+the matching [AWS credential source](providers.md#choose-a-role-type).
 
-## What you lose
+## Verify before switching traffic
 
-ASM does no bucket administration. If you used s3manager to create or delete buckets or
-edit bucket policies, keep using it, or use `mc admin` or the AWS CLI for that. See
-[ASM vs s3manager](comparisons/s3manager.md).
+1. [Run ASM](quick-start.md) on a separate port. Keep s3manager available.
+2. Create local users or set up [SSO](sso.md). Grant roles explicitly.
+3. Sign in as a non-admin user. Verify the intended buckets appear and
+   unrelated buckets stay hidden. Open a known object.
+4. Test a short-lived link from the recipient's network. If writes are
+   needed, test them on a disposable object in a test bucket.
+5. Keep a separate tool for bucket creation, deletion and policy editing.
+   Retire the old UI after users have switched and review shared credentials.
+
+[Compare the two interfaces](comparisons/s3manager.md)

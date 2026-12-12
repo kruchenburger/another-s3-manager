@@ -1,41 +1,34 @@
 ---
 title: "Another S3 Manager vs cloudlena/s3manager"
-description: "Compare Another S3 Manager and cloudlena/s3manager: login, multiple accounts, bucket administration and when the simpler tool is the right choice."
+description: "Compare how the two web interfaces handle sign-in, storage accounts, bucket policies and common download tasks."
 ---
 
-# Another S3 Manager vs cloudlena/s3manager
+# ASM vs cloudlena/s3manager
 
-[cloudlena/s3manager](https://github.com/cloudlena/s3manager) is a small Go web UI for
-S3. If you are the only user, it is simpler than ASM. Read on to see where that stops
-being true.
+Both interfaces can connect to several S3 accounts and generate temporary
+download links. The main question is who should have access to each account.
 
-*Source: the [s3manager README](https://github.com/cloudlena/s3manager#readme), read 2026-12-12.*
+## When to choose s3manager
 
-| | cloudlena/s3manager | Another S3 Manager |
-| --- | --- | --- |
-| Login | None documented: whoever reaches it can use every configured account | Users, roles, OIDC SSO |
-| Configuration | Environment variables (`S3_1_…`, `S3_2_…`) | Admin console plus `config.json` |
-| Several accounts side by side | Yes | Yes (roles) |
-| Different people see different buckets | No | Yes: roles with `allowed_buckets` |
-| Create or delete buckets, edit bucket policies | Yes | No |
-| Object versions, public-access check | Shows versions and metadata; checks public access | No |
-| Download several objects as a ZIP | Yes | No |
-| Time-limited download links | Yes | Yes, up to 7 days |
-| Move or rename folders | Not in its feature list | Yes, with preflight and progress |
-| AI agents | Not in its feature list | MCP server with tokens |
-| Runtime | Go binary | Python app, one container with SQLite |
-| GitHub stars (2026-12-12) | ~1,080 | fewer; a newer project |
+For a group of trusted storage operators, s3manager lets you create and
+delete buckets, edit policies, inspect versions and metadata, and download
+a selection as a ZIP archive.
 
-## Pick s3manager when
+Configure accounts with numbered environment variables such as `S3_1_NAME`
+and `S3_2_NAME`. There is no built-in login. Anyone who reaches the app
+can use all configured accounts. The project describes running separate
+instances behind an authenticating proxy for different teams.
 
-- you are the only user, or everyone with network access is trusted with every account;
-- you need to create buckets or edit policies from a browser;
-- you want the smallest possible tool.
+## When to choose ASM
 
-## Pick ASM when
+Use ASM when one deployment needs to show different buckets to different
+people. Grant [storage roles](../users-roles-permissions.md) to local
+users or map [OIDC claims](../sso.md). You can disable deletion on a role
+and issue [MCP tokens](../mcp.md) for agents.
 
-- different people should see different buckets and nobody should hold the keys;
-- you want sign-in through your identity provider;
-- you want deletion switched off for a role, or AI agents with limited tokens.
+ASM leaves bucket creation, deletion and policy editing to other tools.
+[Moving an existing installation](../migrating-from-s3manager.md) requires
+manual configuration.
 
-Moving over: [migrating from s3manager](../migrating-from-s3manager.md).
+Sources checked on 2026-12-12 include the [s3manager feature list and deployment examples](https://github.com/cloudlena/s3manager#readme)
+and [HTTP routes](https://github.com/cloudlena/s3manager/blob/main/main.go).

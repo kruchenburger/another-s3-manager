@@ -1,50 +1,59 @@
 ---
-title: "FAQ: Another S3 Manager"
-description: "Answers about Another S3 Manager: providers, bucket administration, permissions, deletion, MCP, SSO, high availability, backups, Kubernetes and licensing."
+title: "Another S3 Manager FAQ"
+description: "Troubleshoot missing buckets, failed sign-ins and broken download links. Learn how to back up ASM and run it on Kubernetes."
 ---
 
-# FAQ
+# Frequently asked questions
 
-### What storage does it work with?
-AWS S3 and S3-compatible services through an endpoint URL. MinIO and the AWS paths are
-tested in CI; others use the same code but are not in CI. See [Providers](providers.md).
+## Why can I sign in but see no buckets?
 
-### Can it create buckets or edit bucket policies?
-No. It manages the data inside buckets. See [what it is not](index.md#what-it-is-not).
+Check whether the user has a role that still exists. For a restricted
+role, check the bucket names and storage permissions. Without an explicit
+bucket list, AWS bucket discovery needs `s3:ListAllMyBuckets`.
+See [provider setup](providers.md).
 
-### Can I limit a user to one folder (prefix)?
-No. Access is per bucket (`allowed_buckets` on a role). Prefix scoping does not exist.
+## Why does login fail on local HTTP?
 
-### Can I stop people deleting files?
-Yes: `DISABLE_DELETION=true` for the whole instance, or `"allow_delete": false` on a
-role (applies to admins too). Overwriting an existing key is not blocked.
-See [permissions](users-roles-permissions.md#switching-off-deletion).
+For a local HTTP test, set `COOKIE_SECURE=false` and recreate the container.
+For HTTPS, leave secure cookies enabled. See the [Docker examples](quick-start.md)
+or [recover the admin password](quick-start.md#the-admin-password).
 
-### Does it have SSO?
-Yes, OpenID Connect with role mapping from claims. See [SSO](sso.md).
+## Why does a shared link fail when the file opens in ASM?
 
-### Is it safe to let an AI agent use it?
-With limits. Tokens are read-only by default and carry the owner's roles and buckets.
-Read the [threat model](mcp.md#threat-model) first.
+Check whether the recipient can reach the storage endpoint. A browser
+download through ASM and a signed GET directly from storage use different
+network paths. A temporary AWS session can expire before the requested
+link lifetime ends.
 
-### Can I run several replicas?
-No. It is a single instance on SQLite, and move jobs live in one process's memory.
+## Can I restrict access to a folder or prevent overwrites?
 
-### How do I back up?
-Back up the `DATA_DIR` volume (SQLite database and `config.json`). The database runs in
-WAL mode, so copy it with `sqlite3 .backup` or stop the app first. A plain file copy of
-a running instance can be inconsistent. Your objects stay in your buckets.
+ASM grants access by role and bucket. It has no prefix restriction.
+Blocking deletion still allows uploads to existing keys when storage permits.
+Use [read-only storage permissions](providers.md#aws-iam-policy-for-browsing-and-downloading)
+where files must remain unchanged.
 
-### Does it run on Kubernetes?
-The container is ready for it (ConfigMap for `config.json`, a PVC for `DATA_DIR`).
-No Helm chart is published yet.
+## Can a read-only agent share files?
 
-### I lost the admin password.
-Run `python -m another_s3_manager.reset_admin_password` in the container.
-See [Quick start](quick-start.md#the-admin-password).
+Yes. Review [signed links and other MCP risks](mcp.md#threat-model)
+before approving tool calls.
 
-### Where are metrics?
-`/metrics` in Prometheus format, optionally behind basic auth. See [observability](observability.md).
+## Can I run multiple replicas on Kubernetes?
 
-### Licence?
-MIT.
+Plan for a single instance. ASM uses SQLite and keeps [move jobs](folders-and-move.md)
+in process memory. Persist `DATA_DIR` on a volume and protect any separately
+mounted configuration containing credentials. No Helm chart is published.
+
+## How do I back up ASM?
+
+Wait for moves to finish. Stop ASM and back up `DATA_DIR` together with
+any separately configured `S3_FILE_MANAGER_CONFIG` file. For a live database,
+use SQLite's online backup facility, such as `sqlite3 .backup`. Copying
+only the running database file can miss changes in the WAL.
+
+Protect backups like credentials. Back up the objects separately through
+your storage provider.
+
+## Where can I check service health?
+
+See [health checks](observability.md#health-check), [Prometheus metrics](observability.md)
+and the [accessibility checks](accessibility.md) for the web interface.

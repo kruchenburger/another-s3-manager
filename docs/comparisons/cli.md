@@ -1,20 +1,28 @@
 ---
 title: "Another S3 Manager vs mc and the AWS CLI"
-description: "When to use a web UI like Another S3 Manager and when the MinIO client (mc) or the AWS CLI is the better tool for S3 work."
+description: "Choose a browser for interactive access or command-line tools for repeatable transfers, sync previews and MinIO administration."
 ---
 
-# Another S3 Manager vs `mc` and the AWS CLI
+# ASM vs mc and the AWS CLI
 
-The command-line tools are the reference way to work with S3. ASM does not try to
-replace them.
+## For repeatable transfers
 
-| | `mc` / AWS CLI | Another S3 Manager |
-| --- | --- | --- |
-| Bucket administration (create, policy, versioning, lifecycle) | Yes | No |
-| Bulk transfer of huge trees | Best choice | Moves capped at 50,000 objects by default |
-| Scripting and automation | Yes | MCP for agents; the REST API is cookie-authenticated, not for scripts |
-| Giving a colleague access to one bucket | Needs keys or IAM work | Create a user, grant a role |
-| Visual browsing, previews, drag and drop | No | Yes |
+Use [mc mirror](https://github.com/minio/mc#readme) to synchronize objects
+or [AWS CLI s3 sync](https://docs.aws.amazon.com/cli/latest/reference/s3/sync.html)
+to transfer a directory or prefix. With the AWS CLI, use `--dryrun` to
+check the destination and selected files before transferring data.
 
-**Use both.** Admins keep the CLI for administration and migrations; ASM gives
-everyone else a safe window into the data.
+A sync can leave the originals in place. Plan source removal separately
+if the goal is a move. For MinIO server administration, `mc` also provides
+the `admin` command.
+
+## For interactive work
+
+Choose ASM when colleagues need previews, drag-and-drop uploads or
+temporary download links without setting up a local CLI. Grant each user
+the [roles](../users-roles-permissions.md) they need. The web interface
+tracks [same-bucket moves](../folders-and-move.md) of up to 50,000 objects
+by default.
+
+Sources checked on 2026-12-12 include the linked command references and
+the [AWS CLI repository](https://github.com/aws/aws-cli#readme).

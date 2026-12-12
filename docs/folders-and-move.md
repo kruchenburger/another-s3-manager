@@ -1,55 +1,56 @@
 ---
-title: "Move and rename folders in S3: how Another S3 Manager does it"
-description: "S3 has no rename or move. Another S3 Manager copies then deletes with a preflight, progress tracking and safe cleanup. Limits, behaviour and when to use the AWS CLI instead."
+title: "Move and rename S3 files and folders in ASM"
+description: "Preview a move, understand the copy and delete phases, and recover when a job leaves files in both locations."
 ---
 
-# Folders and move
+# Move and rename files and folders
 
-S3 has no folders, rename or move: a "folder" is a key prefix, and a move is a copy
-followed by a delete. ASM hides that behind a normal file-manager experience and keeps
-you informed while it happens.
+ASM treats a folder as a key prefix. **New folder** creates an empty marker.
+To rename a file or folder, select **Move to…**, choose its current parent
+and enter a new name. To relocate several items, select them together and
+choose a destination in the same bucket and role.
 
-## What you can do
+A move needs [delete permission](users-roles-permissions.md#switching-off-deletion)
+even when you only want to change a name.
 
-- **New folder**: creates an empty folder marker. It refuses a name that collides with
-  an existing file.
-- **Move to…** with an optional new name, multi-select, and drag and drop (including
-  onto breadcrumbs). There is no separate Rename action: renaming is a move.
-- Progress for every move in one tray.
+## What happens during a move
 
-## How a move runs
+1. **Preflight** counts the objects and bytes without writing. ASM builds
+   the plan again when the job starts. Keep other writers away from both
+   locations during the move.
+2. **Copy** runs with up to eight workers per job. Source deletion starts
+   only after the copy phase succeeds.
+3. **Verify** checks the source again. ASM reports new keys and changes
+   in size or ETag. Unchanged objects can still proceed to deletion.
+4. **Delete** removes eligible source objects in batches. Watch the move
+   tray for progress and failures.
 
-1. **Preflight** counts objects and bytes of an immutable plan and shows it before any
-   write.
-2. **Copy** runs with 8 parallel workers per job.
-3. **Delete** of the source starts only after the copy completes.
+## If files appear in both places
 
-Until deletion starts, the source is still complete. After it starts, a complete copy
-exists at the destination. If a job fails you get a paginated list of failures.
-**Cleanup** removes partial copies of that job, only before source deletion has begun,
-and skips destination objects whose ETag changed since.
+- **Before source deletion starts**, ASM has left the originals in place.
+  Review the failures. Cleanup can remove copies recorded by this job and
+  skips destination objects whose ETags have changed.
+- **Once deletion starts**, cleanup is unavailable. Compare the remaining
+  source keys with the destination and resolve reported failures individually.
+  A partial failure can leave some files in both places.
+- **After a restart**, jobs and cleanup records are gone. Inspect both
+  locations before starting another move. Jobs do not resume automatically.
 
-A move needs delete permission: it is blocked by `DISABLE_DELETION` and by a role with
-`allow_delete: false`. See [permissions](users-roles-permissions.md#switching-off-deletion).
+ASM coordinates its own writes within one process. Other clients can change
+objects between verification and deletion. On versioned buckets, deletion
+can leave older versions behind. Multipart copies above 5 GiB preserve
+content metadata but omit object tags.
 
 ## Limits
 
-| Limit | Value |
-| --- | --- |
-| Objects per move | 50,000 by default (`MOVE_MAX_OBJECTS` or config `move_max_objects`). Enumeration stops as soon as the limit is exceeded. |
-| Items per request | 1,000, and 256 KiB of JSON |
-| Running jobs | 2 per user, 4 in total |
-| Preflights | 10 per user per minute |
-| Job history | finished jobs are kept for one hour, at most 200 |
+| Resource                               | Limit                           |
+| -------------------------------------- | ------------------------------- |
+| Selected items per request             | 1,000 items and 256 KiB of JSON |
+| Unique objects after expanding folders | 50,000 by default               |
+| Preflight requests                     | 10 per user per minute          |
+| Running jobs                           | 2 per user and 4 overall        |
+| Finished jobs                          | Up to 200 for at most one hour  |
 
-For a very large folder, use the [AWS CLI](comparisons/cli.md) instead.
-
-## Caveats worth knowing
-
-- Jobs live in memory in one process. A restart loses the registry and nothing
-  resumes on its own.
-- ASM coordinates its own web and MCP writes. External clients and other replicas are
-  not coordinated.
-- Multipart copies above 5 GiB keep content metadata but not tags.
-- On versioned buckets the delete adds a marker: older versions stay.
-- Moves run inside one role; cross-role or cross-provider copy is not supported.
+`move_max_objects` in configuration overrides `MOVE_MAX_OBJECTS` in the
+environment. A single folder can exceed the object limit. Split it into
+smaller moves or consider [command-line transfer tools](comparisons/cli.md).

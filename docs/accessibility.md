@@ -163,3 +163,5 @@ regressions, all caught by this axe baseline:
    "Toggle password visibility" button carries a descriptive `aria-label`
    containing "password", so a substring label match resolves to two elements.
    The e2e login helpers now use `{ exact: true }`.
+
+[Back to the file browser overview](index.md)

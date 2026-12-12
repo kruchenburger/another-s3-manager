@@ -217,3 +217,5 @@ failing health check or a `/metrics` outage is still visible.
 `GET /health` returns `{"status": "ok", "version": "<semver>"}` — used by the
 Docker `HEALTHCHECK` and suitable for k8s liveness/readiness probes. It is
 always unauthenticated.
+
+[Deployment FAQ](faq.md)

@@ -1,29 +1,28 @@
 ---
-title: "Another S3 Manager alternatives: s3manager, Filestash, MinIO console, mc and AWS CLI"
-description: "A fair comparison of web UIs and tools for S3: when cloudlena/s3manager, Filestash, a MinIO console fork or the AWS CLI is a better pick than Another S3 Manager."
+title: "Which S3 tool fits your team?"
+description: "Compare browser access, bucket administration, multiple storage protocols and scripted transfers before choosing an S3 client."
 ---
 
-# Alternatives to Another S3 Manager
+# Choose an S3 tool
 
-ASM is built for one case: **several people, different buckets, keys kept on the
-server, optionally AI agents.** Outside that case another tool is often better. This
-section says so plainly.
+Start with the task you want to delegate. A colleague downloading reports
+needs different access from an operator changing bucket policies.
 
-!!! note "Sources and dates"
-    Facts about other projects were read from their public READMEs and repositories
-    on **2026-12-12**; each page links its sources. Projects change, so check them
-    before deciding. Facts about ASM come from its code and CI.
+| Task                                                                | Start here                                                 |
+| ------------------------------------------------------------------- | ---------------------------------------------------------- |
+| Give team members different buckets through one sign-in page        | [ASM roles and permissions](../users-roles-permissions.md) |
+| Create buckets and edit policies in a browser for trusted operators | [cloudlena/s3manager](s3manager.md)                        |
+| Browse S3 and an SFTP server through one interface                  | [Filestash](filestash.md)                                  |
+| Manage a MinIO server or evaluate a replacement console             | [MinIO options](minio-console.md)                          |
+| Repeat a large transfer on a schedule                               | [mc and AWS CLI](cli.md)                                   |
 
-| Tool | Best when | Auth | Bucket admin |
-| --- | --- | --- | --- |
-| [Another S3 Manager](../index.md) | A team needs per-bucket access and no shared keys; agents via MCP | Users, roles, OIDC SSO | No |
-| [cloudlena/s3manager](s3manager.md) | One person or trusted network, simplest possible tool | None | Create/delete buckets, policies |
-| [Filestash](filestash.md) | S3 is one of several backends (SFTP, SMB, WebDAV…), or you want plugins | Plugins (LDAP, proxy passthrough…) | No |
-| [MinIO console forks, `mc admin`](minio-console.md) | You administer MinIO itself | Storage users | Yes |
-| [`mc` and the AWS CLI](cli.md) | Scripts, huge transfers, admin tasks | Your own keys | Yes |
-| Desktop clients (Cyberduck, S3 Browser, rclone) | One person with their own keys | Your own keys | Varies |
+For AI agents, compare [ASM's per-user MCP tokens](../mcp.md) with
+Filestash's gateway. Check which data each agent can read and whether it
+can create share links.
 
-Desktop clients are great for one person; they cannot give someone access to a single
-bucket without handing over keys.
-
-Planning to switch? See [migrating from s3manager](../migrating-from-s3manager.md).
+Sources checked on 2026-12-12 include the
+[s3manager README](https://github.com/cloudlena/s3manager#readme),
+[Filestash README](https://github.com/mickael-kerjean/filestash#readme),
+[MinIO console discussion](https://github.com/minio/minio/discussions/21316),
+[mc command list](https://github.com/minio/mc#readme) and
+[AWS CLI sync reference](https://docs.aws.amazon.com/cli/latest/reference/s3/sync.html).

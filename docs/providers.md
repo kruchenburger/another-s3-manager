@@ -1,77 +1,96 @@
 ---
-title: "Providers: AWS S3, MinIO and S3-compatible storage in Another S3 Manager"
-description: "Which storage Another S3 Manager works with, how a role holds the connection (default, profile, assume role, keys, endpoint) and what is actually tested."
+title: "Connect AWS S3 or MinIO to Another S3 Manager"
+description: "Choose one of five role types, configure the endpoint and bucket list, and start with a read-only AWS policy."
 ---
 
-# Providers
+# Connect a storage provider
 
-ASM talks to storage through the S3 API with boto3, so anything that speaks S3 can be
-a target. A **role** is one connection config; you can add as many as you like and
-switch between them in the UI.
+Open **Admin Console → Roles**. Each role connects ASM to storage using
+one set of credentials. Choose the connection type first, then set the
+buckets this role should expose.
 
-## Role types
+## Choose a role type
 
-| Type | What it does |
-| --- | --- |
-| `default` | Uses the standard AWS credential chain (env, instance or task role). |
-| `profile` | Uses a named profile from a mounted `~/.aws`. |
-| `assume_role` | Calls STS `AssumeRole` for `role_arn` and refreshes the temporary credentials automatically. |
-| `credentials` | Uses an access key id and secret stored in the role. |
+| Choice in the form          | Config type     | What ASM uses                                                      |
+| --------------------------- | --------------- | ------------------------------------------------------------------ |
+| AWS credential chain        | `default`       | Credentials available to the AWS SDK in the running container      |
+| Named AWS profile           | `profile`       | `profile_name` from AWS files accessible to the container          |
+| STS assume role             | `assume_role`   | `role_arn` and base credentials permitted to call `sts:AssumeRole` |
+| Static access key + secret  | `credentials`   | `access_key_id` and `secret_access_key`                            |
+| Other S3-compatible service | `s3_compatible` | Both keys and a required `endpoint_url`                            |
 
-Any role can also set `endpoint_url`, `use_ssl`, `verify_ssl`, `path_style` (or
-`addressing_style`) for S3-compatible services, plus `allowed_buckets` to limit which
-buckets the role can reach.
+Only **Other S3-compatible service** shows the endpoint, SSL and addressing
+controls. The backend also accepts `endpoint_url` on a `credentials` role
+in `config.json`. To enter the endpoint through the UI, use `s3_compatible`.
+
+## Connect MinIO
+
+Enter the S3 API URL reachable from ASM. Use the API port, rather than the
+console port. For presigned links, the recipient must also be able to reach
+the signed host. A container-only hostname can work for browsing while
+downloads through shared links fail.
+
+Example role inside the `roles` array of `config.json`. Replace the sample
+host, bucket and both key placeholders before use.
 
 ```json
 {
-  "roles": [
-    { "name": "AWS Production", "type": "assume_role",
-      "role_arn": "arn:aws:iam::123456789012:role/S3Access" },
-    { "name": "Local MinIO", "type": "credentials",
-      "access_key_id": "minioadmin", "secret_access_key": "minioadmin",
-      "endpoint_url": "http://minio:9000", "path_style": true }
-  ]
+  "name": "MinIO photos",
+  "type": "s3_compatible",
+  "endpoint_url": "https://objects.example.org",
+  "access_key_id": "REPLACE_WITH_ACCESS_KEY_ID",
+  "secret_access_key": "REPLACE_WITH_SECRET_ACCESS_KEY",
+  "use_ssl": true,
+  "verify_ssl": true,
+  "addressing_style": "path",
+  "allowed_buckets": ["photos"]
 }
 ```
 
-Roles are normally edited in **Admin console → Roles**. The secret key is kept when you
-save an edit with the field left blank.
+- **Use SSL** (`use_ssl`) and **Verify SSL** (`verify_ssl`) should stay
+  enabled with an HTTPS endpoint and a trusted certificate.
+- **Addressing style** selects `host/bucket` (`path`), `bucket.host`
+  (`virtual`) or SDK selection (`auto`). In a file, `path_style: true`
+  selects path addressing when `addressing_style` is unset.
+- Set `allowed_buckets` explicitly. An empty or omitted list allows every
+  bucket the credentials can access. Protect the config file and its backups
+  as secrets.
 
-## What is tested
+## AWS IAM policy for browsing and downloading
 
-| Target | How it is covered |
-| --- | --- |
-| **MinIO** (`s3_compatible`) | End-to-end browser tests in CI against a real MinIO. |
-| **AWS S3 paths** (`assume_role`, `credentials`, `profile`, default chain) | CI runs them against the ministack AWS emulator. A real-AWS smoke checklist covers what an emulator cannot (IAM deny). |
-
-Cloudflare R2, Wasabi and DigitalOcean Spaces use the same S3 code path through
-`endpoint_url`, but they are **not in CI**; they are only on a manual real-endpoint
-checklist. ASM does not claim more than that. Details: [Testing storage backends](testing-backends.md).
-
-## IAM permissions
-
-The minimum for full use of one bucket:
+Set `allowed_buckets` to `["example-photos"]` and replace the bucket name
+in both resource ARNs. This example grants list and read access to current
+objects. Check the effect of any other policies on the same identity.
 
 ```json
 {
   "Version": "2012-10-17",
   "Statement": [
-    { "Effect": "Allow", "Action": ["s3:ListBucket"],
-      "Resource": "arn:aws:s3:::YOUR-BUCKET" },
-    { "Effect": "Allow",
-      "Action": ["s3:GetObject", "s3:GetObjectVersion", "s3:PutObject", "s3:DeleteObject"],
-      "Resource": "arn:aws:s3:::YOUR-BUCKET/*" }
+    {
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::example-photos"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::example-photos/*"
+    }
   ]
 }
 ```
 
-- `s3:ListBucket`: browsing.
-- `s3:GetObject`: download, preview, share links, and the source of a copy or move.
-- `s3:PutObject`: upload and the destination of a copy or move.
-- `s3:DeleteObject`: delete and the source-removal half of a move.
-- `s3:GetObjectVersion` (optional): lets moves on versioned buckets copy the exact version.
-- `s3:ListAllMyBuckets` on `*`: only if you do not list `allowed_buckets` per role.
+Without a bucket list, ASM calls `ListBuckets`, which requires
+`s3:ListAllMyBuckets` on `*`. Uploads and copies need `s3:PutObject` on
+the destination. Moves also need `s3:DeleteObject` on the source. Reading
+a specific version can require `s3:GetObjectVersion`. Check the
+[AWS action reference](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html)
+for additional requirements such as encryption keys.
 
-For a read-only setup, `s3:ListBucket` plus `s3:GetObject` is enough. Enforce
-read-only at the storage policy too: ASM's own switches are a second layer, not a
-replacement.
+## What is tested
+
+CI exercises MinIO with `s3_compatible` and the four AWS paths with the
+ministack emulator. Cloudflare R2, Wasabi and DigitalOcean Spaces appear
+only on a manual real-endpoint checklist. Verify your endpoint before rollout.
+
+[Testing storage backends](testing-backends.md) · [Grant a role](users-roles-permissions.md)
