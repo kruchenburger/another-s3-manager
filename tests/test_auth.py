@@ -163,10 +163,108 @@ def test_get_jwt_secret_key_raises_when_data_dir_unwritable(monkeypatch, tmp_pat
         auth.get_jwt_secret_key()
 
 
-def test_get_jwt_secret_key_refuses_documented_placeholder(monkeypatch):
-    monkeypatch.setenv("JWT_SECRET_KEY", "your-secret-key-change-in-production")
-    with pytest.raises(ValueError):
+SHIPPED_PLACEHOLDERS = (
+    "your-secret-key-change-in-production",
+    "change-me-to-a-long-random-secret",
+    "PASTE_GENERATED_KEY_HERE",
+)
+
+
+@pytest.mark.parametrize("placeholder", SHIPPED_PLACEHOLDERS)
+def test_get_jwt_secret_key_refuses_documented_placeholder(monkeypatch, placeholder):
+    monkeypatch.setenv("JWT_SECRET_KEY", placeholder)
+    with pytest.raises(ValueError, match="documented placeholder"):
         reload_auth().get_jwt_secret_key()
+
+
+@pytest.mark.parametrize("placeholder", SHIPPED_PLACEHOLDERS)
+def test_get_jwt_secret_key_refuses_placeholder_in_generated_file(monkeypatch, tmp_path, placeholder):
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("JWT_SECRET_KEY", "")
+    (tmp_path / "jwt_secret").write_text(placeholder + "\n", encoding="utf-8")
+    auth = reload_auth()
+    if len(placeholder) < 32:
+        match = "empty or too short"
+    else:
+        match = "documented placeholder"
+    with pytest.raises(ValueError, match=match):
+        auth.get_jwt_secret_key()
+
+
+def test_shipped_templates_use_only_refused_placeholders():
+    """The one placeholder set covers every JWT value the repository ships."""
+    from pathlib import Path
+
+    from another_s3_manager.access import sessions
+
+    root = Path(__file__).resolve().parent.parent
+    compose = (root / "docker-compose.example.yml").read_text(encoding="utf-8")
+    env_example = (root / ".env.example").read_text(encoding="utf-8")
+    assert "JWT_SECRET_KEY: change-me-to-a-long-random-secret" in compose
+    assert "JWT_SECRET_KEY=PASTE_GENERATED_KEY_HERE" in env_example
+    assert set(SHIPPED_PLACEHOLDERS) == sessions.PLACEHOLDER_SECRETS
+
+
+def test_get_jwt_secret_key_reads_the_winner_of_a_creation_race(monkeypatch, tmp_path):
+    """O_EXCL loses to a concurrent first boot: the loser waits for and uses the winner's key."""
+    import os
+    import threading
+
+    data_dir = tmp_path / "race"
+    data_dir.mkdir()
+    monkeypatch.setenv("DATA_DIR", str(data_dir))
+    monkeypatch.setenv("JWT_SECRET_KEY", "")
+    auth = reload_auth()
+    from another_s3_manager.access import sessions
+
+    path = data_dir / "jwt_secret"
+    winner_key = "w" * 64
+    real_open = os.open
+
+    def racing_open(target, flags, mode=0o777):
+        # The other process creates the file first and writes its key a moment later.
+        path.write_text("", encoding="utf-8")
+        threading.Timer(0.1, lambda: path.write_text(winner_key, encoding="utf-8")).start()
+        return real_open(target, flags, mode)
+
+    monkeypatch.setattr(sessions.os, "open", racing_open)
+    assert auth.get_jwt_secret_key() == winner_key
+    assert list(data_dir.iterdir()) == [path]
+
+
+def test_get_jwt_secret_key_removes_a_partially_written_file(monkeypatch, tmp_path):
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("JWT_SECRET_KEY", "")
+    auth = reload_auth()
+    from another_s3_manager.access import sessions
+
+    def full_disk(_size):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(sessions.secrets, "token_urlsafe", full_disk)
+    with pytest.raises(ValueError, match="could not be created or read"):
+        auth.get_jwt_secret_key()
+    assert not (tmp_path / "jwt_secret").exists()
+
+
+def test_get_jwt_secret_key_fails_closed_when_config_is_unreadable(monkeypatch, tmp_path):
+    """Without DATA_DIR the key lives next to config's data_dir: a broken config must not move it."""
+    monkeypatch.delenv("DATA_DIR", raising=False)
+    monkeypatch.setenv("JWT_SECRET_KEY", "")
+    auth = reload_auth()
+    import another_s3_manager.config as config_module
+    from another_s3_manager import constants
+
+    def broken(force_reload=False):
+        raise config_module.ConfigInvalid("Expecting value: line 1 column 1 (char 0)")
+
+    fallback_used = []
+    monkeypatch.setattr(config_module, "load_config", broken)
+    monkeypatch.setattr(constants, "get_data_dir", lambda: fallback_used.append(True) or tmp_path)
+    with pytest.raises(ValueError, match="config.json could not be read") as caught:
+        auth.get_jwt_secret_key()
+    assert "set DATA_DIR or JWT_SECRET_KEY" in str(caught.value)
+    assert fallback_used == [] and not (tmp_path / "jwt_secret").exists()
 
 
 def test_verify_password_success():

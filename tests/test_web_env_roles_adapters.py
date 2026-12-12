@@ -152,3 +152,101 @@ def test_allow_delete_false_blocks_web_delete(app_client, moto_s3, monkeypatch):
         "message": "Deleting is turned off for role 'envaws'",
     }
     assert moto_s3.get_object(Bucket="env-bucket", Key="keep.txt")["Body"].read() == b"x"
+
+
+def test_post_config_env_role_with_other_secret_answers_422(app_client, monkeypatch):
+    set_env(monkeypatch, LOCAL)
+    _, headers = login(app_client)
+    payload = app_client.get("/api/config", headers=headers).json()
+    payload["roles"][0]["secret_access_key"] = "another-secret-value"
+    response = app_client.post("/api/config", json=payload, headers=headers)
+    assert response.status_code == 422
+    assert "another-secret-value" not in response.text
+
+
+def test_post_config_env_role_as_get_shows_it_is_accepted(app_client, monkeypatch):
+    set_env(monkeypatch, LOCAL)
+    _, headers = login(app_client)
+    payload = app_client.get("/api/config", headers=headers).json()
+    payload["roles"][0]["secret_access_key"] = "***REDACTED***"
+    response = app_client.post("/api/config", json=payload, headers=headers)
+    assert response.status_code == 200, response.text
+
+
+def test_import_refuses_invalid_env_with_exit_1_and_no_traceback(tmp_path):
+    """The real entry point: a refusal is CRITICAL line(s) and exit 1, before uvicorn starts."""
+    import os
+    import subprocess
+    import sys
+
+    env = {key: value for key, value in os.environ.items() if not key.startswith("S3_")}
+    env.update({**LOCAL, "SSE_TYPE": "KMS", "DATA_DIR": str(tmp_path), "JWT_SECRET_KEY": "test-secret-key"})
+    env["S3_FILE_MANAGER_CONFIG"] = str(tmp_path / "config.json")
+    result = subprocess.run(
+        [sys.executable, "-c", "import another_s3_manager.main"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 1, output
+    assert "s3manager environment: SSE_TYPE=KMS" in output
+    assert "Traceback" not in output and SECRET not in output
+
+
+async def test_lifespan_startup_refusal_exits_cleanly(mocker):
+    """A refusal inside startup leaves with its exit code instead of a lifespan traceback (exit 3)."""
+    from another_s3_manager import main
+
+    mocker.patch.object(main, "run_startup_tasks", side_effect=SystemExit(1))
+    exited = mocker.patch.object(main.os, "_exit", side_effect=RuntimeError("exited"))
+    with pytest.raises(RuntimeError, match="exited"):
+        async with main.lifespan(main.app):
+            pass
+    exited.assert_called_once_with(1)
+
+
+def test_startup_refusal_names_force_when_ui_password_blocks_env(monkeypatch, tmp_path, main_log):
+    from another_s3_manager.constants import DEFAULT_ADMIN_PASSWORD, PASSWORD_SET_VIA_UI
+    from tests.test_admin_password_sync import _seed_admin
+
+    main = _fresh_main(monkeypatch, tmp_path)
+    main._run_alembic_upgrade()
+    _seed_admin(DEFAULT_ADMIN_PASSWORD, PASSWORD_SET_VIA_UI)
+    set_env(monkeypatch, LOCAL)
+    monkeypatch.setenv("ADMIN_PASSWORD", "Str0ng-Operator-Pass")
+    monkeypatch.delenv("ADMIN_PASSWORD_FORCE", raising=False)
+    with pytest.raises(SystemExit) as caught:
+        main.run_startup_tasks()
+    assert caught.value.code == 1
+    assert "last set in the web UI" in main_log.text
+    assert 'ADMIN_PASSWORD_FORCE: "1"' in main_log.text
+    assert "Str0ng-Operator-Pass" not in main_log.text
+    # The named mechanism really unblocks the start.
+    monkeypatch.setenv("ADMIN_PASSWORD_FORCE", "1")
+    main.run_startup_tasks()
+
+
+def test_startup_warns_when_default_placeholder_yields(monkeypatch, tmp_path, main_log):
+    main = _fresh_main(monkeypatch, tmp_path)
+    main._run_alembic_upgrade()
+    member(("Default",), username="first")
+    member(("Default", "Other"), username="second")
+    # A fully migrated config whose only role is the untouched first-boot placeholder.
+    current = config.file_config()
+    current["roles"] = [dict(config._DEFAULT_ROLE_PLACEHOLDER)]
+    config.save_config(current)
+    set_env(monkeypatch, {"ACCESS_KEY_ID": "AK", "SECRET_ACCESS_KEY": SECRET})
+    with main_log.at_level(logging.WARNING):
+        main.run_startup_tasks()
+    assert "role Default now uses credentials from the environment; 2 user(s) hold a grant to it" in main_log.text
+    assert SECRET not in main_log.text
+
+
+def test_startup_without_yield_has_no_default_warning(monkeypatch, tmp_path, main_log):
+    main = _fresh_main(monkeypatch, tmp_path)
+    set_env(monkeypatch, LOCAL)
+    with main_log.at_level(logging.WARNING):
+        main.run_startup_tasks()
+    assert "role Default now uses" not in main_log.text

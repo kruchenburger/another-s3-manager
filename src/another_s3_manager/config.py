@@ -155,9 +155,8 @@ def load_config(force_reload: bool = False) -> Dict[str, Any]:
 
 # The untouched first-boot placeholder role: it yields to an environment role of the same name.
 _DEFAULT_ROLE_PLACEHOLDER = {"name": "Default", "type": "default", "description": "Use default AWS credentials"}
-# Not compared when a save payload repeats an environment role (the secret is never sent back,
-# the description is fixed and managed_by_env is response-only).
-_ENV_ROLE_PROJECTION_EXCLUDED = frozenset({"secret_access_key", "description", "managed_by_env"})
+# The secret placeholder a client may send back for a secret it was never shown.
+_REDACTED_SECRET = "***REDACTED***"
 
 
 def env_bootstrap() -> accounts.EnvBootstrap:
@@ -205,6 +204,13 @@ def _with_env_roles(config: Dict[str, Any]) -> Dict[str, Any]:
     return result
 
 
+def default_placeholder_yielded() -> bool:
+    """True when config.json's untouched first-boot `Default` placeholder yields to an environment role."""
+    if "Default" not in env_role_names():
+        return False
+    return any(role == _DEFAULT_ROLE_PLACEHOLDER for role in file_config().get("roles", []) or [])
+
+
 def file_config() -> Dict[str, Any]:
     """The file-only config (no environment roles), freshly reloaded: the export's source."""
     load_config(force_reload=True)
@@ -223,8 +229,20 @@ def role_name_changes(payload_names, old_config: Dict[str, Any]) -> tuple[set, s
     return payload - old - env, old - payload - env
 
 
-def _env_role_projection(role: Dict[str, Any]) -> Dict[str, Any]:
-    return {key: value for key, value in role.items() if key not in _ENV_ROLE_PROJECTION_EXCLUDED}
+def _env_role_unchanged(sent: Dict[str, Any], synthesized: Dict[str, Any]) -> bool:
+    """A repeated environment role must be exactly what GET /api/config showed.
+
+    GET hides the secret and adds managed_by_env: True, so a missing, empty or redacted
+    secret and that marker are accepted; every other field (description included) must match.
+    """
+    sent = dict(sent)
+    if sent.get("managed_by_env") is True:
+        del sent["managed_by_env"]
+    expected = {key: value for key, value in synthesized.items() if key != "secret_access_key"}
+    secret = sent.pop("secret_access_key", None)
+    if secret not in (None, "", _REDACTED_SECRET, synthesized.get("secret_access_key")):
+        return False
+    return sent == expected
 
 
 def _drop_env_roles_from_update(roles: list) -> list:
@@ -236,7 +254,7 @@ def _drop_env_roles_from_update(roles: list) -> list:
         name = role.get("name") if isinstance(role, dict) else None
         if name not in synthesized:
             kept.append(role)
-        elif _env_role_projection(role) != _env_role_projection(synthesized[name]):
+        elif not _env_role_unchanged(role, synthesized[name]):
             raise ValueError(
                 f"Role '{name}' is set by environment variables and can't be changed here. "
                 f"Change {report.source_of(name)} and restart."

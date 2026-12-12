@@ -11,6 +11,7 @@ placeholders are variable names, instance names and enumerated (non-secret) valu
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from urllib.parse import urlsplit
@@ -27,6 +28,27 @@ AWS_DEFAULT_ENDPOINT = "s3.amazonaws.com"
 _VIRTUAL_HOST_SUFFIXES = ("amazonaws.com", "storage.googleapis.com")
 _REFUSED_SSE_TYPES = frozenset({"SSE", "KMS", "SSE-C"})
 _COMPAT_VALUES = frozenset({"auto", "off"})
+
+# Every per-instance setting s3manager v0.13.0 reads (S3_<n>_<suffix>); anything else is a typo.
+_INSTANCE_SUFFIXES = frozenset(
+    {
+        "NAME",
+        "ENDPOINT",
+        "REGION",
+        "ACCESS_KEY_ID",
+        "SECRET_ACCESS_KEY",
+        "USE_IAM",
+        "IAM_ENDPOINT",
+        "USE_SSL",
+        "SKIP_SSL_VERIFICATION",
+        "SIGNATURE_TYPE",
+        "BUCKET_LOOKUP",
+        "PUBLIC_URL",
+        "PRESIGN_URL",
+        "BUCKETS",
+    }
+)
+_INSTANCE_VARIABLE = re.compile(r"S3_([0-9]+)_(.+)")
 
 # Variables whose values are secrets: their values are never passed to a template.
 SECRET_SUFFIXES = ("SECRET_ACCESS_KEY", "SSE_KEY")
@@ -85,6 +107,14 @@ _TEMPLATES = {
     "show_metadata_ignored": "SHOW_METADATA=false is ignored: ASM does not hide object metadata",
     "sse_type_unknown": "SSE_TYPE has an unknown value and is ignored (s3manager treats it as off)",
     "sse_key_ignored": "SSE_KEY is ignored without SSE_TYPE; its value is not logged",
+    "instance_bucket_name_ignored": (
+        "{var} is ignored: s3manager has no per-instance bucket name; BUCKET_NAME (unnumbered) applies to every role"
+    ),
+    "instance_key_unknown": "{var} is ignored: s3manager has no per-instance setting {value}",
+    "instance_not_read": (
+        "{var} is ignored: instance {prefix}* is not read because {prefix}NAME is unset or an earlier "
+        "instance in the S3_1_, S3_2_, ... sequence is missing"
+    ),
     "timeout_ignored": (
         "TIMEOUT is ignored: ASM has no server read/write timeout; S3 calls use a 10 s connect and 30 s read timeout"
     ),
@@ -329,6 +359,21 @@ def _app_options(environ: Mapping[str, str], report: _Report) -> dict:
     return extra
 
 
+def _unread_instance_variables(environ: Mapping[str, str], read_prefixes: set[str], report: _Report) -> None:
+    """Name every set S3_<n>_* variable that no role reads (only the variable name is logged)."""
+    for var in sorted(environ):
+        match = _INSTANCE_VARIABLE.fullmatch(var)
+        if not match or not _get(environ, var):
+            continue
+        prefix, suffix = f"S3_{match.group(1)}_", match.group(2)
+        if suffix == "BUCKET_NAME":
+            report.warn("instance_bucket_name_ignored", var=var)
+        elif suffix not in _INSTANCE_SUFFIXES:
+            report.warn("instance_key_unknown", var=var, value=suffix)
+        elif prefix not in read_prefixes:
+            report.warn("instance_not_read", var=var, prefix=prefix)
+
+
 def parse_s3manager_env(environ: Mapping[str, str]) -> EnvBootstrap:
     """Read an s3manager environment; inactive (and silent) unless spec 1.5 activates it."""
     compat = _get(environ, "S3MANAGER_COMPAT").strip().lower()
@@ -351,6 +396,7 @@ def parse_s3manager_env(environ: Mapping[str, str]) -> EnvBootstrap:
         roles.append(_role(prefix, name, environ, report))
         sources.append(f"{prefix}*" if prefix else "the unnumbered variables (ENDPOINT, ACCESS_KEY_ID, ...)")
 
+    _unread_instance_variables(environ, {prefix for prefix, _ in _instances(environ) if prefix}, report)
     extra = _app_options(environ, report)
     for role in roles:
         role.update(extra)

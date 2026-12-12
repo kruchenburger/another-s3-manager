@@ -46,3 +46,9 @@ def test_other_users_without_admin_will_not_be_seeded(monkeypatch):
     monkeypatch.delenv("ADMIN_PASSWORD", raising=False)
     add_user("ops", DEFAULT_ADMIN_PASSWORD)
     assert access.admin_password_is_default() is False
+
+
+def test_admin_password_set_via_reports_provenance():
+    assert access.admin_password_set_via() is None
+    add_user("admin", DEFAULT_ADMIN_PASSWORD, password_set_via="ui")
+    assert access.admin_password_set_via() == "ui"

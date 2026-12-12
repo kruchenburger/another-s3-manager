@@ -153,6 +153,22 @@ except ValueError as e:
 logger = logging.getLogger(__name__)
 
 
+def refuse_invalid_s3manager_env() -> None:
+    """Stop with one CRITICAL line per refusal when the s3manager environment can't be honoured.
+
+    Runs at import, before uvicorn starts, so a refusal is a plain exit 1 and never a
+    lifespan traceback. Names, booleans and enumerated settings only: never a secret.
+    """
+    report = config_module.env_bootstrap()
+    if report.active and report.errors:
+        for line in report.errors:
+            logger.critical("s3manager environment: %s", line)
+        sys.exit(1)
+
+
+refuse_invalid_s3manager_env()
+
+
 def _run_alembic_upgrade() -> None:
     """Run `alembic upgrade head` programmatically.
 
@@ -223,6 +239,18 @@ def _report_dangling_role_grants() -> None:
         logger.warning("Dangling role grants report failed; continuing startup", exc_info=True)
 
 
+def _warn_default_placeholder_yielded() -> None:
+    """The first-boot `Default` placeholder now resolves to environment credentials: say whom it reaches."""
+    try:
+        if not config_module.default_placeholder_yielded():
+            return
+        holders = users_module.count_grants_by_role().get("Default", 0)
+    except Exception:
+        logger.warning("Default role yield check failed; continuing startup", exc_info=True)
+        return
+    logger.warning("role Default now uses credentials from the environment; %d user(s) hold a grant to it", holders)
+
+
 def _warn_legacy_config_location() -> None:
     """Loudly flag a config still read from the pre-ASM-67 package-dir location."""
     from another_s3_manager import constants
@@ -257,12 +285,9 @@ def run_startup_tasks() -> None:
 
     # s3manager-compatible environment (ASM-62): refusals stop startup before anything is
     # served; names, booleans and enumerated settings only are logged, never a secret.
+    refuse_invalid_s3manager_env()  # already passed at import; repeated for a changed environment
     compat = config_module.env_bootstrap()
     if compat.active:
-        for line in compat.errors:
-            logger.critical("s3manager environment: %s", line)
-        if compat.errors:
-            sys.exit(1)
         for line in compat.warnings:
             logger.warning("s3manager environment: %s", line)
         logger.info(
@@ -293,6 +318,7 @@ def run_startup_tasks() -> None:
         logger.warning("JSON migration failed; DB is still usable", exc_info=True)
 
     _report_dangling_role_grants()
+    _warn_default_placeholder_yielded()
 
     # 3. One-time migration: legacy global config.default_role → per-user records
     try:
@@ -318,11 +344,7 @@ def run_startup_tasks() -> None:
 
     # s3manager had no sign-in, so a swapped deployment must not open with a public default.
     if compat.active and access_service.admin_password_is_default():
-        logger.critical(
-            "s3manager environment: refusing to start while the admin password is the built-in default "
-            "(s3manager had no sign-in; ASM does). Add this line under environment: in your compose file: "
-            'ADMIN_PASSWORD: "<a strong password>"'
-        )
+        logger.critical(_compat_default_admin_refusal())
         sys.exit(1)
 
     if os.getenv("ADMIN_PASSWORD", DEFAULT_ADMIN_PASSWORD) == DEFAULT_ADMIN_PASSWORD:
@@ -331,6 +353,38 @@ def run_startup_tasks() -> None:
             "this app — admin is exempt from auto-ban and there is no application-level rate limit "
             "on /api/login."
         )
+
+
+def _compat_default_admin_refusal() -> str:
+    """The refusal names the one compose line that fixes it, including when ADMIN_PASSWORD isn't applied."""
+    refusal = (
+        "s3manager environment: refusing to start while the admin password is the built-in default "
+        "(s3manager had no sign-in; ASM does). "
+    )
+    env_password = os.getenv("ADMIN_PASSWORD") or DEFAULT_ADMIN_PASSWORD
+    set_via = access_service.admin_password_set_via()
+    if env_password != DEFAULT_ADMIN_PASSWORD and set_via not in (None, "env"):
+        # The sync never overrides a password set outside the environment (provenance rule).
+        where = {"ui": "in the web UI", "cli": "with the reset CLI"}.get(set_via, "outside the environment")
+        return refusal + (
+            f"ADMIN_PASSWORD is set but not applied because the admin password was last set {where}. "
+            'Add this line under environment: in your compose file once: ADMIN_PASSWORD_FORCE: "1", '
+            "restart, then remove it."
+        )
+    return refusal + 'Add this line under environment: in your compose file: ADMIN_PASSWORD: "<a strong password>"'
+
+
+def _exit_cleanly(code) -> None:
+    """Leave the process from inside the lifespan without uvicorn's startup traceback.
+
+    sys.exit() raised in a lifespan is reported by Starlette as a traceback and uvicorn exits
+    with 3; the reason is already logged as CRITICAL, so flush the logs and exit with its code.
+    """
+    for handler in logging.getLogger().handlers:
+        handler.flush()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code if isinstance(code, int) else 1)
 
 
 @asynccontextmanager
@@ -348,7 +402,10 @@ async def lifespan(app_: FastAPI):
     The startup work itself lives in run_startup_tasks() — see its docstring for
     why it is a separate, directly-callable function.
     """
-    run_startup_tasks()
+    try:
+        run_startup_tasks()
+    except SystemExit as stop:
+        _exit_cleanly(stop.code)
     log_cookie_mode()
     oidc_settings = access_service.oidc_startup(load_config(force_reload=True))
     oidc_task = None

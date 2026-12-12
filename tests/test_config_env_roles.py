@@ -121,6 +121,17 @@ def test_merge_update_drops_unchanged_env_role(config, env):
     assert names(result) == ["Files"]
 
 
+@pytest.mark.parametrize("secret", [None, "", "***REDACTED***", SECRET])
+def test_merge_update_accepts_env_role_as_get_shows_it(config, env, secret):
+    write(config, {"roles": [FILE_ROLE]})
+    old = config.load_config(force_reload=True)
+    payload_role = {k: v for k, v in old["roles"][0].items() if k != "secret_access_key"}
+    if secret is not None:
+        payload_role["secret_access_key"] = secret
+    result = config.merge_and_validate_update({"roles": [payload_role, FILE_ROLE]}, old)
+    assert names(result) == ["Files"]
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     [
@@ -128,6 +139,10 @@ def test_merge_update_drops_unchanged_env_role(config, env):
         ("allow_delete", False),
         ("endpoint_url", "http://elsewhere:9000"),
         ("type", "default"),
+        ("secret_access_key", "a-different-secret"),
+        ("description", "Renamed in the UI"),
+        ("managed_by_env", False),
+        ("extra_field", "x"),
     ],
 )
 def test_merge_update_rejects_edited_env_role(config, env, field, value):

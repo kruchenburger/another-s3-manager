@@ -330,6 +330,12 @@ def admin_password_is_default() -> bool:
         return verify_password(DEFAULT_ADMIN_PASSWORD, admin.password_hash)
 
 
+def admin_password_set_via() -> str | None:
+    """How the built-in `admin` password was last set ("env", "ui", "cli", "unknown"); None without one."""
+    with session_scope() as session:
+        return session.execute(select(User.password_set_via).where(User.username == "admin")).scalar_one_or_none()
+
+
 def reset_admin_password(new_password_hash: str) -> str:
     """Break-glass reset of the 'admin' user — used by the reset_admin_password CLI.
 

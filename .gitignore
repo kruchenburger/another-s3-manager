@@ -47,6 +47,10 @@ config.json
 users.json
 bans.json
 
+# Generated JWT signing key (JWT_SECRET_KEY unset) and its legacy temp files
+jwt_secret
+.jwt_secret-*.tmp
+
 # SQLite database (contains password hashes and runtime state)
 *.db
 *.db-wal
