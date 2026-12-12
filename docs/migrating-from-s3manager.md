@@ -33,9 +33,9 @@ volumes:
   asm-data:
 ```
 
-- **`ADMIN_PASSWORD`** is required: ASM refuses to start with the default admin
-  password. If the volume already holds a password set in the UI or CLI, the log
-  asks for `ADMIN_PASSWORD_FORCE: "1"` for one restart.
+- **`ADMIN_PASSWORD`**: with s3manager variables set, ASM refuses to start while
+  the admin password is the built-in default. The log names the line to add,
+  which can be `ADMIN_PASSWORD_FORCE: "1"` for one restart.
 - **The volume** keeps the generated signing key. Without it every sign-in ends
   when the container is recreated. `JWT_SECRET_KEY` is optional and wins when set.
 - **`COOKIE_SECURE: "false"`** is needed only over `http://` on a host other

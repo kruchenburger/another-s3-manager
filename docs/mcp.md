@@ -26,8 +26,8 @@ agent to share a confidential file.
 | Risk                                  | Control                                                                                              |
 | ------------------------------------- | ---------------------------------------------------------------------------------------------------- |
 | Disclosure through a tool result      | Grant only data the agent may receive. Cap `read_file` with `max_read_bytes`.                        |
-| A signed URL leaves the conversation  | Require approval for `presigned_url`. A read-only token can create one, and it bypasses the read cap. |
-| A token leaks                         | Revoke and replace it. Revocation does not cancel signed URLs.                                       |
+| A signed URL leaves the conversation  | Require approval for `presigned_url`. A read-only token can create one, anyone holding it can download, and it bypasses the read cap. |
+| A token leaks                         | Revoke and replace it. Revocation does not cancel signed URLs: review links already shared.                                    |
 | An agent replaces a file              | Keep writes off or use read-only storage credentials. Blocking deletion still allows overwrites.     |
 
 ## If the agent needs writes
@@ -44,6 +44,6 @@ agent to share a confidential file.
 
 Same rules as the web UI. Refused: a leading `/`, a `..` segment, a trailing
 `/` on object tools, the bucket root in `delete_file`. Only `delete_file`
-accepts a trailing `/`, and then deletes that folder recursively. Signed
+treats a trailing `/` as a folder, and then deletes it recursively. Signed
 links use the server's default lifetime unless the agent asks for another,
 7 days at most. Details: [path rules](mcp-setup.md#path-rules).

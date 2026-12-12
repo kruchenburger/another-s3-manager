@@ -16,7 +16,7 @@ per bucket, no AWS credentials on anyone's computer.
 ## What it does
 
 - Browse, preview, upload, [move and rename](folders-and-move.md) files.
-- **Copy URL** gives a temporary download link.
+- **Copy URL** gives a temporary download link. Anyone holding it can use it.
 - [Users and roles](users-roles-permissions.md): a role is one storage
   connection with a bucket list. Sign in locally or with [OIDC](sso.md).
 - [MCP server](mcp.md) for AI agents, with per-user tokens.

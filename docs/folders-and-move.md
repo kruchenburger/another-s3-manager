@@ -30,7 +30,8 @@ Keep other writers away from both locations during a move.
 | After deletion started  | No cleanup. Compare source and destination and resolve the reported failures.                  |
 | After a restart         | Jobs and cleanup records are gone and nothing resumes. Inspect both locations first.           |
 
-- ASM coordinates only its own writes, within one process.
+- ASM coordinates only its own writes, within one process. Other clients can
+  change objects between verification and deletion.
 - On versioned buckets, deletion leaves older versions.
 - Multipart copies above 5 GiB keep content metadata but drop object tags.
 

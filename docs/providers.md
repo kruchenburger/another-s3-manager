@@ -47,6 +47,7 @@ A role in the `roles` array of `config.json`:
   `auto`. `path_style: true` means `path` when `addressing_style` is unset.
 - An empty or omitted `allowed_buckets` allows every bucket the credentials
   can access.
+- Keep `use_ssl` and `verify_ssl` on for an HTTPS endpoint.
 - The config file holds secrets. Protect it and its backups.
 
 ## AWS IAM policy for browsing and downloading

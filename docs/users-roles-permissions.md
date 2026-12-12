@@ -27,7 +27,7 @@ the user work through that connection, within the storage policy.
 | `DISABLE_DELETION=true` (env) or `"disable_deletion": true` (config) | Everyone on the instance            |
 | `"allow_delete": false` on a role                             | Everyone using that role, admins included  |
 
-- The instance setting wins over the role.
+- Either setting is enough to block deletion.
 - `allow_delete` omitted means allowed. Any non-boolean value, even `"true"`,
   means denied.
 - Covered: file and folder deletion, [moves and cleanup](folders-and-move.md),
@@ -44,7 +44,7 @@ the user work through that connection, within the storage policy.
 
 | Action                  | Effect                                                                                   |
 | ----------------------- | ---------------------------------------------------------------------------------------- |
-| Disable the account     | Blocks sign-in and ends web sessions. Enabling restores unrevoked MCP tokens.           |
+| Disable the account     | Blocks sign-in and ends web sessions. Enabling restores unrevoked MCP tokens: revoke them to keep them dead. |
 | Change a local password | Ends web sessions. Signing out only clears the browser cookie.                           |
 | Remove a role grant     | Ends access through that role. Download links already issued work until they expire.     |
 | Delete the account      | An [OIDC](sso.md) login can create it again. Disable it to prevent that.                |
