@@ -120,13 +120,18 @@ async def test_bucket_summary_happy_path_passes_config_defaults(alice_user, tool
 
 @pytest.mark.asyncio
 async def test_bucket_summary_normalizes_path_like_list_files(alice_user, tool_registry):
-    """path '/logs/' → prefix 'logs/' (strip slashes, re-append one trailing)."""
+    """path 'logs/' → prefix 'logs/' (strip slashes, re-append one trailing); a leading '/' is
+    refused like on the web listing (since 1.3.4)."""
     uid, plaintext = alice_user
     with patch("another_s3_manager.s3_client.summarize_bucket_for_role", return_value=dict(_FAKE_SUMMARY)) as helper:
-        await _call(
-            tool_registry, "bucket_summary", _fake_request(plaintext), role="Default", bucket="b", path="/logs/"
-        )
-    assert helper.call_args.args[2] == "logs/"
+        await _call(tool_registry, "bucket_summary", _fake_request(plaintext), role="Default", bucket="b", path="logs/")
+        assert helper.call_args.args[2] == "logs/"
+        with pytest.raises(McpError) as caught:
+            await _call(
+                tool_registry, "bucket_summary", _fake_request(plaintext), role="Default", bucket="b", path="/logs/"
+            )
+    assert caught.value.code == "INVALID_PATH"
+    assert helper.call_count == 1
 
 
 @pytest.mark.asyncio

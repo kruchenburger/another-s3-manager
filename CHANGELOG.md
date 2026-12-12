@@ -7,7 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- MCP tools now apply the same key and folder rules as the web API. `upload_file`,
+  `read_file`, `get_object_metadata`, `presigned_url`, `copy_object`, `delete_file`,
+  `list_files` and `bucket_summary` refuse a leading `/`, a `..` path segment and
+  control characters (`INVALID_PATH`) and keys over 1024 UTF-8 bytes (`KEY_TOO_LONG`);
+  surrounding whitespace and trailing slashes are stripped as on the web.
+  `delete_file` with an empty path now fails with `ROOT_PATH` instead of reaching
+  storage, and `delete_file("/")` is refused instead of deleting keys under `/`.
+- MCP `presigned_url` uses the web's lifetime settings: the `PRESIGNED_URL_*`
+  environment fallback, the 7-day ceiling (a hand-edited larger max no longer
+  produces longer links) and the configured default when `expires_in` is omitted
+  (was always 3600). Out-of-range values are still clamped.
+
 ### Changed
+
+- Web routes refuse `..` only as a whole path segment, so keys such as `a..b.txt`
+  can be uploaded, listed, downloaded, linked and deleted. Web keys over 1024 UTF-8
+  bytes are refused with "Invalid path: key is longer than 1024 bytes".
+- The MCP `upload_file` description now names the `max_file_size` limit it enforces
+  (`FILE_TOO_LARGE`); `presigned_url.expires_in` is optional (server default).
 
 - Internal: S3 key, folder-prefix and search-prefix rules and the upload-size and
   presigned-link lifetime checks now live in one Storage package used by the web API,

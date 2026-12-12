@@ -122,3 +122,19 @@ def test_web_presigned_maps_ttl_out_of_range(app_client, mocker, monkeypatch):
     }
     rule.assert_called_once_with(500, default_ttl=3600, max_ttl=604800, out_of_range="reject")
     factory.assert_not_called()
+
+
+def test_web_download_accepts_dot_pairs_inside_names_and_refuses_long_keys(app_client, moto_s3):
+    _, headers = login(app_client)
+    moto_s3.create_bucket(Bucket="dot-pairs")
+    moto_s3.put_object(Bucket="dot-pairs", Key="dir/a..b.txt", Body=b"x")
+    ok = app_client.get(
+        "/api/buckets/dot-pairs/download", params={"path": "dir/a..b.txt", "role": "Default"}, headers=headers
+    )
+    assert ok.status_code == 200
+    assert ok.content == b"x"
+    long_key = app_client.get(
+        "/api/buckets/dot-pairs/download", params={"path": "x" * 1025, "role": "Default"}, headers=headers
+    )
+    assert long_key.status_code == 400
+    assert long_key.json() == {"detail": "Invalid path: key is longer than 1024 bytes"}

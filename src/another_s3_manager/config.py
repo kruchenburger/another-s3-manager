@@ -17,7 +17,6 @@ from another_s3_manager.constants import (
     CONFIG_FILE,
     DEFAULT_MAX_CLIENT_LOAD,
     DEFAULT_MAX_FILE_SIZE,
-    DEFAULT_PRESIGNED_URL_MAX_TTL,
 )
 
 logger = logging.getLogger(__name__)
@@ -186,14 +185,6 @@ def resolve_max_client_load(config: Dict[str, Any], *, env_fallback: bool = True
             return int(os.getenv("MAX_CLIENT_LOAD", str(DEFAULT_MAX_CLIENT_LOAD)))
         return DEFAULT_MAX_CLIENT_LOAD
     return int(value)
-
-
-def presigned_max_ttl_unclamped(config: Dict[str, Any]) -> int:
-    """MCP presigned_url's max TTL: the raw config value, no env fallback and no ceiling clamp.
-
-    Diverges from resolve_presigned_ttls (spec D5); kept until the owner unifies them.
-    """
-    return int(config.get("presigned_url_max_ttl", DEFAULT_PRESIGNED_URL_MAX_TTL))
 
 
 def resolve_global_read_cap(config: Dict[str, Any]):

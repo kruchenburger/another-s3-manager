@@ -145,8 +145,13 @@ call it and translate its error.
   target, search prefix, exact move/folder keys) and limit checks (`limits.py`: upload
   size, presigned TTL grant and its 60 s floor). Pure: imports no config, Access, S3
   client or framework; callers pass resolved values. `InvalidPath` is a `ValueError`
-  whose text is the adapter's existing message; web uses `mode="strict"`, MCP
-  `mode="lenient"` until the owner unifies them. Limit values are resolved only by
+  whose text is the web route's message. Web routes and MCP tools both use
+  `mode="strict"`: whitespace and trailing `/` stripped; a leading `/`, a `..` path
+  segment (not `..` inside a name), control characters and keys over 1024 UTF-8 bytes
+  refused. MCP maps `InvalidPath` in one table (`INVALID_PATH`, `KEY_TOO_LONG`,
+  `ROOT_PATH`). Move/folder routes keep the exact byte-preserving rules; new names and
+  move destinations still refuse `..` anywhere (`NAME_DOT_DOT`). MCP `presigned_url`
+  uses `resolve_presigned_ttls` like web but clamps instead of rejecting. Limit values are resolved only by
   `config.py` (`resolve_max_file_size`, `resolve_presigned_ttls`,
   `resolve_max_client_load`, `resolve_global_read_cap`, `resolve_move_max_objects`).
   The MCP read cap is `access.effective_read_cap`.

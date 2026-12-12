@@ -108,3 +108,32 @@ def test_storage_object_key_strict_still_blocks_control_chars():
 @pytest.mark.parametrize("raw", ["/a", "a/../b", " a ", "a\x01", "a/"])
 def test_storage_object_key_lenient_is_byte_exact(raw):
     assert storage.object_key(raw, mode="lenient") == raw
+
+
+@pytest.mark.parametrize("raw", ["a..b.txt", "dir..x/file", "..hidden", "notes/v1..v2.md", "a../b"])
+def test_storage_object_key_strict_allows_dot_pairs_inside_names(raw):
+    # ".." is refused only as a whole path segment (owner decision D3, 1.3.4).
+    assert storage.object_key(raw, mode="strict") == raw
+
+
+@pytest.mark.parametrize("raw", ["..", "a/..", "a/../b", "../a", "a/../"])
+def test_storage_object_key_strict_rejects_dot_dot_segment(raw):
+    with pytest.raises(storage.InvalidPath) as caught:
+        storage.object_key(raw, mode="strict")
+    assert caught.value.code == "PATH_TRAVERSAL"
+    assert str(caught.value) == "Invalid path: path traversal not allowed"
+
+
+def test_storage_object_key_strict_key_length_limit():
+    assert storage.object_key("😀" * 256, mode="strict") == "😀" * 256  # exactly 1024 UTF-8 bytes
+    assert storage.object_key("x" * 1024 + "/", mode="strict") == "x" * 1024
+    with pytest.raises(storage.InvalidPath) as caught:
+        storage.object_key("x" * 1025, mode="strict")
+    assert caught.value.code == "KEY_TOO_LONG"
+    assert str(caught.value) == "Invalid path: key is longer than 1024 bytes"
+
+
+def test_storage_object_key_strict_rejects_unencodable_text():
+    with pytest.raises(storage.InvalidPath) as caught:
+        storage.object_key("a\ud800b", mode="strict")
+    assert caught.value.code == "PATH_INVALID_CHARS"

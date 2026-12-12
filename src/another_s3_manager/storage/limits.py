@@ -23,14 +23,14 @@ def grant_presigned_ttl(
 ) -> int:
     """The presigned-link lifetime to grant, in seconds.
 
-    ``reject`` (web): an omitted value gets ``default_ttl``; a value outside
-    ``[PRESIGNED_URL_MIN_TTL, max_ttl]`` raises ``PresignedTtlOutOfRange``.
-    ``clamp`` (MCP, documented in its tool): the value is clamped into that range.
+    An omitted value gets ``default_ttl``. A value outside ``[PRESIGNED_URL_MIN_TTL, max_ttl]``
+    raises ``PresignedTtlOutOfRange`` with ``reject`` (web) or is clamped into that range with
+    ``clamp`` (MCP, documented in its tool).
     """
-    if out_of_range == "clamp":
-        return max(PRESIGNED_URL_MIN_TTL, min(int(requested), max_ttl))
     if requested is None:
         return default_ttl
+    if out_of_range == "clamp":
+        return max(PRESIGNED_URL_MIN_TTL, min(int(requested), max_ttl))
     if requested < PRESIGNED_URL_MIN_TTL or requested > max_ttl:
         raise PresignedTtlOutOfRange(PRESIGNED_URL_MIN_TTL, max_ttl)
     return requested

@@ -2,9 +2,10 @@
 
 Two families live here:
 
-- legacy web rules (``object_key``/``folder_path``/``delete_target`` with ``mode``): ``strict`` is
-  the web rule, ``lenient`` is today's MCP behaviour (keys byte-exact, folders strip ``/`` only).
-  The two modes are a recorded divergence (spec D1/D2/D4), kept until the owner unifies them;
+- object keys and folder paths supplied by callers (``object_key``/``folder_path``/``delete_target``):
+  surrounding whitespace and trailing ``/`` are stripped; a leading ``/``, a ``..`` path segment,
+  control characters and keys over 1024 UTF-8 bytes are refused. Web routes and MCP tools both use
+  ``mode="strict"``; ``lenient`` (byte-exact) remains only as an explicit opt-out;
 - exact rules (``exact_key``, ``new_name``, ``destination_key`` ...) used by moves and folders:
   keys stay byte-exact and are only rejected, never normalized.
 """
@@ -33,8 +34,9 @@ def object_key(raw: str, *, mode: PathMode) -> str:
     path = raw.strip()
 
     # Check for traversal BEFORE stripping slashes so a leading "/" is caught
-    # rather than silently removed.
-    if ".." in path or path.startswith("/"):
+    # rather than silently removed. ".." is refused only as a whole path segment:
+    # "a..b.txt" is an ordinary key name.
+    if path.startswith("/") or ".." in path.split("/"):
         raise InvalidPath("PATH_TRAVERSAL", "Invalid path: path traversal not allowed")
 
     # Strip trailing slashes (a leading "/" was already rejected above).
@@ -44,6 +46,12 @@ def object_key(raw: str, *, mode: PathMode) -> str:
     # S3 keys legitimately contain ":", "#", "?", "&", "=", "+", "%", spaces, unicode, emoji.
     if _CONTROL_CHARS.search(path):
         raise InvalidPath("PATH_INVALID_CHARS", "Invalid path: contains invalid characters")
+    try:
+        length = len(path.encode("utf-8"))
+    except UnicodeError:
+        raise InvalidPath("PATH_INVALID_CHARS", "Invalid path: contains invalid characters") from None
+    if length > _MAX_KEY_BYTES:
+        raise InvalidPath("KEY_TOO_LONG", f"Invalid path: key is longer than {_MAX_KEY_BYTES} bytes")
 
     return path
 
