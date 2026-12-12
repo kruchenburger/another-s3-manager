@@ -648,35 +648,6 @@ def role_encryption_summary(role: Dict[str, Any]) -> Optional[str]:
     return None
 
 
-# Role types whose saves carry a secret access key.
-_SECRET_KEY_ROLE_TYPES = ("credentials", "s3_compatible")
-
-
-def preserve_role_secrets(new_roles: list[dict], old_roles: list[dict]) -> None:
-    """Keep a stored secret that a save sends blank or redacted; a new role must send one.
-
-    The one home of the preserve-on-blank rule for role secrets (`POST /api/config`).
-    A sent secret is trimmed. Raises ValueError with the operator-facing reason; the web
-    route answers 400 with it.
-    """
-    existing = {role.get("name"): role for role in old_roles}
-    for role in new_roles:
-        role_type = role.get("type")
-        if role_type not in _SECRET_KEY_ROLE_TYPES:
-            continue
-        secret = role.get("secret_access_key", "").strip() if role.get("secret_access_key") else ""
-        name = role.get("name")
-        if secret and secret != _REDACTED_SECRET:
-            role["secret_access_key"] = secret
-            continue
-        if name not in existing:
-            raise ValueError(f"secret_access_key is required for new {role_type} role")
-        stored = existing[name].get("secret_access_key", "")
-        if not stored or stored == _REDACTED_SECRET:
-            raise ValueError(f"secret_access_key is required for role '{name}'. Please provide it.")
-        role["secret_access_key"] = stored
-
-
 def is_deletion_disabled(config: Optional[Dict[str, Any]] = None) -> bool:
     """Single deletion gate for the web UI, move jobs and MCP.
 
