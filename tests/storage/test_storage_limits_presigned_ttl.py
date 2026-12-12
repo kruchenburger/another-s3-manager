@@ -25,3 +25,14 @@ def test_storage_presigned_ttl_reject_out_of_range_carries_bounds(requested):
 @pytest.mark.parametrize("requested,expected", [(1, 60), (59, 60), (60, 60), (3600, 3600), (999_999, 3600)])
 def test_storage_presigned_ttl_clamp_floor_and_ceiling(requested, expected):
     assert storage.grant_presigned_ttl(requested, max_ttl=3600, out_of_range="clamp") == expected
+
+
+# I2: an omitted value gets the default clamped into [floor, max] in both modes.
+@pytest.mark.parametrize("mode", ["reject", "clamp"])
+@pytest.mark.parametrize("default_ttl,expected", [(30, 60), (60, 60), (900, 900), (7200, 3600)])
+def test_storage_presigned_ttl_default_clamped_into_range(mode, default_ttl, expected):
+    assert storage.grant_presigned_ttl(None, default_ttl=default_ttl, max_ttl=3600, out_of_range=mode) == expected
+
+
+def test_storage_clamp_presigned_ttl_floor_wins_over_tiny_max():
+    assert storage.clamp_presigned_ttl(10, 30) == 60

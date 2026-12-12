@@ -140,3 +140,53 @@ def test_web_download_accepts_dot_pairs_inside_names_and_refuses_long_keys(app_c
     )
     assert long_key.status_code == 400
     assert long_key.json() == {"detail": "Invalid path: key is longer than 1024 bytes"}
+
+
+# M1: the SPA handler refuses only a whole ".." segment, so a folder deep link such as
+# /r/x/b/y/p/report..dir reloads instead of failing with 400.
+@pytest.fixture
+def spa_dir(tmp_path, monkeypatch):
+    from another_s3_manager import main
+
+    (tmp_path / "index.html").write_text("<html>spa</html>", encoding="utf-8")
+    monkeypatch.setattr(main, "_SPA_DIR", tmp_path)
+    return tmp_path
+
+
+def test_web_spa_deep_link_with_dot_pair_in_name(app_client, spa_dir):
+    response = app_client.get("/r/x/b/y/p/report..dir")
+    assert response.status_code == 200
+    assert response.text == "<html>spa</html>"
+
+
+@pytest.mark.parametrize("full_path", ["r/x/b/y/p/../etc", "../etc", "r/..", "r\\..\\etc"])
+async def test_web_spa_refuses_dot_dot_segments(spa_dir, full_path):
+    from fastapi import HTTPException
+
+    from another_s3_manager import main
+
+    with pytest.raises(HTTPException) as caught:
+        await main.serve_spa(full_path)
+    assert caught.value.status_code == 400
+
+
+# I2: /api/config shows the default the routes actually grant (clamped by Storage into [floor, max]).
+def test_web_config_shows_clamped_presigned_default(app_client, monkeypatch):
+    from another_s3_manager import main
+
+    _, headers = login(app_client)
+    monkeypatch.setattr(main, "resolve_presigned_ttls", lambda config: (30, 3600))
+    response = app_client.get("/api/config", headers=headers)
+    assert response.status_code == 200
+    assert response.json()["presigned_url_default_ttl"] == 60
+    assert response.json()["presigned_url_max_ttl"] == 3600
+
+
+# L1: a trailing "/" followed by whitespace is a single-key delete, never a recursive folder delete.
+@pytest.mark.parametrize("raw,expected", [("a/ ", "a"), ("logs/\n", "logs"), ("dir/", "dir/")])
+def test_web_delete_folder_signal_is_the_last_character(app_client, mocker, raw, expected):
+    _, headers = login(app_client)
+    delete = mocker.patch("another_s3_manager.main.delete_object_for_role", return_value={"message": "ok", "count": 1})
+    response = app_client.delete("/api/buckets/bucket/files", params={"path": raw, "role": "Default"}, headers=headers)
+    assert response.status_code == 200
+    assert delete.call_args.args[2] == expected

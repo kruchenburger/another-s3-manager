@@ -44,7 +44,10 @@ def test_storage_folder_prefix_root_and_nested():
     [
         ("file.txt", "file.txt"),
         ("folder/", "folder/"),
-        ("folder/ ", "folder/"),
+        # The folder signal is the raw value's LAST character (L1): "a/ " or "logs/\n" is a key.
+        ("folder/ ", "folder"),
+        ("logs/\n", "logs"),
+        ("a/\t", "a"),
         ("folder//", "folder/"),
         (" a/b.txt ", "a/b.txt"),
     ],

@@ -1378,8 +1378,8 @@ async def test_delete_file_reports_partial_count(alice_user, tool_registry, code
 
 @pytest.mark.asyncio
 async def test_copy_marker_deletes_only_copied_key(alice_user, tool_registry, moto_s3):
-    # Since 1.3.4 copy_object keys follow the web key rule: the trailing "/" is stripped, so
-    # "folder/" addresses the key "folder", which does not exist. Nothing is copied or deleted.
+    # Since 1.3.4 copy_object refuses a folder key (trailing "/") with INVALID_PATH instead of
+    # stripping it, so a move can never address (and delete) an object named "folder".
     _, plaintext = alice_user
     moto_s3.create_bucket(Bucket="mcp-marker")
     for key in ["folder/", "folder/a", "folder/deep/b"]:
@@ -1396,7 +1396,7 @@ async def test_copy_marker_deletes_only_copied_key(alice_user, tool_registry, mo
             dest_path="copied/",
             delete_source=True,
         )
-    assert caught.value.code == "FILE_NOT_FOUND"
+    assert caught.value.code == "INVALID_PATH"
     assert {o["Key"] for o in moto_s3.list_objects_v2(Bucket="mcp-marker")["Contents"]} == {
         "folder/",
         "folder/a",

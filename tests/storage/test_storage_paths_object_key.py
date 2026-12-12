@@ -137,3 +137,23 @@ def test_storage_object_key_strict_rejects_unencodable_text():
     with pytest.raises(storage.InvalidPath) as caught:
         storage.object_key("a\ud800b", mode="strict")
     assert caught.value.code == "PATH_INVALID_CHARS"
+
+
+# L4: MCP object tools refuse a folder key instead of silently stripping its slash.
+@pytest.mark.parametrize("raw", ["folder/", "a/b/", "folder//", "folder/ ", " x/ "])
+def test_storage_object_key_refuses_folder_key_when_asked(raw):
+    with pytest.raises(storage.InvalidPath) as caught:
+        storage.object_key(raw, mode="strict", allow_folder_key=False)
+    assert caught.value.code == "FOLDER_KEY"
+    assert str(caught.value) == 'Invalid path: a key ending in "/" is a folder, not an object'
+    # The default (web) keeps stripping the slash.
+    assert storage.object_key(raw, mode="strict") == raw.strip().strip("/")
+
+
+def test_storage_object_key_folder_key_check_runs_after_traversal():
+    assert storage.object_key("a..b.txt", mode="strict", allow_folder_key=False) == "a..b.txt"
+    assert storage.object_key("", mode="strict", allow_folder_key=False) == ""
+    for raw in ("/", "/a/", "a/../"):
+        with pytest.raises(storage.InvalidPath) as caught:
+            storage.object_key(raw, mode="strict", allow_folder_key=False)
+        assert caught.value.code == "PATH_TRAVERSAL"
