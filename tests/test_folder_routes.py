@@ -69,7 +69,8 @@ def test_required_role_without_s3(session, monkeypatch, query, status):
     assert response.status_code == status
 
 
-@pytest.mark.parametrize("gate", ["env", "config"])
+# env x config is covered once by tests/access/test_access_deletion_gate.py; the config cell proves the wiring.
+@pytest.mark.parametrize("gate", ["config"])
 def test_deletion_gate_allows_new_folder(session, monkeypatch, gate):
     client, s3, headers = session
     if gate == "env":

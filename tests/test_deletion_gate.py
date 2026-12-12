@@ -12,11 +12,11 @@ from tests.test_main import login
 from tests.test_mcp_tools import _call, _fake_request, alice_user, tool_registry  # noqa: F401
 
 # (env value or None, config flag, deletion disabled?)
+# The env x config matrix lives once in tests/access/test_access_deletion_gate.py; adapter tests here
+# keep only the cases that prove the wiring (config-only blocks, neither/config-only are projected).
 GATE_CASES = [
     pytest.param(None, False, False, id="neither"),
-    pytest.param("true", False, True, id="env-only"),
     pytest.param(None, True, True, id="config-only"),
-    pytest.param("true", True, True, id="both"),
 ]
 BLOCKED_CASES = [case for case in GATE_CASES if case.values[2]]
 
@@ -28,20 +28,6 @@ def _apply(monkeypatch, env, cfg_flag):
         monkeypatch.setenv("DISABLE_DELETION", env)
     cfg = config_mod.load_config(force_reload=True)
     config_mod.save_config({**cfg, "disable_deletion": cfg_flag})
-
-
-@pytest.mark.parametrize("env,cfg_flag,expected", GATE_CASES)
-def test_gate_helper(monkeypatch, env, cfg_flag, expected):
-    if env is None:
-        monkeypatch.delenv("DISABLE_DELETION", raising=False)
-    else:
-        monkeypatch.setenv("DISABLE_DELETION", env)
-    assert config_mod.is_deletion_disabled({"disable_deletion": cfg_flag}) is expected
-
-
-def test_gate_helper_env_is_case_insensitive(monkeypatch):
-    monkeypatch.setenv("DISABLE_DELETION", "TRUE")
-    assert config_mod.is_deletion_disabled({"disable_deletion": False}) is True
 
 
 @pytest.mark.asyncio
