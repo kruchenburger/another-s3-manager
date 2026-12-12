@@ -87,3 +87,38 @@ def test_web_delete_calls_storage_delete_target(app_client, mocker, monkeypatch)
     )
     assert response.status_code == 200
     assert delete.call_args.args[2] == "ruled/dir/"
+
+
+@pytest.mark.parametrize("stage", ["guard", "route"])
+def test_web_upload_maps_upload_too_large(app_client, mocker, monkeypatch, stage):
+    _, headers = login(app_client)
+    factory = _no_s3(mocker)
+    too_large = storage.UploadTooLarge(6, 5)
+    # The body guard checks the declared Content-Length first, the route the true spooled size.
+    rule = Mock(side_effect=[too_large] if stage == "guard" else [None, too_large])
+    monkeypatch.setattr(storage, "check_upload_size", rule)
+    response = _request(app_client, "upload", headers, "f.txt")
+    assert response.status_code == 413
+    assert response.json() == {"detail": "File size exceeds maximum allowed size of 100.0MB"}
+    assert rule.call_args.args[1] == 100 * 1024 * 1024
+    if stage == "route":
+        assert rule.call_args.args[0] == len(b"hello")
+    factory.assert_not_called()
+
+
+def test_web_presigned_maps_ttl_out_of_range(app_client, mocker, monkeypatch):
+    _, headers = login(app_client)
+    factory = _no_s3(mocker)
+    rule = Mock(side_effect=storage.PresignedTtlOutOfRange(60, 120))
+    monkeypatch.setattr(storage, "grant_presigned_ttl", rule)
+    response = app_client.get(
+        "/api/buckets/bucket/presigned",
+        params={"path": "k", "role": "Default", "expires_in": 500},
+        headers=headers,
+    )
+    assert response.status_code == 400
+    assert response.json() == {
+        "detail": {"code": "INVALID_EXPIRES_IN", "message": "expires_in must be between 60 and 120 seconds"}
+    }
+    rule.assert_called_once_with(500, default_ttl=3600, max_ttl=604800, out_of_range="reject")
+    factory.assert_not_called()

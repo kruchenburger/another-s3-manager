@@ -236,6 +236,7 @@ source_modules = [
 ]
 forbidden_modules = [
     "another_s3_manager.storage.errors",
+    "another_s3_manager.storage.limits",
     "another_s3_manager.storage.paths",
 ]
 # Reaching the internals through the package root is the point of the public API.

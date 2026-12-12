@@ -25,7 +25,15 @@ from another_s3_manager.access.passwords import (
     pwd_context,
     verify_password,
 )
-from another_s3_manager.access.policies import deletion_allowed, deletion_disabled, effective_allowed_roles
+from another_s3_manager.access.policies import (
+    DEFAULT_TOKEN_READ_BYTES,
+    MAX_READ_BYTES_CEILING,
+    deletion_allowed,
+    deletion_disabled,
+    effective_allowed_roles,
+    effective_read_cap,
+    read_cap_in_range,
+)
 from another_s3_manager.access.principal import (
     BearerAuthentication,
     Principal,
@@ -140,5 +148,6 @@ __all__ += [
 
 
 __all__ += ["prune_role_grants"]
+__all__ += ["MAX_READ_BYTES_CEILING", "DEFAULT_TOKEN_READ_BYTES", "effective_read_cap", "read_cap_in_range"]
 
 __all__ += ["OidcStart", "OidcCompletion", "CookieOperation", "TX_COOKIE_PREFIX", "transaction_cookie_name"]

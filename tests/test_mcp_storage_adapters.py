@@ -105,3 +105,66 @@ async def test_mcp_listing_calls_storage_folder_rules(
         )
     folder.assert_called_once_with("docs/", mode="lenient")
     assert captured[0][2] == expected
+
+
+@pytest.mark.asyncio
+async def test_mcp_upload_maps_upload_too_large(alice_user, tool_registry, monkeypatch):  # noqa: F811
+    rule = Mock(side_effect=storage.UploadTooLarge(3, 2))
+    monkeypatch.setattr(storage, "check_upload_size", rule)
+    put = Mock()
+    monkeypatch.setattr("another_s3_manager.s3_client.put_object_for_role", put)
+    with pytest.raises(McpError) as caught:
+        await _call(
+            tool_registry,
+            "upload_file",
+            _fake_request(alice_user[1]),
+            role="Default",
+            bucket="b",
+            path="k",
+            content_base64="eHh4",
+        )
+    limit = 100 * 1024 * 1024
+    assert caught.value.code == "FILE_TOO_LARGE"
+    assert caught.value.message == f"Upload of ~3 bytes exceeds the server's max_file_size limit of {limit}"
+    assert caught.value.details == {
+        "estimated_size": 3,
+        "max_file_size": limit,
+        "hint": "Reduce the file size, or ask the operator to raise max_file_size.",
+    }
+    rule.assert_called_once_with(3, limit)
+    put.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_mcp_presigned_uses_clamp_grant(alice_user, tool_registry, monkeypatch):  # noqa: F811
+    rule = Mock(return_value=1234)
+    monkeypatch.setattr(storage, "grant_presigned_ttl", rule)
+    presign = Mock(return_value="https://example.com/x")
+    monkeypatch.setattr("another_s3_manager.s3_client.generate_presigned_url_for_role", presign)
+    result = await _call(
+        tool_registry,
+        "presigned_url",
+        _fake_request(alice_user[1]),
+        role="Default",
+        bucket="b",
+        path="k",
+        expires_in=99,
+    )
+    rule.assert_called_once_with(99, max_ttl=604800, out_of_range="clamp")
+    assert presign.call_args.kwargs["expires_in"] == 1234
+    assert result["expires_in"] == 1234
+
+
+@pytest.mark.asyncio
+async def test_mcp_read_file_calls_access_read_cap(alice_user, tool_registry, monkeypatch):  # noqa: F811
+    from another_s3_manager import access
+
+    cap = Mock(return_value=10)
+    monkeypatch.setattr(access, "effective_read_cap", cap)
+    monkeypatch.setattr("another_s3_manager.s3_client.head_object_for_role", Mock(return_value=11))
+    with pytest.raises(McpError) as caught:
+        await _call(tool_registry, "read_file", _fake_request(alice_user[1]), role="Default", bucket="b", path="k")
+    # The fixture token allows 10 MiB; the default instance cap is the Access ceiling.
+    cap.assert_called_once_with(10_485_760, 10_485_760)
+    assert caught.value.code == "FILE_TOO_LARGE"
+    assert caught.value.details["max_read_bytes"] == 10

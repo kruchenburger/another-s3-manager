@@ -103,7 +103,7 @@ another-s3-manager/
 │   └── another_s3_manager/
 │       ├── __init__.py
 │       ├── access/          # Access context: authentication, repositories and access policies
-│       ├── storage/          # Storage context: path and prefix rules (pure)
+│       ├── storage/          # Storage context: path/prefix rules and upload/TTL checks (pure)
 │       ├── main.py          # FastAPI app, API endpoints
 │       ├── auth.py           # Web auth dependencies and compatibility exports
 │       ├── config.py         # Config management (config.json)
@@ -142,10 +142,14 @@ call it and translate its error.
   raises `AccessDenied(code, message)` (a `PermissionError` subclass), `__init__.py` is the
   public API. Adapters map `AccessDenied.code` to their own answer in one table each.
 - `storage/` — path and prefix rules (`paths.py`: object key, folder prefix, delete
-  target, search prefix, exact move/folder keys). Pure: imports no config, Access, S3
+  target, search prefix, exact move/folder keys) and limit checks (`limits.py`: upload
+  size, presigned TTL grant and its 60 s floor). Pure: imports no config, Access, S3
   client or framework; callers pass resolved values. `InvalidPath` is a `ValueError`
   whose text is the adapter's existing message; web uses `mode="strict"`, MCP
-  `mode="lenient"` until the owner unifies them.
+  `mode="lenient"` until the owner unifies them. Limit values are resolved only by
+  `config.py` (`resolve_max_file_size`, `resolve_presigned_ttls`,
+  `resolve_max_client_load`, `resolve_global_read_cap`, `resolve_move_max_objects`).
+  The MCP read cap is `access.effective_read_cap`.
 - Boundaries are enforced by import-linter (`[tool.importlinter]` in `pyproject.toml`,
   `uv run lint-imports`, also in CI): adapters (`main`, `mcp_server`,
   `reset_admin_password`) do not import each other, `access` imports no adapter, no

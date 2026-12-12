@@ -77,7 +77,6 @@ from another_s3_manager.constants import (
     PASSWORD_SET_VIA_UI,
     PRESIGNED_STS_WARNING_THRESHOLD,
     PRESIGNED_URL_HARD_CEILING,
-    PRESIGNED_URL_MIN_TTL,
     STATIC_DIR,
 )
 from another_s3_manager.errors import (
@@ -486,7 +485,9 @@ async def _upload_body_guard(request: Request, call_next):
         # 3. Bound the declared size (413). The handler re-checks the true
         #    spooled size as defense-in-depth against under-reported values.
         max_file_size = resolve_max_file_size()
-        if declared_size > max_file_size:
+        try:
+            storage.check_upload_size(declared_size, max_file_size)
+        except storage.UploadTooLarge:
             upload_rejected_total.labels(reason="size_limit").inc()
             size_mb = max_file_size / (1024 * 1024)
             return JSONResponse(
@@ -939,11 +940,7 @@ async def get_current_user_info(current_user: Dict[str, Any] = Depends(get_curre
     # multipart POST and show a useful error per file. Without this, the
     # browser uploads up to the limit, the backend rejects with 400, and the
     # user sees a generic toast that doesn't say "this file is N MB, limit is M".
-    max_file_size_from_config = config.get("max_file_size")
-    if max_file_size_from_config is None:
-        max_file_size = int(os.getenv("MAX_FILE_SIZE", str(100 * 1024 * 1024)))
-    else:
-        max_file_size = int(max_file_size_from_config)
+    max_file_size = resolve_max_file_size(config)
     return {
         "username": current_user.get("username"),
         "is_admin": is_admin,
@@ -1116,7 +1113,9 @@ class CreateTokenRequest(BaseModel):
 
     name: str = Field(..., min_length=1, max_length=100)
     is_read_only: bool = True
-    max_read_bytes: int = Field(default=1_048_576, ge=1, le=10_485_760)
+    max_read_bytes: int = Field(
+        default=access_service.DEFAULT_TOKEN_READ_BYTES, ge=1, le=access_service.MAX_READ_BYTES_CEILING
+    )
 
 
 class AdminCreateTokenRequest(CreateTokenRequest):
@@ -1649,19 +1648,9 @@ async def get_config(
     else:
         enable_lazy_loading = bool(enable_lazy_loading)
 
-    # Get max_file_size from config file, fallback to environment variable, then default
-    max_file_size = config.get("max_file_size")
-    if max_file_size is None:
-        max_file_size = int(os.getenv("MAX_FILE_SIZE", str(100 * 1024 * 1024)))
-    else:
-        max_file_size = int(max_file_size)
-
-    # Get max_client_load from config file, fallback to environment variable, then default
-    max_client_load = config.get("max_client_load")
-    if max_client_load is None:
-        max_client_load = int(os.getenv("MAX_CLIENT_LOAD", "10000"))
-    else:
-        max_client_load = int(max_client_load)
+    # Limits resolve config → env → default in config.py, their single home.
+    max_file_size = resolve_max_file_size(config)
+    max_client_load = config_module.resolve_max_client_load(config)
 
     # Resolve presigned URL TTL bounds (config → env → hardcoded defaults).
     presigned_url_default_ttl, presigned_url_max_ttl = resolve_presigned_ttls(config)
@@ -1713,7 +1702,7 @@ async def get_config(
             "mcp_enabled": config.get("mcp_enabled", True),
             "mcp_disable_writes": config.get("mcp_disable_writes", False),
             "mcp_text_extensions": config.get("mcp_text_extensions", []),
-            "mcp_global_max_read_bytes": config.get("mcp_global_max_read_bytes", 10_485_760),
+            "mcp_global_max_read_bytes": config_module.resolve_global_read_cap(config),
             "mcp_summary_max_keys": config.get("mcp_summary_max_keys", 50_000),
             "mcp_summary_prefix_scan_pages": config.get("mcp_summary_prefix_scan_pages", 20),
             "mcp_list_page_size": config.get("mcp_list_page_size", 1000),
@@ -1867,7 +1856,7 @@ async def update_config(
                     config["max_file_size"] = current_config["max_file_size"]
                 else:
                     # Use env var or default if not in config
-                    config["max_file_size"] = int(os.getenv("MAX_FILE_SIZE", str(100 * 1024 * 1024)))
+                    config["max_file_size"] = resolve_max_file_size({})
 
             try:
                 if "move_max_objects" in config:
@@ -1897,7 +1886,7 @@ async def update_config(
                     config["max_client_load"] = current_config["max_client_load"]
                 else:
                     # Use env var or default if not in config
-                    config["max_client_load"] = int(os.getenv("MAX_CLIENT_LOAD", "10000"))
+                    config["max_client_load"] = config_module.resolve_max_client_load({})
 
             # Handle presigned URL TTLs — validate when provided, preserve when omitted.
             _current_for_ttl = old_config
@@ -1908,11 +1897,11 @@ async def update_config(
                         val = int(config[field_name])
                     except (ValueError, TypeError):
                         raise HTTPException(status_code=400, detail=f"{field_name} must be a valid integer")
-                    if val < PRESIGNED_URL_MIN_TTL or val > PRESIGNED_URL_HARD_CEILING:
+                    if val < storage.PRESIGNED_URL_MIN_TTL or val > PRESIGNED_URL_HARD_CEILING:
                         raise HTTPException(
                             status_code=400,
                             detail=(
-                                f"{field_name} must be between {PRESIGNED_URL_MIN_TTL} "
+                                f"{field_name} must be between {storage.PRESIGNED_URL_MIN_TTL} "
                                 f"and {PRESIGNED_URL_HARD_CEILING} seconds"
                             ),
                         )
@@ -1986,7 +1975,7 @@ async def update_config(
             if "mcp_global_max_read_bytes" in config:
                 v = config["mcp_global_max_read_bytes"]
                 # Explicitly reject booleans (bool is a subclass of int in Python)
-                if isinstance(v, bool) or not isinstance(v, int) or v < 1 or v > 10_485_760:
+                if isinstance(v, bool) or not isinstance(v, int) or not access_service.read_cap_in_range(v):
                     raise HTTPException(status_code=422, detail="mcp_global_max_read_bytes must be 1..10485760")
             # MCP big-bucket ergonomics keys (2026-07-12): positive ints within UI
             # bounds. POST rejects garbage; the READ path additionally clamps
@@ -2363,7 +2352,8 @@ async def list_files(
         # listing doesn't stall every other request.
         if client_load:
             cfg = load_config()
-            chunk = max_keys if max_keys is not None else int(cfg.get("max_client_load", 10000))
+            # env_fallback=False: this listing never read MAX_CLIENT_LOAD (spec D6), kept until unified.
+            chunk = max_keys if max_keys is not None else config_module.resolve_max_client_load(cfg, env_fallback=False)
             page = await run_in_threadpool(
                 list_objects_client_load_for_role,
                 role,
@@ -2465,10 +2455,14 @@ async def upload_file(
 
         # Defense-in-depth: the middleware bounded the DECLARED Content-Length,
         # but a client can under-report it. Reject on the true spooled size.
-        if size > max_file_size:
+        try:
+            storage.check_upload_size(size, max_file_size)
+        except storage.UploadTooLarge:
             upload_rejected_total.labels(reason="size_limit").inc()
             size_mb = max_file_size / (1024 * 1024)
-            raise HTTPException(status_code=413, detail=f"File size exceeds maximum allowed size of {size_mb}MB")
+            raise HTTPException(
+                status_code=413, detail=f"File size exceeds maximum allowed size of {size_mb}MB"
+            ) from None
 
         # Check if file extension should have Content-Disposition: inline so it
         # opens in the browser (instead of downloading) when served via CDN /
@@ -2708,18 +2702,18 @@ async def get_presigned_url(
     config = load_config(force_reload=False)
     default_ttl, max_ttl = resolve_presigned_ttls(config)
 
-    if expires_in is None:
-        granted_ttl = default_ttl
-    else:
-        if expires_in < PRESIGNED_URL_MIN_TTL or expires_in > max_ttl:
-            raise HTTPException(
-                status_code=400,
-                detail={
-                    "code": "INVALID_EXPIRES_IN",
-                    "message": (f"expires_in must be between {PRESIGNED_URL_MIN_TTL} and {max_ttl} seconds"),
-                },
-            )
-        granted_ttl = expires_in
+    try:
+        granted_ttl = storage.grant_presigned_ttl(
+            expires_in, default_ttl=default_ttl, max_ttl=max_ttl, out_of_range="reject"
+        )
+    except storage.PresignedTtlOutOfRange as error:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "INVALID_EXPIRES_IN",
+                "message": f"expires_in must be between {error.minimum} and {error.maximum} seconds",
+            },
+        ) from None
 
     try:
         bucket_name = sanitize_bucket_name(bucket_name)

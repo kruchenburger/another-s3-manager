@@ -214,7 +214,7 @@ DEFAULT_MAX_CLIENT_LOAD = 10000
 DEFAULT_PRESIGNED_URL_DEFAULT_TTL = 3600  # 1 hour
 DEFAULT_PRESIGNED_URL_MAX_TTL = 604800  # 7 days
 PRESIGNED_URL_HARD_CEILING = 604800  # 7 days — absolute SigV4 ceiling
-PRESIGNED_URL_MIN_TTL = 60  # reject links shorter than 1 minute
+# The 60 s floor (PRESIGNED_URL_MIN_TTL) is a Storage rule: storage/limits.py.
 # When a request asks for more than this on an STS-backed role, attach a
 # warning that the link may die when the role's session expires.
 PRESIGNED_STS_WARNING_THRESHOLD = 3600  # 1 hour

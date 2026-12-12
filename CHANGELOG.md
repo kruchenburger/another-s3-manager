@@ -9,8 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Internal: S3 key, folder-prefix and search-prefix rules now live in one Storage
-  package used by the web API, the MCP server and move jobs. No change in
+- Internal: S3 key, folder-prefix and search-prefix rules and the upload-size and
+  presigned-link lifetime checks now live in one Storage package used by the web API,
+  the MCP server and move jobs; the MCP read cap moved to Access. No change in
   behaviour, responses or MCP tool schemas.
 
 ## [1.3.3] - 2026-12-10

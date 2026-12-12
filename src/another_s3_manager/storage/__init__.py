@@ -1,10 +1,11 @@
 """Storage context public API: the only import surface outside this package.
 
 Pure rules over values the caller already resolved: the package imports no config, Access,
-S3 client or framework (enforced by import-linter).
+S3 client, constants or framework (enforced by import-linter).
 """
 
-from another_s3_manager.storage.errors import InvalidPath
+from another_s3_manager.storage.errors import InvalidPath, PresignedTtlOutOfRange, UploadTooLarge
+from another_s3_manager.storage.limits import PRESIGNED_URL_MIN_TTL, check_upload_size, grant_presigned_ttl
 from another_s3_manager.storage.paths import (
     PathMode,
     check_folder_path,
@@ -23,13 +24,18 @@ from another_s3_manager.storage.paths import (
 
 __all__ = [
     "InvalidPath",
+    "PRESIGNED_URL_MIN_TTL",
     "PathMode",
+    "PresignedTtlOutOfRange",
+    "UploadTooLarge",
     "check_folder_path",
+    "check_upload_size",
     "delete_target",
     "destination_key",
     "exact_key",
     "folder_path",
     "folder_prefix",
+    "grant_presigned_ttl",
     "is_same_or_descendant",
     "new_folder_path",
     "new_name",
