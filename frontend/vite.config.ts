@@ -7,7 +7,10 @@ import { fileURLToPath, URL } from "node:url";
 // copy this one folder.
 export default defineConfig({
   plugins: [react()],
-  base: "/",
+  // Relative asset URLs: one published bundle works at the root and under any sub-path
+  // (ASM-86). The server injects <base href> into index.html; chunk imports resolve
+  // against import.meta.url. Vite treats "./" as "/" for the dev server.
+  base: "./",
   resolve: {
     alias: {
       "@": fileURLToPath(new URL("./src", import.meta.url)),

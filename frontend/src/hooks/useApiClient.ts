@@ -1,3 +1,4 @@
+import { withBase } from "@/app/basePath";
 import { ApiError } from "@/utils/apiError";
 import { getCsrfToken } from "@/utils/csrf";
 
@@ -21,6 +22,7 @@ const MUTATING: ReadonlySet<Method> = new Set([
 //   - credentials: "include" so the auth cookie rides along
 //   - X-CSRF-Token attached on mutating methods (cookie-jar CSRF defence)
 //   - throws ApiError on non-2xx with the parsed body for upstream handling
+//   - prefixes the base path when ASM is served under one (withBase)
 export async function apiRequest<T = unknown>(
   url: string,
   options: RequestOptions = {},
@@ -37,7 +39,7 @@ export async function apiRequest<T = unknown>(
     if (csrf) headers["X-CSRF-Token"] = csrf;
   }
 
-  const response = await fetch(url, {
+  const response = await fetch(withBase(url), {
     method,
     credentials: "include",
     headers,

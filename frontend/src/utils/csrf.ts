@@ -1,4 +1,6 @@
-const KEY = "csrf_token";
+import { storageKey } from "@/app/basePath";
+
+const KEY = storageKey("csrf_token");
 
 export function getCsrfToken(): string | null {
   return sessionStorage.getItem(KEY);

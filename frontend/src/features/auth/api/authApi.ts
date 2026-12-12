@@ -1,3 +1,4 @@
+import { withBase } from "@/app/basePath";
 import { apiRequest } from "@/hooks/useApiClient";
 import type {
   ChangeMyPasswordPayload,
@@ -6,10 +7,12 @@ import type {
 } from "@/types/api";
 import { safeReturnTo } from "@/features/auth/utils/safeReturnTo";
 
+// return_to stays router-relative: the server stores it as is and the base-path
+// middleware prefixes the redirect back.
 export function oidcStartUrl(returnTo: unknown): string {
-  return (
+  return withBase(
     "/api/auth/oidc/login?" +
-    new URLSearchParams({ return_to: safeReturnTo(returnTo) })
+      new URLSearchParams({ return_to: safeReturnTo(returnTo) }),
   );
 }
 

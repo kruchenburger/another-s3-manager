@@ -1,12 +1,13 @@
 """Web authentication dependencies and compatibility helper exports."""
 
+import hashlib
 import logging
 import secrets
 from typing import Any, Dict, Literal
 
 from fastapi import Depends, HTTPException, Request, status
 
-from another_s3_manager import access, constants
+from another_s3_manager import access, config, constants
 from another_s3_manager.access import (
     check_ban as check_ban,
 )
@@ -114,10 +115,15 @@ def map_web_auth_error(
 # The one home for browser cookie names, paths and attributes. With Secure cookies
 # (the default) both cookies carry the __Host- prefix: Secure, Path=/, no Domain, so a
 # sibling subdomain cannot plant them. COOKIE_SECURE=false (plain HTTP on local or
-# trusted networks) keeps the historical names and paths.
+# trusted networks) keeps the historical names and paths. Under a base path (ASM-86) every
+# name gains a "-<12 hex of sha256(base)>" suffix, so two instances on one host name keep
+# independent sessions while __Host- still forces Path=/; without a base the names are
+# unchanged and existing sessions survive the upgrade.
 _HOST_PREFIX = "__Host-"
 _LEGACY_SESSION_COOKIE = "access_token"
 _OIDC_TX_LEGACY_PATH = "/api/auth/oidc/"
+# transaction_cookie_name keeps at most 8 characters of the state after the prefix.
+_TX_ID_MAX_LENGTH = 8
 _logger = logging.getLogger(__name__)
 
 
@@ -125,8 +131,23 @@ def cookies_secure() -> bool:
     return constants.COOKIE_SECURE
 
 
+def _cookie_suffix() -> str:
+    base = config.base_path()
+    return "-" + hashlib.sha256(base.encode("utf-8")).hexdigest()[:12] if base else ""
+
+
+def cookie_name(base_name: str) -> str:
+    """The browser cookie name for `base_name`: unchanged at the root, suffixed under a base path."""
+    return base_name + _cookie_suffix()
+
+
+def _oidc_tx_path() -> str:
+    """The COOKIE_SECURE=false transaction cookie path as the browser sees it (base included)."""
+    return config.base_path() + _OIDC_TX_LEGACY_PATH
+
+
 def session_cookie_name() -> str:
-    return _HOST_PREFIX + _LEGACY_SESSION_COOKIE if cookies_secure() else _LEGACY_SESSION_COOKIE
+    return cookie_name(_HOST_PREFIX + _LEGACY_SESSION_COOKIE if cookies_secure() else _LEGACY_SESSION_COOKIE)
 
 
 def session_cookie(request: Request) -> str | None:
@@ -136,7 +157,7 @@ def session_cookie(request: Request) -> str | None:
 
 def _delete_legacy_session_cookie(response) -> None:
     if cookies_secure():
-        response.delete_cookie(_LEGACY_SESSION_COOKIE, path="/")
+        response.delete_cookie(cookie_name(_LEGACY_SESSION_COOKIE), path="/")
 
 
 def set_session_cookie(response, token: str, max_age: int) -> None:
@@ -160,22 +181,27 @@ def clear_session_cookie(response) -> None:
 
 
 def oidc_transaction_cookies(request: Request) -> Dict[str, str]:
-    """Transaction cookies under Access's names; cookies of the other mode are ignored."""
-    prefix = _HOST_PREFIX if cookies_secure() else ""
-    return {
-        name[len(prefix) :]: value
-        for name, value in request.cookies.items()
-        if name.startswith(prefix + access.TX_COOKIE_PREFIX)
-    }
+    """Transaction cookies under Access's names; cookies of the other mode or another base path are ignored."""
+    prefix = (_HOST_PREFIX if cookies_secure() else "") + access.TX_COOKIE_PREFIX
+    suffix = _cookie_suffix()
+    cookies = {}
+    for name, value in request.cookies.items():
+        if not name.startswith(prefix) or not name.endswith(suffix):
+            continue
+        tx_id = name[len(prefix) : len(name) - len(suffix)]
+        # A longer id is another instance's suffixed name (only reachable without a base).
+        if len(tx_id) <= _TX_ID_MAX_LENGTH:
+            cookies[access.TX_COOKIE_PREFIX + tx_id] = value
+    return cookies
 
 
 def apply_oidc_cookie_operations(response, operations) -> None:
     secure = cookies_secure()
-    prefix, path = (_HOST_PREFIX, "/") if secure else ("", _OIDC_TX_LEGACY_PATH)
+    prefix, path = (_HOST_PREFIX, "/") if secure else ("", _oidc_tx_path())
     for operation in operations:
         if operation.max_age:
             response.set_cookie(
-                prefix + operation.name,
+                cookie_name(prefix + operation.name),
                 operation.value,
                 max_age=operation.max_age,
                 httponly=True,
@@ -184,7 +210,9 @@ def apply_oidc_cookie_operations(response, operations) -> None:
                 path=path,
             )
         else:
-            response.delete_cookie(prefix + operation.name, path=path, httponly=True, secure=secure, samesite="lax")
+            response.delete_cookie(
+                cookie_name(prefix + operation.name), path=path, httponly=True, secure=secure, samesite="lax"
+            )
 
 
 def log_cookie_mode() -> None:

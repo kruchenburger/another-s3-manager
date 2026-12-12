@@ -111,6 +111,7 @@ forbidden_modules = [
     "another_s3_manager.mcp_server",
     "another_s3_manager.reset_admin_password",
     "another_s3_manager.auth",
+    "another_s3_manager.web_base",
     "another_s3_manager.s3_client",
     "another_s3_manager.move_jobs",
     "another_s3_manager.move_reservations",
@@ -156,6 +157,7 @@ source_modules = [
     "another_s3_manager.s3_client",
     "another_s3_manager.storage",
     "another_s3_manager.utils",
+    "another_s3_manager.web_base",
 ]
 forbidden_modules = [
     "another_s3_manager.access.errors",
@@ -204,6 +206,7 @@ forbidden_modules = [
     "another_s3_manager.mcp_server",
     "another_s3_manager.reset_admin_password",
     "another_s3_manager.auth",
+    "another_s3_manager.web_base",
     "another_s3_manager.access",
     "another_s3_manager.config",
     "another_s3_manager.constants",
@@ -246,6 +249,7 @@ source_modules = [
     "another_s3_manager.s3_client",
     "another_s3_manager.users",
     "another_s3_manager.utils",
+    "another_s3_manager.web_base",
 ]
 forbidden_modules = [
     "another_s3_manager.storage.encryption",
@@ -266,6 +270,7 @@ forbidden_modules = [
     "another_s3_manager.mcp_server",
     "another_s3_manager.reset_admin_password",
     "another_s3_manager.auth",
+    "another_s3_manager.web_base",
     "another_s3_manager.access",
     "another_s3_manager.config",
     "another_s3_manager.storage",
@@ -308,6 +313,7 @@ source_modules = [
     "another_s3_manager.storage",
     "another_s3_manager.users",
     "another_s3_manager.utils",
+    "another_s3_manager.web_base",
 ]
 forbidden_modules = ["another_s3_manager.accounts.s3manager_env"]
 # Reaching the internals through the package root is the point of the public API.

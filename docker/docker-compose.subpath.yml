@@ -1,0 +1,94 @@
+# Sub-path smoke (ASM-86): two ASM instances behind one nginx on http://127.0.0.1:8081.
+#
+#   http://127.0.0.1:8081/teamx/  nginx STRIPS the prefix (s3manager's README block);
+#                                 asm-x keeps an s3manager environment with ROOT_URL=teamx.
+#   http://127.0.0.1:8081/teamy/  nginx KEEPS the prefix; asm-y uses BASE_PATH=/teamy and no
+#                                 s3manager variables (add a role in Admin -> Roles:
+#                                 S3-compatible, endpoint http://minio:9000, keys smokeadmin /
+#                                 Sm0ke-Secret-9f2c, path addressing).
+#
+# Both instances share one host name, so signing in to both at once in one browser checks
+# the per-base cookie names. Run with an image built by CI from the PR (never `latest`
+# for this check: it predates ASM-86):
+#
+#   SMOKE_ADMIN_PASSWORD=... APP_IMAGE=<image> \
+#     docker compose -f docker/docker-compose.subpath.yml up -d
+#
+# Refusal check: `BASE_PATH=/api` on asm-y must exit 1 with a CRITICAL line naming BASE_PATH.
+# Offline check (starts nothing):
+#   SMOKE_ADMIN_PASSWORD=x docker compose -f docker/docker-compose.subpath.yml config --quiet
+
+name: asm-subpath
+
+services:
+  minio:
+    # Same pinned image and healthcheck as docker/docker-compose.minio.yml.
+    image: cgr.dev/chainguard/minio@sha256:0dab2f9fee1c1139ae8753b5e35bb4461af2a276cfe0923a2504c75a6170bc64
+    environment:
+      MINIO_ROOT_USER: smokeadmin
+      MINIO_ROOT_PASSWORD: "Sm0ke-Secret-9f2c"
+    command: server /data
+    healthcheck:
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/9000"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  minio-seed:
+    image: cgr.dev/chainguard/minio-client@sha256:3c8a8e5c1d88e308f689bd2706984c0095477cd44dcfc5772a5c617074721eaf
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint:
+      - /bin/sh
+      - -euc
+      - |
+        mc alias set local http://minio:9000 smokeadmin "Sm0ke-Secret-9f2c"
+        mc mb --ignore-existing local/smoke
+        echo a | mc pipe local/smoke/a.txt
+        echo b | mc pipe local/smoke/dir/b.txt
+
+  asm-x:
+    image: ${APP_IMAGE:?set APP_IMAGE to a CI-built image of this branch}
+    depends_on:
+      minio-seed:
+        condition: service_completed_successfully
+    environment:
+      # s3manager environment, as in its README's one-instance-per-team example.
+      S3_1_NAME: local
+      S3_1_ENDPOINT: minio:9000
+      S3_1_ACCESS_KEY_ID: smokeadmin
+      S3_1_SECRET_ACCESS_KEY: "Sm0ke-Secret-9f2c"
+      S3_1_USE_SSL: "false"
+      ROOT_URL: teamx
+      ADMIN_PASSWORD: "${SMOKE_ADMIN_PASSWORD:?set SMOKE_ADMIN_PASSWORD}"
+      COOKIE_SECURE: "false"
+    volumes:
+      - asm-x-data:/app/data
+
+  asm-y:
+    image: ${APP_IMAGE:?set APP_IMAGE to a CI-built image of this branch}
+    depends_on:
+      minio-seed:
+        condition: service_completed_successfully
+    environment:
+      BASE_PATH: /teamy
+      ADMIN_PASSWORD: "${SMOKE_ADMIN_PASSWORD:?set SMOKE_ADMIN_PASSWORD}"
+      COOKIE_SECURE: "false"
+    volumes:
+      - asm-y-data:/app/data
+
+  nginx:
+    # Pinned tag (docker.md: never :latest).
+    image: nginx:1.27.5-alpine
+    depends_on:
+      - asm-x
+      - asm-y
+    ports:
+      - "127.0.0.1:8081:80"
+    volumes:
+      - ./subpath/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+
+volumes:
+  asm-x-data:
+  asm-y-data:

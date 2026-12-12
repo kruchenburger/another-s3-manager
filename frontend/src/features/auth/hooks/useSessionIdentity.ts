@@ -1,4 +1,5 @@
 import { useEffect, useSyncExternalStore } from "react";
+import { storageKey } from "@/app/basePath";
 import { QueryClient, useQueryClient } from "@tanstack/react-query";
 import { fetchMe } from "@/features/auth/api/authApi";
 import { ApiError } from "@/utils/apiError";
@@ -6,7 +7,8 @@ import { clearCsrfToken, getCsrfToken, setCsrfToken } from "@/utils/csrf";
 import type { MeResponse } from "@/types/api";
 
 const key = ["auth", "me"] as const;
-const signalKey = "asm-auth-changed";
+const signalKey = storageKey("asm-auth-changed");
+const identityKey = storageKey("asm-session-identity");
 type Listener = () => void;
 const coordinators = new WeakMap<QueryClient, SessionIdentity>();
 
@@ -103,9 +105,9 @@ export class SessionIdentity {
     this.identity = me.session_identity;
     if (
       me.session_identity &&
-      sessionStorage.getItem("asm-session-identity") !== me.session_identity
+      sessionStorage.getItem(identityKey) !== me.session_identity
     ) {
-      sessionStorage.setItem("asm-session-identity", me.session_identity);
+      sessionStorage.setItem(identityKey, me.session_identity);
       try {
         localStorage.setItem(signalKey, String(Date.now()) + Math.random());
       } catch {

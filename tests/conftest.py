@@ -107,6 +107,8 @@ def isolated_environment(monkeypatch, tmp_path):
 
     discovery._discovery = None
     monkeypatch.delenv("ADMIN_PASSWORD_FORCE", raising=False)
+    # Sub-path hosting (ASM-86): a runner's BASE_PATH must never move every route.
+    monkeypatch.delenv("BASE_PATH", raising=False)
     monkeypatch.delenv("AWS_ACCESS_KEY_ID", raising=False)
     monkeypatch.delenv("AWS_SECRET_ACCESS_KEY", raising=False)
     # s3manager compatibility (ASM-62): a runner's environment must never activate it.

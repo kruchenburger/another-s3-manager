@@ -17,6 +17,7 @@ import { getJob } from "@/features/files/api/filesApi";
 import type { MoveItem, MoveJob } from "@/types/api";
 import { ApiError, getErrorCode } from "@/utils/apiError";
 import { showToast } from "@/utils/toast";
+import { storageKey } from "@/app/basePath";
 import { MoveJobsPanel } from "@/components/FileBrowser/MoveProgress";
 
 export interface MoveRecord {
@@ -37,18 +38,19 @@ interface JobsContext {
   dismiss: (id: string) => void;
 }
 const Context = createContext<JobsContext | null>(null);
+// Namespaced per instance (storageKey) so two ASM instances on one host keep separate trays.
 const jobsPrefix = (username: string) =>
-  `as3m:move-jobs:v2:${encodeURIComponent(username)}:`;
+  `${storageKey("as3m:move-jobs:v2")}:${encodeURIComponent(username)}:`;
 export const jobsStorageKey = (username: string, id?: string) =>
   id === undefined
-    ? `as3m:move-jobs:v1:${encodeURIComponent(username)}`
+    ? `${storageKey("as3m:move-jobs:v1")}:${encodeURIComponent(username)}`
     : `${jobsPrefix(username)}${encodeURIComponent(id)}`;
 const dismissedPrefix = (username: string) =>
-  `as3m:move-dismissed:v1:${encodeURIComponent(username)}:`;
+  `${storageKey("as3m:move-dismissed:v1")}:${encodeURIComponent(username)}:`;
 const dismissedKey = (username: string, id: string) =>
   `${dismissedPrefix(username)}${encodeURIComponent(id)}`;
 const admissionPrefix = (username: string) =>
-  `as3m:move-dismiss-admission:v1:${encodeURIComponent(username)}:`;
+  `${storageKey("as3m:move-dismiss-admission:v1")}:${encodeURIComponent(username)}:`;
 const DISMISSAL_TTL = 60 * 60 * 1000;
 const MAX_DISMISSALS = 200;
 function validTimestamp(timestamp: number, now: number): boolean {

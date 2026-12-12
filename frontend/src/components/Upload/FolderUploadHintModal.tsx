@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
 import { Button, Checkbox, Group, Modal, Stack, Text, ThemeIcon } from "@mantine/core";
 import { MousePointerClick, Sparkles } from "lucide-react";
+import { storageKey } from "@/app/basePath";
 
-const STORAGE_KEY = "upload:hintDismissed";
+const STORAGE_KEY = storageKey("upload:hintDismissed");
 
 /** Returns true when the user previously checked "don't show again". Reading is
  *  defensive — localStorage can be disabled (private mode, embedded WebViews),

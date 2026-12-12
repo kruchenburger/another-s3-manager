@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Alert, Anchor, Center, Loader, Stack } from "@mantine/core";
 import { AlertTriangle } from "lucide-react";
+import { withBase } from "@/app/basePath";
 import { ApiError, getErrorMessage } from "@/utils/apiError";
 
 interface PdfPreviewProps {
@@ -20,7 +21,7 @@ export function PdfPreview({ url }: PdfPreviewProps) {
     setState({ status: "loading" });
     // <iframe onError> is unreliable cross-origin (blank page, no React event).
     // Pre-flight with HEAD so we can render a real Alert on permission/network errors.
-    fetch(url, { method: "HEAD", credentials: "include" })
+    fetch(withBase(url), { method: "HEAD", credentials: "include" })
       .then(async (r) => {
         if (cancelled) return;
         if (!r.ok) {

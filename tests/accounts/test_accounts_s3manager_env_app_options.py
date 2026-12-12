@@ -137,11 +137,13 @@ def test_sse_key_alone_warns_without_value():
     assert report.warnings == ("SSE_KEY is ignored without SSE_TYPE; its value is not logged",)
 
 
-def test_root_url_refused():
-    assert parse(ROOT_URL="teamx").errors == (
-        "ROOT_URL: ASM must be served at the root of its host name; use a separate host name instead of a "
-        "path prefix and remove ROOT_URL",
-    )
+def test_root_url_passed_through_raw_without_diagnostics():
+    # The parser only carries ROOT_URL; config.resolve_base_path validates and maps it (ASM-86).
+    report = parse(ROOT_URL=" teamx/ ")
+    assert report.errors == () and report.warnings == ()
+    assert report.root_url == " teamx/ "
+    assert len(report.roles) == 2
+    assert parse().root_url == ""
 
 
 def test_public_url_template_with_oidc_issuer_refused():

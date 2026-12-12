@@ -128,8 +128,8 @@ def test_oidc_origin_secret_precedence_and_secure_cookie_validation(monkeypatch,
     assert access.oidc_settings({}).local_login == "all"
     monkeypatch.delenv("OIDC_CLIENT_SECRET_FILE")
     assert client_secret() == "env-canary"
+    # A path is allowed since ASM-86 (sub-path hosting); the startup adapter matches it to the base.
     for public in (
-        "https://asm.example/path",
         "https://u@asm.example",
         "https://asm.example?q=1",
         "https://asm.example#f",

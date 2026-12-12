@@ -14,6 +14,7 @@ import { useDisclosure } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
 import { ChevronDown, ChevronRight, Copy } from "lucide-react";
 import { useState } from "react";
+import { BASE_PATH } from "@/app/basePath";
 
 interface TokenPlaintextModalProps {
   opened: boolean;
@@ -26,16 +27,16 @@ export function TokenPlaintextModal({ opened, onClose, plaintext, noteForAdmin }
   const [snippetOpen, snippet] = useDisclosure(false);
   const [copied, setCopied] = useState(false);
 
-  // Note: url ends with a trailing slash (`/mcp/`) — Starlette's Mount route
-  // 307-redirects /mcp -> /mcp/ and not all MCP clients follow that redirect
-  // cleanly. Always advertise the canonical path. type: "http" is the
+  // Note: url ends with a trailing slash (`/mcp/`), the mount's canonical path
+  // (the server also answers a bare /mcp), under the base path when ASM is
+  // served under one. type: "http" is the
   // Streamable HTTP transport hint required by VS Code and other clients.
   const mcpSnippet = JSON.stringify(
     {
       mcpServers: {
         "another-s3-manager": {
           type: "http",
-          url: `${typeof window !== "undefined" ? window.location.origin : ""}/mcp/`,
+          url: `${typeof window !== "undefined" ? window.location.origin : ""}${BASE_PATH}/mcp/`,
           headers: { Authorization: `Bearer ${plaintext}` },
         },
       },

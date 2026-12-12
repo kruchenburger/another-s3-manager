@@ -1,3 +1,4 @@
+import { withBase } from "@/app/basePath";
 import { apiRequest } from "@/hooks/useApiClient";
 import { ApiError } from "@/utils/apiError";
 import { getCsrfToken } from "@/utils/csrf";
@@ -136,7 +137,11 @@ export function uploadFile(
     body.append("role", role);
 
     const xhr = new XMLHttpRequest();
-    xhr.open("POST", `/api/buckets/${encodeURIComponent(bucket)}/upload`, true);
+    xhr.open(
+      "POST",
+      withBase(`/api/buckets/${encodeURIComponent(bucket)}/upload`),
+      true,
+    );
     xhr.withCredentials = true;
     const csrf = getCsrfToken();
     if (csrf) xhr.setRequestHeader("X-CSRF-Token", csrf);
@@ -243,7 +248,9 @@ export function buildDownloadUrl(
 ): string {
   // Browser-triggered download via <a href> — relies on cookie auth (same-origin GET).
   const params = new URLSearchParams({ role, path });
-  return `/api/buckets/${encodeURIComponent(bucket)}/download?${params}`;
+  return withBase(
+    `/api/buckets/${encodeURIComponent(bucket)}/download?${params}`,
+  );
 }
 
 export interface PresignedUrlResponse {

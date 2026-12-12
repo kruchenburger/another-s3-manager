@@ -14,6 +14,8 @@ from urllib.parse import unquote
 
 from pythonjsonlogger.json import JsonFormatter
 
+from another_s3_manager.web_base import internal_path
+
 _VALID_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 
 _QUIET_LOGGERS = ("boto3", "botocore", "urllib3", "s3transfer")
@@ -196,9 +198,10 @@ class _AccessLogPathFilter(logging.Filter):
     Records whose args don't match uvicorn's shape are always kept.
     """
 
-    def __init__(self, exclude_paths: set[str]) -> None:
+    def __init__(self, exclude_paths: set[str], base_path: str = "") -> None:
         super().__init__()
         self._exclude = exclude_paths
+        self._base = base_path
 
     def filter(self, record: logging.LogRecord) -> bool:
         args = record.args
@@ -212,16 +215,22 @@ class _AccessLogPathFilter(logging.Filter):
         if status >= 400:
             return True
         path = str(full_path).split("?", 1)[0]
-        return path not in self._exclude
+        if path in self._exclude:
+            return False
+        # Under a base path the access log keeps the path as received: /teamx/health is
+        # the same noise as /health (the proxy may or may not have stripped the base).
+        stripped = internal_path(path, self._base)
+        return stripped is None or stripped not in self._exclude
 
 
-def install_access_log_filter() -> None:
+def install_access_log_filter(base_path: str = "") -> None:
     """Attach the access-log path filter to uvicorn's `uvicorn.access` logger.
 
     Reads `ACCESS_LOG_EXCLUDE_PATHS` (comma-separated; default
     `/,/health,/metrics`). An empty value disables filtering entirely. Idempotent
     — repeat calls (e.g. test-driven restarts) replace, never stack, the filter.
     Call this at startup, after uvicorn has configured its access logger.
+    `base_path` (validated, from config.resolve_base_path) is also stripped before matching.
     """
     raw = os.getenv("ACCESS_LOG_EXCLUDE_PATHS", _DEFAULT_ACCESS_LOG_EXCLUDE)
     exclude = {p.strip() for p in raw.split(",") if p.strip()}
@@ -231,6 +240,6 @@ def install_access_log_filter() -> None:
         f for f in access_logger.filters if not isinstance(f, (_AccessLogPathFilter, _AuthRedactionFilter))
     ]
     if exclude:
-        access_logger.addFilter(_AccessLogPathFilter(exclude))
+        access_logger.addFilter(_AccessLogPathFilter(exclude, base_path))
 
     access_logger.addFilter(_AuthRedactionFilter())

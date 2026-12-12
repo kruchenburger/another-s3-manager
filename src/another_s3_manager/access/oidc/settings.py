@@ -107,6 +107,19 @@ class OidcSettings:
     def redirect_uri(self):
         return self.public_url + "/api/auth/oidc/callback"
 
+    @property
+    def public_path(self):
+        """The path part of PUBLIC_URL ("" for a bare origin); the startup adapter matches it to the base path."""
+        return urlsplit(self.public_url).path
+
+
+def public_url(value, *, allow_http=False):
+    """PUBLIC_URL normalized: an origin plus an optional path, no query or fragment, no trailing "/"."""
+    origin(value, allow_http=allow_http)
+    if urlsplit(value).query or "?" in value:
+        raise ValueError("PUBLIC_URL cannot contain a query")
+    return value.rstrip("/")
+
 
 def object_field(parent, key):
     value = parent.get(key, {})
@@ -191,7 +204,7 @@ def oidc_settings(config):
         origin(issuer, allow_http=allow_http)
         if urlsplit(issuer).query or "?" in issuer:
             raise ValueError("Issuer cannot contain a query")
-        origin(public, allow_http=allow_http, origin_only=True)
+        public = public_url(public, allow_http=allow_http)
         if urlsplit(public).scheme.lower() == "https" and not secure:
             raise ValueError("HTTPS OIDC requires secure cookies")
     elif local == "off":

@@ -37,6 +37,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   error texts: S3 error messages lose the role's key ID and any KMS ARN before they reach
   an HTTP answer, an MCP error or a log line. The Roles form can switch a stored key ID back
   to the bucket's default key.
+- Serving under a path prefix: `BASE_PATH=/teamx` (or s3manager's `ROOT_URL=teamx`)
+  serves the web UI, API, `/mcp`, `/health`, `/metrics` and the OIDC callback under
+  `/teamx`, whether or not the reverse proxy strips the prefix. One image works under
+  any prefix; open ASM through the proxy.
 
 ### Changed
 
@@ -49,6 +53,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Temporary links are refused for SSE-C roles (409 `PRESIGN_UNAVAILABLE`, MCP error of the
   same code): a link can't carry the customer key. Copy URL is disabled with the reason in
   the UI; download, preview and grid thumbnails go through ASM.
+- `ROOT_URL` no longer stops startup: while s3manager compatibility is active it sets
+  the path prefix. An invalid prefix, or `BASE_PATH` and `ROOT_URL` that disagree, stop
+  startup naming the variable.
+- `PUBLIC_URL` may include the path prefix, and must when one is set and SSO is on
+  (register `https://host/teamx/api/auth/oidc/callback` at the IdP).
+- With a path prefix, cookie names gain a suffix so two instances on one host name keep
+  separate sessions; without one, cookie names are unchanged.
 
 ## [1.4.0] - 2026-12-12
 
