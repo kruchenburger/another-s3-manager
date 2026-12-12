@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- A role's `allowed_buckets` must be a JSON list of bucket names (or `null`/`[]` for every
+  bucket). A string such as `"prod-data"` used to match any bucket whose name is a substring
+  of it; now it is refused with HTTP 422 on save, and a `config.json` with one returns 503
+  until fixed. Names are trimmed and lowercased; duplicates and invalid names are refused.
+
 ## [1.4.1] - 2026-12-13
 
 ### Added
