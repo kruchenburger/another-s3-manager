@@ -51,42 +51,89 @@ def set_env(monkeypatch, values):
         monkeypatch.setenv(key, value)
 
 
-def test_resolves_key_from_allowlisted_variable(config, monkeypatch):
-    monkeypatch.setenv("ASM_SSE_KEY_TEAM_A", KEY)
-    enc = config.resolve_role_encryption(compat_role(sse_type="SSE-C", sse_customer_key_env="ASM_SSE_KEY_TEAM_A"))
+def test_resolves_key_from_the_role_variable(config, monkeypatch):
+    monkeypatch.setenv("ASM_SSE_KEY_MINIO", KEY)
+    enc = config.resolve_role_encryption(compat_role(sse_type="SSE-C", sse_customer_key_env="ASM_SSE_KEY_MINIO"))
     assert enc == storage.Encryption(mode="SSE-C", customer_key=KEY.encode())
 
 
 @pytest.mark.parametrize(
-    ("name", "accepted"),
+    ("name", "variable"),
     [
-        ("SSE_KEY", True),
-        ("ASM_SSE_KEY_TEAM_A", True),
-        ("JWT_SECRET_KEY", False),
-        ("OIDC_CLIENT_SECRET", False),
-        ("asm_sse_key_team_a", False),
-        ("ASM_SSE_KEY_", False),
-        ("ASM_SSE_KEY_A-B", False),
-        ("SSE_KEY_EXTRA", False),
+        ("minio", "ASM_SSE_KEY_MINIO"),
+        ("team-a", "ASM_SSE_KEY_TEAM_A"),
+        ("Prod R2.eu", "ASM_SSE_KEY_PROD_R2_EU"),
+        ("Default", "ASM_SSE_KEY_DEFAULT"),
+        ("ключ", "ASM_SSE_KEY_____"),
     ],
 )
-def test_variable_name_allowlist(config, monkeypatch, name, accepted):
-    monkeypatch.setenv(name, KEY)
-    role = compat_role(sse_type="SSE-C", sse_customer_key_env=name)
-    if accepted:
-        assert config.resolve_role_encryption(role).mode == "SSE-C"
-        return
+def test_sse_key_env_is_derived_from_the_role_name(config, name, variable):
+    assert config.sse_key_env_for(name) == variable
+
+
+@pytest.mark.parametrize(
+    "variable",
+    ["SSE_KEY", "ASM_SSE_KEY_OTHER", "JWT_SECRET_KEY", "OIDC_CLIENT_SECRET", "asm_sse_key_minio", "ASM_SSE_KEY_"],
+)
+def test_file_role_may_name_only_its_own_variable(config, monkeypatch, variable):
+    monkeypatch.setenv(variable, KEY)
+    role = compat_role(sse_type="SSE-C", sse_customer_key_env=variable)
     with pytest.raises(storage.InvalidEncryption) as caught:
-        config.resolve_role_encryption(role)
-    assert str(caught.value) == "sse_customer_key_env: must be SSE_KEY or ASM_SSE_KEY_<NAME> (A-Z, 0-9 and _)"
+        config.resolve_role_encryption(role, from_env=False)
+    assert str(caught.value) == (
+        "sse_customer_key_env: must be ASM_SSE_KEY_MINIO: a role reads its SSE-C key only from the variable named after it"
+    )
     assert KEY not in str(caught.value)
 
 
-def test_missing_variable_is_config_invalid_naming_it(config):
-    write(config, [compat_role(sse_type="SSE-C", sse_customer_key_env="ASM_SSE_KEY_GONE")])
+def test_env_role_reads_only_sse_key(config, monkeypatch):
+    monkeypatch.setenv("ASM_SSE_KEY_LOCAL", KEY)
+    role = compat_role(name="local", sse_type="SSE-C", sse_customer_key_env="ASM_SSE_KEY_LOCAL")
+    with pytest.raises(storage.InvalidEncryption) as caught:
+        config.resolve_role_encryption(role, from_env=True)
+    assert "must be SSE_KEY" in str(caught.value)
+
+
+@pytest.mark.parametrize("variable", ["SSE_KEY", "ASM_SSE_KEY_OTHER"])
+def test_post_file_role_naming_a_foreign_key_variable_422(app_client, config, monkeypatch, variable):
+    """An admin who controls a role's endpoint can't make ASM send the operator's or another role's key there."""
+    monkeypatch.setenv(variable, KEY)
+    _, headers = login(app_client)
+    payload = config.file_config()
+    payload["roles"].append(compat_role(sse_type="SSE-C", sse_customer_key_env=variable))
+    response = app_client.post("/api/config", json=payload, headers=headers)
+    assert response.status_code == 422
+    assert response.json()["detail"] == (
+        "role 'minio': sse_customer_key_env: must be ASM_SSE_KEY_MINIO: "
+        "a role reads its SSE-C key only from the variable named after it"
+    )
+    assert KEY not in response.text
+    assert "minio" not in config.CONFIG_FILE.read_text(encoding="utf-8")
+
+
+def test_post_file_role_with_its_own_variable_saves(app_client, config, monkeypatch):
+    monkeypatch.setenv("ASM_SSE_KEY_MINIO", KEY)
+    _, headers = login(app_client)
+    payload = config.file_config()
+    payload["roles"].append(compat_role(sse_type="SSE-C", sse_customer_key_env="ASM_SSE_KEY_MINIO"))
+    response = app_client.post("/api/config", json=payload, headers=headers)
+    assert response.status_code == 200, response.text
+    assert KEY not in config.CONFIG_FILE.read_text(encoding="utf-8")
+
+
+def test_file_role_naming_sse_key_is_config_invalid(config, monkeypatch):
+    monkeypatch.setenv("SSE_KEY", KEY)
+    write(config, [compat_role(sse_type="SSE-C", sse_customer_key_env="SSE_KEY")])
     with pytest.raises(config.ConfigInvalid) as caught:
         config.load_config(force_reload=True)
-    assert str(caught.value) == ("role 'minio': ASM_SSE_KEY_GONE: is not set; it must hold the 32-byte SSE-C key")
+    assert "must be ASM_SSE_KEY_MINIO" in str(caught.value)
+
+
+def test_missing_variable_is_config_invalid_naming_it(config):
+    write(config, [compat_role(sse_type="SSE-C", sse_customer_key_env="ASM_SSE_KEY_MINIO")])
+    with pytest.raises(config.ConfigInvalid) as caught:
+        config.load_config(force_reload=True)
+    assert str(caught.value) == ("role 'minio': ASM_SSE_KEY_MINIO: is not set; it must hold the 32-byte SSE-C key")
 
 
 @pytest.mark.parametrize(
@@ -95,13 +142,13 @@ def test_missing_variable_is_config_invalid_naming_it(config):
         ({"sse_type": "AES256"}, "sse_type: must be SSE-S3, SSE-KMS or SSE-C"),
         ({"sse_type": "SSE-S3", "sse_kms_key_id": KMS_ID}, "sse_kms_key_id: is allowed only with sse_type SSE-KMS"),
         (
-            {"sse_type": "SSE-C", "sse_customer_key_env": "SSE_KEY", "endpoint_url": "http://minio:9000"},
+            {"sse_type": "SSE-C", "sse_customer_key_env": "ASM_SSE_KEY_MINIO", "endpoint_url": "http://minio:9000"},
             "endpoint: SSE-C sends the key with every request; use an HTTPS endpoint",
         ),
     ],
 )
 def test_invalid_file_role_is_config_invalid(config, monkeypatch, fields, reason):
-    monkeypatch.setenv("SSE_KEY", KEY)
+    monkeypatch.setenv("ASM_SSE_KEY_MINIO", KEY)
     write(config, [compat_role(**fields)])
     with pytest.raises(config.ConfigInvalid) as caught:
         config.load_config(force_reload=True)
@@ -110,14 +157,14 @@ def test_invalid_file_role_is_config_invalid(config, monkeypatch, fields, reason
 
 
 def test_post_invalid_role_422(app_client, config, monkeypatch):
-    monkeypatch.setenv("ASM_SSE_KEY_SHORT", "k" * 31)
+    monkeypatch.setenv("ASM_SSE_KEY_MINIO", "k" * 31)
     _, headers = login(app_client)
     payload = config.file_config()
-    payload["roles"].append(compat_role(sse_type="SSE-C", sse_customer_key_env="ASM_SSE_KEY_SHORT"))
+    payload["roles"].append(compat_role(sse_type="SSE-C", sse_customer_key_env="ASM_SSE_KEY_MINIO"))
     response = app_client.post("/api/config", json=payload, headers=headers)
     assert response.status_code == 422
     assert response.json()["detail"] == (
-        "role 'minio': ASM_SSE_KEY_SHORT: the SSE-C key must be exactly 32 bytes (the value's UTF-8 bytes, not base64)"
+        "role 'minio': ASM_SSE_KEY_MINIO: the SSE-C key must be exactly 32 bytes (the value's UTF-8 bytes, not base64)"
     )
     assert "minio" not in config.CONFIG_FILE.read_text(encoding="utf-8")
 
@@ -145,6 +192,8 @@ def test_env_sse_c_valid_key_publishes_role_without_the_key(config, monkeypatch)
     (role,) = report.roles
     assert role["sse_type"] == "SSE-C" and role["sse_customer_key_env"] == "SSE_KEY"
     assert KEY not in json.dumps(role)
+    # The S3 client resolves without from_env: the env role's name selects SSE_KEY.
+    assert config.resolve_role_encryption(role).customer_key == KEY.encode()
 
 
 def _saved_role(config, name="minio"):

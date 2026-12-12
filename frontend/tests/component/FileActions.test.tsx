@@ -41,3 +41,22 @@ describe("FileActions delete enable/disable", () => {
     );
   });
 });
+
+describe("FileActions temporary links", () => {
+  const reason =
+    "Temporary links aren't available for role 'r': its objects are encrypted with a customer key (SSE-C).";
+
+  it("Copy URL is enabled by default", () => {
+    renderActions();
+    expect(screen.getByRole("button", { name: "Copy URL" })).not.toBeDisabled();
+  });
+
+  it("Copy URL renders disabled with the reason for an SSE-C role", () => {
+    renderActions({ presignUnavailableReason: reason, onCopyUrlWithTtl: vi.fn() });
+    const button = screen.getByRole("button", { name: "Copy URL" });
+    expect(button).toBeDisabled();
+    expect(button).toHaveAttribute("data-disabled-reason", reason);
+    // Download stays available: it goes through ASM with the role's key.
+    expect(screen.getByRole("button", { name: "Download" })).not.toBeDisabled();
+  });
+});

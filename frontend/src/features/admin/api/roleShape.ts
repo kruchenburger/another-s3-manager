@@ -5,6 +5,30 @@ export function roleAllowsDelete(role: { allow_delete?: unknown }): boolean {
 }
 
 /**
+ * Encryption fields for every role type, keeping only what the chosen mode uses.
+ * `sse_type` is always sent (null = off) so a save can turn encryption off; a
+ * blank KMS key ID is left out, and the server keeps the stored one.
+ */
+function encryptionFields(role: AppRole): Partial<AppRole> {
+  const mode = role.sse_type ?? null;
+  const fields: Partial<AppRole> = { sse_type: mode };
+  const kmsKeyId = role.sse_kms_key_id?.trim();
+  if (mode === "SSE-KMS" && kmsKeyId) fields.sse_kms_key_id = kmsKeyId;
+  if (mode === "SSE-C") fields.sse_customer_key_env = sseKeyEnvFor(role.name);
+  return fields;
+}
+
+/**
+ * The environment variable a config.json role reads its SSE-C key from:
+ * ASM_SSE_KEY_ + the role name upper-cased, every character outside A-Z/0-9 → "_".
+ * Mirrors config.sse_key_env_for (the server refuses any other variable), so the
+ * form shows it read-only instead of letting an admin name someone else's key.
+ */
+export function sseKeyEnvFor(roleName: string): string {
+  return `ASM_SSE_KEY_${roleName.toUpperCase().replace(/[^A-Z0-9]/g, "_")}`;
+}
+
+/**
  * Build a clean role with only the fields applicable to its current `type`.
  *
  * Why: the wizard keeps all credential fields in one form even when the user
@@ -21,6 +45,7 @@ export function stripIrrelevantFields(role: AppRole): AppRole {
     description: role.description,
     allowed_buckets: role.allowed_buckets,
     allow_delete: role.allow_delete,
+    ...encryptionFields(role),
   };
   switch (role.type) {
     case "default":

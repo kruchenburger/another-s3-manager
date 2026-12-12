@@ -22,8 +22,8 @@ def write_role(fields):
 
 @pytest.mark.asyncio
 async def test_presigned_url_sse_c_error_code(alice_user, tool_registry, monkeypatch):  # noqa: F811
-    monkeypatch.setenv("ASM_SSE_KEY_MCP", KEY)
-    write_role({"sse_type": "SSE-C", "sse_customer_key_env": "ASM_SSE_KEY_MCP"})
+    monkeypatch.setenv("ASM_SSE_KEY_DEFAULT", KEY)
+    write_role({"sse_type": "SSE-C", "sse_customer_key_env": "ASM_SSE_KEY_DEFAULT"})
     with pytest.raises(McpError) as caught:
         await _call(
             tool_registry, "presigned_url", _fake_request(alice_user[1]), role="Default", bucket="enc-bucket", path="k"

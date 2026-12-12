@@ -238,6 +238,11 @@ export function RolesPage() {
                         no delete
                       </Badge>
                     )}
+                    {r.sse_type && (
+                      <Badge ml="xs" variant="light" color="gray">
+                        {r.sse_type}
+                      </Badge>
+                    )}
                     {r.managed_by_env && (
                       // Click-to-open like FieldLabelWithHelp: a Tooltip can't hold a link.
                       <Popover width={280} position="top" withArrow shadow="md">

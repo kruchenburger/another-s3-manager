@@ -38,7 +38,7 @@ WRITE = {
 ROLE_FIELDS = {
     "SSE-S3": {"sse_type": "SSE-S3"},
     "SSE-KMS": {"sse_type": "SSE-KMS", "sse_kms_key_id": KMS_ID},
-    "SSE-C": {"sse_type": "SSE-C", "sse_customer_key_env": "ASM_SSE_KEY_TEST"},
+    "SSE-C": {"sse_type": "SSE-C", "sse_customer_key_env": "ASM_SSE_KEY_DEFAULT"},
 }
 
 
@@ -75,7 +75,7 @@ def user():
 
 
 def _encrypted(moto_s3, monkeypatch, mode):
-    monkeypatch.setenv("ASM_SSE_KEY_TEST", KEY)
+    monkeypatch.setenv("ASM_SSE_KEY_DEFAULT", KEY)
     write_role(ROLE_FIELDS[mode] if mode else {})
     moto_s3.create_bucket(Bucket=BUCKET)
     capture = Capture()

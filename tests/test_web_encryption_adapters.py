@@ -18,7 +18,7 @@ def write_roles(*roles):
     config.CONFIG_FILE.write_text(json.dumps({"roles": list(roles)}), encoding="utf-8")
 
 
-SSE_C_ROLE = {"name": "Default", "type": "default", "sse_type": "SSE-C", "sse_customer_key_env": "ASM_SSE_KEY_WEB"}
+SSE_C_ROLE = {"name": "Default", "type": "default", "sse_type": "SSE-C", "sse_customer_key_env": "ASM_SSE_KEY_DEFAULT"}
 KMS_ROLE = {
     "name": "kms",
     "type": "s3_compatible",
@@ -41,7 +41,7 @@ def main_log(caplog, monkeypatch):
 
 
 def test_presigned_sse_c_answers_409_presign_unavailable(app_client, monkeypatch):
-    monkeypatch.setenv("ASM_SSE_KEY_WEB", KEY)
+    monkeypatch.setenv("ASM_SSE_KEY_DEFAULT", KEY)
     write_roles(SSE_C_ROLE)
     _, headers = login(app_client)
     response = app_client.get("/api/buckets/enc-bucket/presigned?path=a.txt&role=Default&op=get", headers=headers)
@@ -54,7 +54,7 @@ def test_presigned_sse_c_answers_409_presign_unavailable(app_client, monkeypatch
 
 
 def test_me_role_permissions_has_presign(app_client, monkeypatch):
-    monkeypatch.setenv("ASM_SSE_KEY_WEB", KEY)
+    monkeypatch.setenv("ASM_SSE_KEY_DEFAULT", KEY)
     write_roles(SSE_C_ROLE, KMS_ROLE, {"name": "plain", "type": "default"})
     login(app_client)
     permissions = app_client.get("/api/me").json()["role_permissions"]
@@ -66,7 +66,7 @@ def test_me_role_permissions_has_presign(app_client, monkeypatch):
 
 
 def test_get_config_hides_kms_key_id_and_sets_flag(app_client, monkeypatch):
-    monkeypatch.setenv("ASM_SSE_KEY_WEB", KEY)
+    monkeypatch.setenv("ASM_SSE_KEY_DEFAULT", KEY)
     write_roles(SSE_C_ROLE, KMS_ROLE, {"name": "kms-default", "type": "default", "sse_type": "SSE-KMS"})
     _, headers = login(app_client)
     body = app_client.get("/api/config", headers=headers).json()
@@ -74,25 +74,25 @@ def test_get_config_hides_kms_key_id_and_sets_flag(app_client, monkeypatch):
     assert "sse_kms_key_id" not in roles["kms"] and roles["kms"]["sse_kms_key_id_set"] is True
     assert roles["kms"]["sse_type"] == "SSE-KMS"
     assert "sse_kms_key_id_set" not in roles["kms-default"]
-    assert roles["Default"]["sse_customer_key_env"] == "ASM_SSE_KEY_WEB"
+    assert roles["Default"]["sse_customer_key_env"] == "ASM_SSE_KEY_DEFAULT"
     assert KMS_ID not in json.dumps(body) and KEY not in json.dumps(body)
 
 
 def test_export_keeps_file_role_kms_key_id_and_has_no_customer_key(app_client, monkeypatch):
-    monkeypatch.setenv("ASM_SSE_KEY_WEB", KEY)
+    monkeypatch.setenv("ASM_SSE_KEY_DEFAULT", KEY)
     write_roles(SSE_C_ROLE, KMS_ROLE)
     _, headers = login(app_client)
     response = app_client.get("/api/config/export", headers=headers)
     assert response.status_code == 200
     roles = {role["name"]: role for role in response.json()["roles"]}
     assert roles["kms"]["sse_kms_key_id"] == KMS_ID  # owner decision Q3: the file backup keeps it
-    assert roles["Default"]["sse_customer_key_env"] == "ASM_SSE_KEY_WEB"
+    assert roles["Default"]["sse_customer_key_env"] == "ASM_SSE_KEY_DEFAULT"
     assert KEY not in response.text
 
 
 def test_startup_logs_encryption_without_values(monkeypatch, tmp_path, main_log):
     main = _fresh_main(monkeypatch, tmp_path)
-    monkeypatch.setenv("ASM_SSE_KEY_WEB", KEY)
+    monkeypatch.setenv("ASM_SSE_KEY_DEFAULT", KEY)
     write_roles(SSE_C_ROLE, KMS_ROLE, {"name": "s3", "type": "default", "sse_type": "SSE-S3"})
     for key, value in {
         "S3_1_NAME": "envkms",
@@ -106,7 +106,7 @@ def test_startup_logs_encryption_without_values(monkeypatch, tmp_path, main_log)
     lines = [r.getMessage() for r in main_log.records if "server-side encryption" in r.getMessage()]
     assert lines == [
         "role envkms: server-side encryption SSE-KMS (default key)",
-        "role Default: server-side encryption SSE-C (key from ASM_SSE_KEY_WEB)",
+        "role Default: server-side encryption SSE-C (key from ASM_SSE_KEY_DEFAULT)",
         "role kms: server-side encryption SSE-KMS (key ID set)",
         "role s3: server-side encryption SSE-S3",
     ]

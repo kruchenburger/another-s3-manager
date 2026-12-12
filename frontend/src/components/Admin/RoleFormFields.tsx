@@ -16,9 +16,16 @@ import {
 } from "@mantine/core";
 import { Info } from "lucide-react";
 import type { UseFormReturnType } from "@mantine/form";
-import { roleAllowsDelete } from "@/features/admin/api/roleShape";
+import { roleAllowsDelete, sseKeyEnvFor } from "@/features/admin/api/roleShape";
 import type { AppRole } from "@/types/api";
 import { RoleTypePicker, OPTIONS as ROLE_TYPE_OPTIONS } from "./RoleTypePicker";
+
+const ENCRYPTION_OPTIONS = [
+  { value: "off", label: "Off" },
+  { value: "SSE-S3", label: "SSE-S3 (S3-managed keys)" },
+  { value: "SSE-KMS", label: "SSE-KMS (AWS KMS)" },
+  { value: "SSE-C", label: "SSE-C (customer key)" },
+];
 
 // Public AWS regions (commercial partition only — gov-cloud / cn aren't worth
 // the extra entries; users can still type those in by hand because Autocomplete
@@ -264,6 +271,40 @@ export function RoleFormFields({ form, disabled, invalidDeletePermission, mode, 
             </>
           )}
 
+          <Select
+            label="Encryption"
+            description="Server-side encryption for uploads, copies, moves and new folders."
+            data={ENCRYPTION_OPTIONS}
+            allowDeselect={false}
+            disabled={disabled}
+            value={form.values.sse_type ?? "off"}
+            onChange={(value) =>
+              form.setFieldValue(
+                "sse_type",
+                !value || value === "off" ? null : (value as AppRole["sse_type"]),
+              )
+            }
+          />
+          {form.values.sse_type === "SSE-KMS" && (
+            <TextInput
+              label="KMS key ID (optional)"
+              placeholder={
+                mode === "edit" && form.values.sse_kms_key_id_set
+                  ? "Leave empty to keep the current key ID"
+                  : "Leave empty for the bucket's default key"
+              }
+              disabled={disabled}
+              {...form.getInputProps("sse_kms_key_id")}
+            />
+          )}
+          {form.values.sse_type === "SSE-C" && (
+            <TextInput
+              label="Key variable"
+              description="Set this environment variable to exactly 32 bytes. Temporary links are off for this role."
+              readOnly
+              value={sseKeyEnvFor(form.values.name)}
+            />
+          )}
           <Switch
             label="Allow deleting files"
             description="Turn off to block deleting through ASM for everyone using this role, admins included. Uploading over an existing file is still possible."

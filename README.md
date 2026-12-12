@@ -47,6 +47,7 @@ For a `docker compose` setup see [`docker-compose.example.yml`](docker-compose.e
 - **Bulk operations** — multi-select with bulk delete and bulk link copying
 - **File preview** — images, video, PDF and text inline (text extensions are admin-configurable)
 - **Share links** — presigned URLs with a configurable lifetime, per-link override up to 7 days
+- **Encryption per role** — SSE-S3, SSE-KMS or SSE-C on everything ASM writes; SSE-C keys come from environment variables, never from the config file
 - **Server-side search** — prefix search inside folders too large to load client-side
 - **User management** — users are granted roles, and each role can be limited to a list of buckets; configurable password policy, forced first-login password change
 - **MCP server** — AI agents (Claude Desktop, Cursor) browse the same storage with the token owner's roles and buckets

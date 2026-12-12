@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Server-side encryption per role: SSE-S3, SSE-KMS (optionally with a KMS key ID) or
+  SSE-C, for uploads, copies, moves and new folders, from the web UI and MCP. Set it in
+  Admin → Roles or in `config.json` (`sse_type`, `sse_kms_key_id`, `sse_customer_key_env`).
+  The s3manager variables map onto the environment roles: `SSE_TYPE=SSE` is SSE-S3,
+  `KMS` is SSE-KMS with `SSE_KEY` as the key ID, `SSE-C` uses `SSE_KEY` as the 32-byte key.
+- An SSE-C key never lives in `config.json`: a file role reads it from the environment
+  variable `ASM_SSE_KEY_<ROLE NAME>` (upper-cased, other characters become `_`); renaming
+  the role changes the variable. `SSE_KEY` is for the s3manager environment roles only,
+  so an admin can't point a role at an endpoint they control and have ASM send it
+  someone else's key. The KMS key ID stays in the export but never appears in
+  `GET /api/config` or the logs.
+
+### Changed
+
+- `SSE_TYPE` no longer stops startup; it maps onto the environment roles as above.
+  Startup still refuses an SSE-C key that is not exactly 32 bytes, a missing key
+  variable, and SSE-C over plain HTTP (the key travels with every request).
+- Temporary links are refused for SSE-C roles (409 `PRESIGN_UNAVAILABLE`, MCP error of the
+  same code): a link can't carry the customer key. Copy URL is disabled with the reason in
+  the UI; download, preview and grid thumbnails go through ASM.
+
 ## [1.4.0] - 2026-12-12
 
 ### Added

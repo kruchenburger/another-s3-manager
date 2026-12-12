@@ -177,7 +177,7 @@ def env_bootstrap() -> accounts.EnvBootstrap:
     errors: list[str] = []
     for role, source in zip(report.roles, report.sources):
         try:
-            resolve_role_encryption(role)
+            resolve_role_encryption(role, from_env=True)
         except storage.InvalidEncryption as error:
             where = source if error.field == "endpoint" else _ENV_SSE_VARIABLES.get(error.field, error.field)
             line = f"{where}: {error.reason}"
@@ -414,23 +414,37 @@ def _preserve_kms_key_id(role: dict, old: Optional[dict]) -> None:
 # back as missing, empty or redacted, and preserved on blank. The one list for all three.
 ROLE_SECRET_FIELDS = ("secret_access_key", "sse_kms_key_id")
 
-# The variables a role may name for its SSE-C key. Anything else (OIDC_CLIENT_SECRET,
-# JWT_SECRET_KEY, ...) is refused: ASM would send that value to the role's endpoint.
-_SSE_KEY_ENV = re.compile(r"SSE_KEY|ASM_SSE_KEY_[A-Z0-9_]{1,64}")
+
+def sse_key_env_for(role_name: Any) -> str:
+    """The one variable a config.json role may read its SSE-C key from: ASM_SSE_KEY_<ROLE>.
+
+    <ROLE> is the role name upper-cased with every character outside A-Z and 0-9 turned
+    into `_` (`team-a` -> `ASM_SSE_KEY_TEAM_A`). Binding the variable to the role's own name
+    means an admin who controls a role's endpoint can't point it at another role's key,
+    the s3manager `SSE_KEY` or any other secret: ASM would send that value to the endpoint.
+    Renaming a role changes its variable. `SSE_KEY` belongs to the environment roles only.
+    """
+    return "ASM_SSE_KEY_" + re.sub(r"[^A-Z0-9]", "_", str(role_name).upper())
 
 
-def resolve_role_encryption(role: Dict[str, Any]) -> storage.Encryption:
+def resolve_role_encryption(role: Dict[str, Any], *, from_env: Optional[bool] = None) -> storage.Encryption:
     """A role's server-side encryption, with its SSE-C key read from the variable it names.
 
-    The only environment read for SSE. Raises storage.InvalidEncryption (a ValueError) naming
-    the field or variable, never a value.
+    The only environment read for SSE. An environment (s3manager) role reads `SSE_KEY`; a
+    config.json role reads only `sse_key_env_for(name)`. `from_env=None` decides by the role
+    name (a file role can never share a name with an environment role). Raises
+    storage.InvalidEncryption (a ValueError) naming the field or variable, never a value.
     """
     key_env = role.get("sse_customer_key_env")
     customer_key = None
     if role.get("sse_type") == "SSE-C" and key_env is not None:
-        if not isinstance(key_env, str) or not _SSE_KEY_ENV.fullmatch(key_env):
+        if from_env is None:
+            from_env = role.get("name") in env_role_names()
+        expected = "SSE_KEY" if from_env else sse_key_env_for(role.get("name"))
+        if key_env != expected:
             raise storage.InvalidEncryption(
-                "sse_customer_key_env", "must be SSE_KEY or ASM_SSE_KEY_<NAME> (A-Z, 0-9 and _)"
+                "sse_customer_key_env",
+                f"must be {expected}: a role reads its SSE-C key only from the variable named after it",
             )
         value = os.environ.get(key_env, "")
         if not value:
@@ -441,12 +455,15 @@ def resolve_role_encryption(role: Dict[str, Any]) -> storage.Encryption:
 
 
 def check_roles_encryption(roles: list) -> None:
-    """Refuse the first role whose encryption settings are invalid (ValueError naming the role)."""
+    """Refuse the first config.json role whose encryption settings are invalid (ValueError naming the role).
+
+    Callers pass file roles only (load and save), so `SSE_KEY` is refused here.
+    """
     for role in roles or []:
         if not isinstance(role, dict):
             continue
         try:
-            resolve_role_encryption(role)
+            resolve_role_encryption(role, from_env=False)
         except storage.InvalidEncryption as error:
             raise ValueError(f"role '{role.get('name')}': {error}") from None
 

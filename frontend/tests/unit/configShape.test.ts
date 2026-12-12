@@ -35,3 +35,17 @@ describe("toWritableConfig", () => {
     expect(writable).not.toHaveProperty("data_dir");
   });
 });
+
+describe("toWritableConfig encryption", () => {
+  it("drops the response-only sse_kms_key_id_set marker", () => {
+    const withMarker = {
+      ...config,
+      roles: [
+        { name: "Kms", type: "default", sse_type: "SSE-KMS", sse_kms_key_id_set: true },
+      ],
+    } as unknown as AppConfig;
+    const [role] = toWritableConfig(withMarker).roles;
+    expect(role).not.toHaveProperty("sse_kms_key_id_set");
+    expect(role!.sse_type).toBe("SSE-KMS");
+  });
+});

@@ -17,7 +17,10 @@ export function toWritableConfig(config: AppConfig): AppConfig {
   return {
     // Roles set by environment variables are read-only and never persisted:
     // the server re-adds them on every read, so a save leaves them out.
-    roles: config.roles.filter((r) => !r.managed_by_env),
+    // sse_kms_key_id_set is response-only: the server never stores it.
+    roles: config.roles
+      .filter((r) => !r.managed_by_env)
+      .map(({ sse_kms_key_id_set: _set, ...role }) => role),
     ...(config.auth !== undefined ? { auth: config.auth } : {}),
     ...(config.mcp_oauth !== undefined ? { mcp_oauth: config.mcp_oauth } : {}),
     enable_lazy_loading: config.enable_lazy_loading,

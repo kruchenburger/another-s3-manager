@@ -137,3 +137,40 @@ it.each([null, "false", 0, undefined])("renders present invalid delete value %s 
   renderFields({ step: "all", initial: { allow_delete: value } as unknown as Partial<AppRole> });
   expect(screen.getByRole("switch", { name: /^Allow deleting files/ })).not.toBeChecked();
 });
+
+describe("RoleFormFields encryption", () => {
+  it("shows no key fields while encryption is off", () => {
+    renderFields({ step: "all", initial: { type: "default" } });
+    expect(screen.getByDisplayValue("Off")).toBeInTheDocument();
+    expect(screen.queryByLabelText(/KMS key ID/)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/Key variable/)).not.toBeInTheDocument();
+  });
+
+  it("SSE-KMS: optional key ID, with a keep-current hint when one is stored", () => {
+    renderFields({
+      step: "all",
+      mode: "edit",
+      initial: { type: "default", sse_type: "SSE-KMS", sse_kms_key_id: "", sse_kms_key_id_set: true },
+    });
+    expect(screen.getByLabelText(/KMS key ID \(optional\)/)).toHaveAttribute(
+      "placeholder",
+      "Leave empty to keep the current key ID",
+    );
+  });
+
+  it("SSE-KMS on a new role: empty means the bucket's default key", () => {
+    renderFields({ step: "all", initial: { type: "default", sse_type: "SSE-KMS" } });
+    expect(screen.getByLabelText(/KMS key ID \(optional\)/)).toHaveAttribute(
+      "placeholder",
+      "Leave empty for the bucket's default key",
+    );
+  });
+
+  it("SSE-C: the key variable is derived from the role name and read-only", () => {
+    renderFields({ step: "all", initial: { type: "default", name: "team-a", sse_type: "SSE-C" } });
+    const variable = screen.getByLabelText(/Key variable/);
+    expect(variable).toHaveValue("ASM_SSE_KEY_TEAM_A");
+    expect(variable).toHaveAttribute("readonly");
+    expect(screen.queryByLabelText(/KMS key ID/)).not.toBeInTheDocument();
+  });
+});

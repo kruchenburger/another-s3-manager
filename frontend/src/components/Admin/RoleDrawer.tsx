@@ -41,6 +41,10 @@ const EMPTY_ROLE = {
   role_arn: "",
   endpoint_url: "",
   region: "",
+  sse_type: null,
+  sse_kms_key_id: "",
+  sse_customer_key_env: "",
+  sse_kms_key_id_set: false,
 } as AppRole;
 
 interface RoleDrawerProps {
@@ -177,6 +181,9 @@ export function RoleDrawer({
         // Missing is the legacy default; malformed values must never enable deletion.
         allow_delete: roleAllowsDelete(initialRole),
         secret_access_key: "",
+        // Hidden by the API like the secret: blank keeps the stored key ID.
+        sse_type: initialRole.sse_type ?? null,
+        sse_kms_key_id: "",
       };
       form.setInitialValues(populated);
       form.setValues(populated);
@@ -238,6 +245,9 @@ export function RoleDrawer({
   const previewRole = stripIrrelevantFields({ ...form.values });
   if (previewRole.secret_access_key) {
     previewRole.secret_access_key = REDACTED;
+  }
+  if (previewRole.sse_kms_key_id) {
+    previewRole.sse_kms_key_id = REDACTED;
   }
   const previewJson = JSON.stringify(previewRole, null, 2);
 
@@ -302,7 +312,7 @@ export function RoleDrawer({
                 <Stack gap="md" mt="md">
                   <Title order={4}>Review</Title>
                   <JsonInput
-                    label="Role JSON (secret_access_key masked)"
+                    label="Role JSON (secrets masked)"
                     autosize
                     minRows={8}
                     value={previewJson}
