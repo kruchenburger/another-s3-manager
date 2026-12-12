@@ -16,16 +16,23 @@ the user work through that connection, within the storage policy.
 3. Sign in as that user and check the bucket list.
 
 - Admins get every role.
-- An empty or omitted `allowed_buckets` means all buckets.
+- Omitting `allowed_buckets`, setting it to `null` or using `[]` allows every
+  bucket the role's credentials can access.
+- A nonempty list restricts the role to the listed buckets. Use a JSON array
+  even for one bucket. ASM trims whitespace and lowercases each name before
+  checking for duplicates.
+- ASM rejects invalid names, duplicate names and malformed lists with HTTP 422
+  on save. If the error is in `config.json`, requests return HTTP 503 until
+  you fix the file. The error identifies the role and field.
 - There are no prefix rules and no per-user upload or delete switches. For
   different access to one bucket, use two roles with different credentials.
 
 ## Switching off deletion
 
-| Setting                                                       | Affects                                    |
-| ------------------------------------------------------------- | ------------------------------------------ |
-| `DISABLE_DELETION=true` (env) or `"disable_deletion": true` (config) | Everyone on the instance            |
-| `"allow_delete": false` on a role                             | Everyone using that role, admins included  |
+| Setting                                                              | Affects                                   |
+| -------------------------------------------------------------------- | ----------------------------------------- |
+| `DISABLE_DELETION=true` (env) or `"disable_deletion": true` (config) | Everyone on the instance                  |
+| `"allow_delete": false` on a role                                    | Everyone using that role, admins included |
 
 - Either setting is enough to block deletion.
 - `allow_delete` omitted means allowed. Any non-boolean value, even `"true"`,
@@ -42,11 +49,11 @@ the user work through that connection, within the storage policy.
 
 ## Withdraw access
 
-| Action                  | Effect                                                                                   |
-| ----------------------- | ---------------------------------------------------------------------------------------- |
+| Action                  | Effect                                                                                                       |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------ |
 | Disable the account     | Blocks sign-in and ends web sessions. Enabling restores unrevoked MCP tokens: revoke them to keep them dead. |
-| Change a local password | Ends web sessions. Signing out only clears the browser cookie.                           |
-| Remove a role grant     | Ends access through that role. Download links already issued work until they expire.     |
-| Delete the account      | An [OIDC](sso.md) login can create it again. Disable it to prevent that.                |
+| Change a local password | Ends web sessions. Signing out only clears the browser cookie.                                               |
+| Remove a role grant     | Ends access through that role. Download links already issued work until they expire.                         |
+| Delete the account      | An [OIDC](sso.md) login can create it again. Disable it to prevent that.                                     |
 
 See also [MCP tokens](mcp.md).

@@ -120,6 +120,7 @@ def load_config(force_reload: bool = False) -> Dict[str, Any]:
                 raise ValueError("Configuration must be an object")
             access.oidc_settings(new_config)
             _check_env_role_conflicts(new_config)
+            _normalize_allowed_buckets(new_config.get("roles", []))
             check_roles_encryption(new_config.get("roles", []))
         except ValueError as error:
             raise ConfigInvalid(str(error)) from None
@@ -491,6 +492,17 @@ def resolve_role_encryption(role: Dict[str, Any], *, from_env: Optional[bool] = 
     """
     key_env = _check_key_variable(role, from_env)
     return storage.encryption_from_role(role, _customer_key(key_env))
+
+
+def _normalize_allowed_buckets(roles: list) -> None:
+    """Validate bucket lists on a private copy of file roles before publication."""
+    for role in roles:
+        if not isinstance(role, dict) or "allowed_buckets" not in role:
+            continue
+        try:
+            role["allowed_buckets"] = accounts.validate_allowed_buckets(role["allowed_buckets"])
+        except ValueError as error:
+            raise ValueError(f"role '{role.get('name')}': {error}") from None
 
 
 def check_roles_encryption(roles: list) -> None:
@@ -952,6 +964,7 @@ def _save_config_internal(config: Dict[str, Any], skip_migration: bool = False, 
         env_names = env_role_names()
         if env_names and isinstance(config.get("roles"), list):
             config["roles"] = _without_env_roles(config["roles"], env_names)
+        _normalize_allowed_buckets(config.get("roles", []))
         # Check if config is writable before attempting to save
         if not is_config_writable():
             raise PermissionError("Configuration file is read-only. Cannot save changes.")
@@ -1077,6 +1090,7 @@ def merge_and_validate_update(new, old):
     if "roles" not in result:
         result["roles"] = deepcopy(old_file_roles)
     result["roles"] = _drop_env_roles_from_update(result["roles"])
+    _normalize_allowed_buckets(result["roles"])
     merge_role_security_fields(result["roles"], old_file_roles)
     access.oidc_settings(result)
     removed = {r.get("name") for r in old_file_roles} - {r.get("name") for r in result["roles"]}
