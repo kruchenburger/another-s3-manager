@@ -313,3 +313,38 @@ async def test_non_recursive_root_path_still_lists_bucket_root(alice_user, tool_
     with patch("another_s3_manager.s3_client.list_objects_for_role", return_value=[]) as helper:
         await _call(tool_registry, "list_files", _fake_request(plaintext), role="Default", bucket="b", path="")
     assert helper.call_args.args[2] == ""
+
+
+# ---------------------------------------------------------------------------
+# Recursive walk continuity (audit H01): following next_continuation_token
+# through the tool returns every key exactly once.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_recursive_walk_through_tool_returns_every_key_once(alice_user, tool_registry, monkeypatch):
+    from tests.fake_listing_s3 import ListingS3
+
+    uid, plaintext = alice_user
+    all_keys = [f"k{i:05d}" for i in range(2200)]
+    monkeypatch.setattr("another_s3_manager.s3_client.get_s3_client", lambda role_name=None: ListingS3(all_keys))
+
+    keys: list[str] = []
+    token = None
+    for _ in range(5):
+        page = await _call(
+            tool_registry,
+            "list_files",
+            _fake_request(plaintext),
+            role="Default",
+            bucket="b",
+            recursive=True,
+            max_keys=1500,
+            continuation_token=token,
+        )
+        keys.extend(f["key"] for f in page["files"])
+        if not page["is_truncated"]:
+            break
+        token = page["next_continuation_token"]
+    assert keys == all_keys
+    assert "hint" not in page

@@ -1295,20 +1295,22 @@ def list_objects_recursive_for_role(
     max_keys = max(1, min(max_keys, max_page_size))
 
     def fetch(s3_client) -> Dict[str, Any]:
-        kwargs: Dict[str, Any] = {
-            "Bucket": bucket,
-            "Prefix": prefix,
-            "MaxKeys": min(max_keys, 1000),  # per-call cap
-        }
-        if continuation_token:
-            kwargs["ContinuationToken"] = continuation_token
-
         files: list = []
-        next_token: Optional[str] = None
-        is_truncated = False
+        token = continuation_token
+        step = storage.PageContinuation(done=False, is_truncated=False, next_token=None)
 
-        # Paginate up to max_keys total. Stop early once we have enough.
-        while True:
+        # Paginate up to max_keys total. Each request asks for at most the
+        # remaining budget (storage.remaining_page_size), so every page is
+        # consumed whole and S3's NextContinuationToken resumes exactly after it.
+        while not step.done:
+            kwargs: Dict[str, Any] = {
+                "Bucket": bucket,
+                "Prefix": prefix,
+                "MaxKeys": storage.remaining_page_size(max_keys, len(files)),
+            }
+            if token:
+                kwargs["ContinuationToken"] = token
+
             resp = s3_client.list_objects_v2(**kwargs)
             for obj in resp.get("Contents", []) or []:
                 # Skip empty "directory marker" objects (key ends with /).
@@ -1321,21 +1323,17 @@ def list_objects_recursive_for_role(
                         "last_modified": obj["LastModified"].isoformat(),
                     }
                 )
-                if len(files) >= max_keys:
-                    break
 
-            if len(files) >= max_keys:
-                # Caller asked for at most max_keys; signal truncation if S3
-                # also has more or we cut mid-page.
-                is_truncated = bool(resp.get("IsTruncated")) or len(resp.get("Contents", []) or []) >= kwargs["MaxKeys"]
-                next_token = resp.get("NextContinuationToken") if is_truncated else None
-                break
+            step = storage.page_continuation(
+                s3_truncated=bool(resp.get("IsTruncated")),
+                s3_next_token=resp.get("NextContinuationToken"),
+                collected=len(files),
+                limit=max_keys,
+            )
+            token = step.next_token
 
-            if resp.get("IsTruncated"):
-                kwargs["ContinuationToken"] = resp["NextContinuationToken"]
-                continue
-
-            break
+        is_truncated = step.is_truncated
+        next_token = step.next_token
 
         return {
             "files": files,
@@ -1858,12 +1856,11 @@ def list_objects_client_load_for_role(
             pages += 1
             # Cap MaxKeys at the remaining budget so the S3 page boundary aligns
             # with the chunk boundary and the continuation token is correct.
-            remaining = max_client_load - (len(directories) + len(files))
             kwargs: Dict[str, Any] = {
                 "Bucket": bucket,
                 "Prefix": s3_prefix,
                 "Delimiter": "/",
-                "MaxKeys": min(1000, remaining),
+                "MaxKeys": storage.remaining_page_size(max_client_load, len(directories) + len(files)),
             }
             if token:
                 kwargs["ContinuationToken"] = token
@@ -1897,17 +1894,19 @@ def list_objects_client_load_for_role(
                     }
                 )
 
-            if resp.get("IsTruncated"):
-                token = resp.get("NextContinuationToken")
-                if (len(directories) + len(files)) >= max_client_load or pages >= max_pages:
-                    truncated = True
-                    next_token = token
-                    break
-                # else loop to pull the next S3 page into this same chunk
-            else:
-                truncated = False
-                next_token = None
+            step = storage.page_continuation(
+                s3_truncated=bool(resp.get("IsTruncated")),
+                s3_next_token=resp.get("NextContinuationToken"),
+                collected=len(directories) + len(files),
+                limit=max_client_load,
+                out_of_requests=pages >= max_pages,
+            )
+            token = step.next_token
+            if step.done:
+                truncated = step.is_truncated
+                next_token = step.next_token
                 break
+            # else loop to pull the next S3 page into this same chunk
 
         directories.sort(key=lambda d: d["name"].lower())
         files.sort(key=lambda f: f["name"].lower())
