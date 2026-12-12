@@ -100,6 +100,8 @@ def test_web_upload_maps_upload_too_large(app_client, mocker, monkeypatch, stage
     response = _request(app_client, "upload", headers, "f.txt")
     assert response.status_code == 413
     assert response.json() == {"detail": "File size exceeds maximum allowed size of 100.0MB"}
+    # The guard refusal stops the request before the route checks the spooled size again.
+    assert rule.call_count == (1 if stage == "guard" else 2)
     assert rule.call_args.args[1] == 100 * 1024 * 1024
     if stage == "route":
         assert rule.call_args.args[0] == len(b"hello")
