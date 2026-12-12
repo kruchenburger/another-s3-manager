@@ -9,6 +9,11 @@ copyright: MIT licensed. Another S3 Manager is an open-source project.
 theme:
   name: material
   language: en
+  logo: assets/logo.svg
+  favicon: assets/favicon.ico
+  font:
+    text: DM Sans
+    code: JetBrains Mono
   features:
     - navigation.sections
     - navigation.top
@@ -19,16 +24,22 @@ theme:
   palette:
     - media: "(prefers-color-scheme: light)"
       scheme: default
-      primary: indigo
+      primary: custom
+      accent: custom
       toggle:
         icon: material/weather-night
         name: Switch to dark mode
     - media: "(prefers-color-scheme: dark)"
       scheme: slate
-      primary: indigo
+      primary: custom
+      accent: custom
       toggle:
         icon: material/weather-sunny
         name: Switch to light mode
+
+extra_css:
+  - https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&display=swap
+  - stylesheets/extra.css
 
 plugins:
   - search
