@@ -33,12 +33,12 @@ volumes:
   asm-data:
 ```
 
-- **`ADMIN_PASSWORD`**: with s3manager variables set, ASM refuses to start while
+- `ADMIN_PASSWORD`: with s3manager variables set, ASM refuses to start while
   the admin password is the built-in default. The log names the line to add,
   which can be `ADMIN_PASSWORD_FORCE: "1"` for one restart.
-- **The volume** keeps the generated signing key. Without it every sign-in ends
+- The volume keeps the generated signing key. Without it every sign-in ends
   when the container is recreated. `JWT_SECRET_KEY` is optional and wins when set.
-- **`COOKIE_SECURE: "false"`** is needed only over `http://` on a host other
+- `COOKIE_SECURE: "false"` is needed only over `http://` on a host other
   than `localhost`.
 
 Sign in as `admin`. Only `admin` exists and it sees every role. Give other
@@ -79,13 +79,12 @@ Ignored variables log a warning unless noted.
 | `TIMEOUT` | Fixed: 10 s connect, 30 s read. | Ignored |
 | `ROOT_URL` | Stops startup. ASM must be served at the root of a host name; use a separate host name instead of a path prefix. | Stops startup |
 
-- **Booleans** accept only `1, t, T, TRUE, true, True, 0, f, F, FALSE, false, False`.
+- Booleans accept only `1, t, T, TRUE, true, True, 0, f, F, FALSE, false, False`.
   Anything else (`yes`, `on`) stops startup.
-- **Other `S3_<n>_…` variables** are ignored with a warning: a typo, or an
+- Other `S3_<n>_…` variables are ignored with a warning: a typo, or an
   instance after a gap in the numbering.
-- **Activation**: only when `S3_1_NAME`, `ACCESS_KEY_ID` or `SECRET_ACCESS_KEY`
-  is set, or `USE_IAM` is true. `S3MANAGER_COMPAT: "off"` ignores every
-  s3manager variable.
+- s3manager variables apply only when `S3_1_NAME`, `ACCESS_KEY_ID` or `SECRET_ACCESS_KEY`
+  is set, or `USE_IAM` is true. `S3MANAGER_COMPAT: "off"` ignores them all.
 
 ## 3. What's different
 

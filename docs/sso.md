@@ -5,7 +5,7 @@ description: "Set up OpenID Connect single sign-on for Another S3 Manager: Keycl
 
 # Single sign-on (ASM 1.3.2)
 
-## Keycloak — configure this first
+## Keycloak (configure this first)
 
 Use a dedicated OpenID Connect client. These examples use generic domains;
 they do not change an existing deployment's infrastructure.
@@ -15,7 +15,7 @@ they do not change an existing deployment's infrastructure.
    `https://s3.example.com/api/auth/oidc/callback`, never from Host or
    X-Forwarded headers. Subpath deployment is unsupported.
 2. In the Keycloak realm, open its OpenID Endpoint Configuration. Copy the
-   discovery document's `issuer` **exactly**, including the realm path and any
+   discovery document's `issuer` exactly, including the realm path and any
    trailing slash, into `OIDC_ISSUER`. For example,
    `https://identity.example.com/realms/storage`. ASM does not normalize it.
 3. Create an OpenID Connect client `asm`: Client authentication **On**
@@ -33,7 +33,7 @@ they do not change an existing deployment's infrastructure.
    The shipped fixture does not use it; to map on it instead, set
    `"groups_claim": "groups_flat"` and write the rules on `groups_flat`
    (see [Which claims a rule may use](#which-claims-a-rule-may-use)).
-   **UserInfo-only groups do not work:** ASM 1.3.2 reads the
+   UserInfo-only groups do not work: ASM 1.3.2 reads the
    ID token and has no UserInfo fallback.
 5. Supply `OIDC_CLIENT_ID=asm` and the client secret through runtime
    `OIDC_CLIENT_SECRET` or `OIDC_CLIENT_SECRET_FILE`. The file wins, including
@@ -108,7 +108,7 @@ error names the rule by its zero-based position, for example
 Both modes re-evaluate eligibility on every login; `require_match` must be
 `true`. There is no background synchronization or IdP admin credential in ASM.
 
-Applied-sync authorization expires **exactly seven days** after the last
+Applied-sync authorization expires exactly seven days after the last
 accepted SSO login, including PATs, downloads and destructive retries. The
 boundary itself is denied; a NULL deadline fails closed. There is no
 `authz_max_days` override. PAT use, failed login, config save and Enable never
@@ -133,8 +133,8 @@ deadline; initial denial preserves manual privileges. Both bump epoch, refuse
 login and leave applied mode unchanged. A successful login is the only event
 that changes applied mode.
 
-Session lifetime is a strict integer **1–10080 minutes**, effective default
-**180**. `session_max_minutes: null` inherits `JWT_ACCESS_TOKEN_EXPIRE_MINUTES`,
+Session lifetime is a strict integer 1 to 10080 minutes, effective default
+180. `session_max_minutes: null` inherits `JWT_ACCESS_TOKEN_EXPIRE_MINUTES`,
 validated against the same range; invalid inheritance fails validation. Settings
 are validated at startup and on reload/save. Invalid runtime reload retains
 last-good config and refuses its triggering operation. Admin settings are
@@ -146,8 +146,8 @@ and `COOKIE_SECURE=false`; ASM logs a startup warning while the flag is on, and 
 `http://` IdP origin is accepted only when that exact origin is also listed in
 `OIDC_ALLOWED_PRIVATE_ORIGINS`. Never set the flag in production: the code, the
 client secret and the ID token would travel in cleartext. HTTP permission grants
-**no** private-network access by itself.
-Private IdPs additionally require every used private endpoint origin, including
+no private-network access by itself.
+Private IdPs also require every used private endpoint origin, including
 initial discovery, in `OIDC_ALLOWED_PRIVATE_ORIGINS` (comma-separated exact
 scheme/host/effective-port origins, empty by default). No paths or wildcards.
 All DNS answers and the connected peer are checked; TLS/SNI verification,
@@ -220,7 +220,7 @@ new identities, reviewed re-grants and disabling old accounts, or postponing a
 migration requiring linkage until a supported tool exists. Do not edit identity
 rows with raw SQL.
 
-Deprovisioning has limits to know about:
+Deprovisioning has limits:
 
 - Presigned URLs created before Disable, IdP removal or freshness expiry keep
   working until they expire (up to `PRESIGNED_URL_MAX_TTL`, 7 days by default).
@@ -242,7 +242,7 @@ development or a trusted network.
 One browser cookie jar has one active ASM account; the last callback Set-Cookie
 wins. Cross-tab invalidation replaces account/cache state and refreshes
 authoritative me/CSRF before actions. Use separate browser profiles/private
-sessions to compare users. **Logout clears ASM's cookie only**: it does not end
+sessions to compare users. Logout clears ASM's cookie only: it does not end
 the IdP session or revoke a copied ASM cookie. Visiting SSO again may silently
 sign the same IdP user in. To smoke the second user, use an isolated browser
 session or explicitly sign out at the IdP first.
@@ -255,8 +255,8 @@ its WAL handling is unsafe. Previous-image startup can fail on unknown Alembic
 revision `c131a001`; N-1-shaped SQL inserts do not prove startup compatibility.
 The manager must obtain remote actual N-1 image startup evidence on an isolated
 upgraded database copy. Do not promise image-only rollback or use manual stamp
-or production schema downgrade. Recovery is a **forward-fix**, or restoration
-of a consistent **pre-release backup including config**, explicitly losing
+or production schema downgrade. Recovery is a forward-fix, or restoration
+of a consistent pre-release backup including config, explicitly losing
 subsequent changes. Older code cannot enforce new controls even if it starts.
 
 ### Troubleshooting
@@ -303,7 +303,7 @@ the two demo users.
 Create a Web application OAuth client, configure consent/test-user access and
 register the exact ASM callback. Use the published issuer and confidential
 client secret; request `openid profile email`. Google does not supply fixture
-group claims. A literal `hd` rule can grant an existing ASM role, but additionally
+group claims. A literal `hd` rule can grant an existing ASM role, but also
 requires boolean `email_verified: true`; absent/false/string verification does
 not qualify. There is no `allowed_email_domains` setting. A login hint is not
 authorization. Review actual ID-token claims and explicit admin rules.
@@ -318,13 +318,13 @@ application roles emitted in `roles` with rules naming that claim. An independen
 effective app-role rule may qualify during overage. Never grant admin merely by
 matching a display name/email.
 
-Release real-provider smoke covers **Keycloak and Authentik only**. Google/Entra
+Release real-provider smoke covers Keycloak and Authentik only. Google/Entra
 recipes are not runtime verification claims. There is no UserInfo merge, linking
 UI, RP logout or MCP OAuth in 1.3.2.
 
 ## Isolated, no-build release smoke
 
-This is **local-only development tooling**, never a production deployment.
+This is local-only development tooling, never a production deployment.
 Reserve several GiB of Docker RAM (start with at least 4 GiB available), image/DB
 disk space and time for two IdPs to initialize. These are planning allowances,
 not measured limits; observe actual usage. Existing MinIO seeding uploads over
@@ -378,7 +378,7 @@ private-origin admission are separate: the overlay explicitly allows only
 `http://keycloak.sso.test:8180,http://authentik.sso.test:9002`.
 
 All published ports are loopback-only; unused dependency ports stay unexposed.
-Require Compose **>=2.24.4** for `ports: !override`, which replaces inherited
+Require Compose >=2.24.4 for `ports: !override`, which replaces inherited
 MinIO wildcard bindings. Appending loopback ports would leave those originals.
 See the [official merge contract](https://docs.docker.com/reference/compose-file/merge/#replace-value).
 
@@ -417,7 +417,7 @@ host_ip is rejected for every service, including inherited MinIO ports. Output
 is pass/fail and component/port identifiers only, never rendered env/secrets.
 Syntax, safe bindings, full readiness and accepted flows are separate evidence.
 
-### Image mode — owner commands
+### Image mode: owner commands
 
 First export the manager-supplied tested `ASM_SMOKE_IMAGE` reference. It must
 contain the OIDC code; do not substitute an unrelated image. Health/app-info must
@@ -471,10 +471,10 @@ objects fail instead of being overwritten. Targets are fixed local fixture URLs;
 runtime marker and `--confirm-local-smoke` are mandatory. This is development
 provisioning, not ASM-72 background IdP synchronization.
 
-### Source mode — no published OIDC image needed
+### Source mode: no published OIDC image needed
 
 Use preinstalled Python/Node dependencies; no image/frontend build. For a fresh
-stand initialize below. Reusing provider volumes requires their **original**
+stand initialize below. Reusing provider volumes requires their original
 runtime secrets; never regenerate over retained data. Source initialization sets
 an intentionally unpullable image placeholder only to parse Compose. Selected
 services never pull/use it.
@@ -538,7 +538,7 @@ expects local-login all and the original local admin password; intentional
 owner policy/password changes may fail it during acceptance. Never reset those
 changes just to make readiness green.
 
-Release smoke checklist, on **each** provider:
+Release smoke checklist, on each provider:
 
 - Log in as both users in isolated sessions. Check explicit admin vs reader
   visibility and current MinIO `e2e-test` access.
@@ -551,7 +551,7 @@ Release smoke checklist, on **each** provider:
 - PAT's seven-day boundary is covered by existing controlled-clock Access tests;
   no need to wait a week or edit real timestamps.
 
-Record only observations. Missing component means **incomplete stand**, with
+Record only observations. Missing component means incomplete stand, with
 affected flows blocked; fixture tests are not IdP startup evidence. No
 Google/Entra tenants or MCP OAuth clients are required. Full suites/builds and
 fake-OP browser validation stay in remote CI. Release review, CI and accepted
