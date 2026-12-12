@@ -15,7 +15,7 @@ uploads, copies, moves and new folders, from the web UI and MCP. Set it in
 | SSE-KMS | `"sse_type": "SSE-KMS"`, optional `"sse_kms_key_id": "<id>"`          | Without a key ID the bucket's default KMS key is used.                 |
 | SSE-C   | `"sse_type": "SSE-C"`, `"sse_customer_key_env": "ASM_SSE_KEY_<ROLE>"` | You hold the key. ASM reads it from an environment variable.           |
 
-Cloudflare R2 and Wasabi don't accept every mode. Check your provider before
+Not every provider accepts every mode. Check your provider's docs before
 turning on SSE-KMS or SSE-C.
 
 ## SSE-KMS key ID
@@ -74,8 +74,8 @@ volumes:
   and restart.
 - The UI can delete it but can't create one.
 
-Choosing SSE-C in the UI before the variable exists works: the form shows
-"Set ASM_SSE_KEY_X and restart".
+Choosing SSE-C in the UI before the variable exists works. The form shows
+the variable name and says to set it to exactly 32 bytes and restart ASM.
 
 ### No temporary links
 

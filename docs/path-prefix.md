@@ -47,8 +47,8 @@ startup.
 
 ## What to know
 
-- Open ASM through the proxy. On its own port the page loads its files from
-  `/teamx/...` and stays blank.
+- Open ASM through the proxy, at the prefix. Opened at `/` on its own port,
+  the app shows no page: its router expects the prefix in the address.
 - MCP clients connect to `https://host/teamx/mcp/`.
 - `/teamx/health` and `/teamx/metrics` answer. The container health check
   still uses `/health`.
@@ -64,10 +64,13 @@ See [single sign-on](sso.md).
 
 ## Allowed prefixes
 
-- One or more segments of letters, digits and `. _ ~ -`, up to 256 characters.
+- One or more segments of letters, digits and `. _ ~ -`. Empty, `.` and `..`
+  segments are refused.
+- At most 256 characters, the leading `/` included.
 - The first segment can't be a path ASM serves itself: `api`, `mcp`,
   `health`, `metrics`, `assets`, `favicon.ico`, `docs`, `redoc`,
   `openapi.json`, `login`, `r`, `admin`, `change-password`, `api-tokens`.
+  Letter case is ignored: `/API` is refused too.
 - An invalid prefix stops startup, and the log names the variable.
 
 ## Several instances on one host name
