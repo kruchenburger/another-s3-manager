@@ -91,6 +91,11 @@ def storage_target_fingerprint(role: dict) -> str:
         "use_path_style",
         "use_ssl",
         "verify_ssl",
+        # Encryption (ASM-85): a change rebuilds the client and a running move answers ROLE_CHANGED.
+        # The key ID only enters this hash; the SSE-C key can't change at runtime, so its variable name is enough.
+        "sse_type",
+        "sse_kms_key_id",
+        "sse_customer_key_env",
     )
     target = {key: role.get(key) for key in fields}
     return hashlib.sha256(json.dumps(target, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -114,6 +119,49 @@ def require_storage_target(role: str, fingerprint: str | None, cfg: dict, client
     ):
         raise MoveError("ROLE_CHANGED", 409)
     return expected
+
+
+def _register_encryption_handlers(client, enc: storage.Encryption) -> None:
+    """Apply the role's SSE parameters to every S3 request, before the client is published.
+
+    The single place SSE reaches a request. `provide-client-params` runs before botocore's
+    own `before-parameter-build` SSE-C handlers, which still base64-encode the key and add
+    its MD5. It covers every caller at once (web, MCP, move jobs, s3transfer's multipart and
+    copy internals, SDK retries); no caller passes SSE parameters itself.
+    """
+    kms_key_id = enc.kms_key_id
+
+    def redact_error(parsed=None, **kwargs):
+        # S3 (and KMS behind it) quote key IDs and ARNs in error texts; scrub them before botocore
+        # builds the ClientError, so no HTTP detail, MCP error or log line carries them.
+        error = parsed.get("Error") if isinstance(parsed, dict) else None
+        if isinstance(error, dict):
+            for key, value in list(error.items()):
+                if isinstance(value, str):
+                    error[key] = storage.redact_kms_key_ids(value, kms_key_id)
+
+    if enc.mode is None:
+        # A plain role configures no key ID; classify_boto_error still redacts KMS ARNs.
+        return
+    client.meta.events.register("after-call.s3", redact_error, unique_id="asm-redact-kms-key-id")
+    for operation in storage.SSE_OPERATIONS:
+        extra = storage.sse_request_params(enc, operation)
+        if not extra:
+            continue
+
+        def provide(params, _extra=extra, **kwargs):
+            for key, value in _extra.items():
+                params.setdefault(key, value)
+
+        client.meta.events.register(
+            f"provide-client-params.s3.{operation}", provide, unique_id=f"asm-encryption-{operation}"
+        )
+
+
+def _verify_arg(verify_ssl: bool) -> Optional[bool]:
+    """botocore's `verify`: None keeps checks on and honours AWS_CA_BUNDLE (an explicit True
+    ignores it and trusts only botocore's bundled CAs); False turns checks off."""
+    return None if verify_ssl else False
 
 
 _delete_guard_state = threading.local()
@@ -388,7 +436,7 @@ def _create_s3_client_from_role(role: Dict[str, Any]) -> AnyType:
     if role_type == "default":
         client_kwargs = {
             "use_ssl": use_ssl,
-            "verify": verify_ssl,
+            "verify": _verify_arg(verify_ssl),
             "config": boto_config,
         }
         # Same rule as the credentials branch; needed for s3manager USE_IAM + REGION roles.
@@ -406,7 +454,7 @@ def _create_s3_client_from_role(role: Dict[str, Any]) -> AnyType:
         session = boto3.Session(profile_name=profile_name)
         client_kwargs = {
             "use_ssl": use_ssl,
-            "verify": verify_ssl,
+            "verify": _verify_arg(verify_ssl),
             "config": boto_config,
         }
         if endpoint_url:
@@ -433,7 +481,7 @@ def _create_s3_client_from_role(role: Dict[str, Any]) -> AnyType:
                 # Create a fresh STS client that will use current pod identity credentials.
                 # Explicit session (not the module-level default) — see _new_boto3_session.
                 sts_client = _new_boto3_session().client(
-                    "sts", region_name=region, use_ssl=use_ssl, verify=verify_ssl, config=boto_config
+                    "sts", region_name=region, use_ssl=use_ssl, verify=_verify_arg(verify_ssl), config=boto_config
                 )
 
                 from another_s3_manager.metrics import credentials_refreshed_total, safe_role_label
@@ -479,7 +527,7 @@ def _create_s3_client_from_role(role: Dict[str, Any]) -> AnyType:
                 # Get initial credentials. Explicit session (not the module-level
                 # default) — see _new_boto3_session.
                 sts_client = _new_boto3_session().client(
-                    "sts", region_name=region, use_ssl=use_ssl, verify=verify_ssl, config=boto_config
+                    "sts", region_name=region, use_ssl=use_ssl, verify=_verify_arg(verify_ssl), config=boto_config
                 )
 
                 logger.info(f"Attempting to assume role: {role_arn}")
@@ -645,7 +693,7 @@ def _create_s3_client_from_role(role: Dict[str, Any]) -> AnyType:
 
         client_kwargs = {
             "use_ssl": use_ssl,
-            "verify": verify_ssl,
+            "verify": _verify_arg(verify_ssl),
             "config": boto_config,
         }
         if region:
@@ -681,7 +729,7 @@ def _create_s3_client_from_role(role: Dict[str, Any]) -> AnyType:
             "aws_access_key_id": access_key_id,
             "aws_secret_access_key": secret_access_key,
             "use_ssl": use_ssl,
-            "verify": verify_ssl,
+            "verify": _verify_arg(verify_ssl),
             "config": boto_config,
         }
         if region and region.strip():
@@ -723,7 +771,7 @@ def _create_s3_client_from_role(role: Dict[str, Any]) -> AnyType:
             "aws_secret_access_key": secret_access_key,
             "endpoint_url": endpoint_url,
             "use_ssl": use_ssl,
-            "verify": verify_ssl,
+            "verify": _verify_arg(verify_ssl),
             "config": boto_config,
         }
         if region and region.strip():
@@ -806,8 +854,12 @@ def get_s3_client(role_name: Optional[str] = None) -> AnyType:
         try:
             role_type = role.get("type", "unknown")
             logger.debug(f"Creating S3 client for role '{role_name or 'default'}' (type: {role_type})")
+            from another_s3_manager.config import resolve_role_encryption
+
+            encryption = resolve_role_encryption(role)
             client = _create_s3_client_from_role(role)
             _register_delete_handlers(client)
+            _register_encryption_handlers(client, encryption)
         except Exception:
             logger.error(
                 f"Failed to create S3 client for role '{role_name or 'default'}'",
@@ -2142,6 +2194,11 @@ def generate_presigned_url_for_role(
     """
     _validate_bucket_access(role, bucket, user_dict)
     validated_role = validate_role_access(role, user_dict)
+    # A temporary link can't send an SSE-C key: refuse before any client is built.
+    # (An unknown role is refused by get_s3_client below, as before.)
+    from another_s3_manager.config import require_role_presign_allowed
+
+    require_role_presign_allowed(validated_role)
 
     params: Dict[str, Any] = {"Bucket": bucket, "Key": path}
     utf8_content_type = _utf8_text_content_type_for(path)

@@ -22,6 +22,8 @@ interface FileGridProps {
   onDelete: (name: string) => void;
   disableDeletion?: boolean;
   deletionReason?: string;
+  /** Why temporary links are off for this role (SSE-C); null/undefined when they work. */
+  presignUnavailableReason?: string | null;
   bucket: string;
   roleId: string;
   path: string;
@@ -73,6 +75,7 @@ export function FileGrid({
   onDelete,
   disableDeletion = true,
   deletionReason,
+  presignUnavailableReason,
   bucket,
   roleId,
   path,
@@ -133,6 +136,7 @@ export function FileGrid({
                   onDelete={onDelete}
                   disableDeletion={disableDeletion}
                   deletionReason={deletionReason}
+                  presignUnavailableReason={presignUnavailableReason}
                   bucket={bucket}
                   roleId={roleId}
                   path={path}

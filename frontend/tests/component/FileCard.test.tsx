@@ -155,3 +155,23 @@ describe("FileCard shift-select text-selection guard", () => {
     expect(baseProps.onToggleSelect).toHaveBeenCalledWith("doc.pdf", true);
   });
 });
+
+describe("FileCard thumbnails without temporary links (SSE-C)", () => {
+  it("uses the same-origin download route and never asks for a presigned URL", () => {
+    vi.mocked(usePresignedUrl).mockReturnValue({ data: undefined } as never);
+    render(
+      <MantineProvider>
+        <FileCard
+          {...baseProps}
+          presignUnavailableReason="no links"
+          file={{ name: "cat.png", is_directory: false, size: 1, last_modified: null } as never}
+        />
+      </MantineProvider>,
+    );
+    expect(vi.mocked(usePresignedUrl)).toHaveBeenLastCalledWith("b", "r", "cat.png", false);
+    expect(screen.getByRole("img", { name: "cat.png" })).toHaveAttribute(
+      "src",
+      "/api/buckets/b/download?role=r&path=cat.png",
+    );
+  });
+});

@@ -124,7 +124,12 @@ forbidden_modules = [
 # Access reads roles through config (the single publisher), and config overlays the
 # Accounts environment roles. Only that one edge is exempt: a direct Access -> Accounts
 # import still breaks this contract.
-ignore_imports = ["another_s3_manager.config -> another_s3_manager.accounts"]
+# Config also resolves role encryption through the pure Storage package root (ASM-85):
+# the same single exempt edge shape, a direct Access -> Storage import still breaks it.
+ignore_imports = [
+    "another_s3_manager.config -> another_s3_manager.accounts",
+    "another_s3_manager.config -> another_s3_manager.storage",
+]
 
 [[tool.importlinter.contracts]]
 id = "access-api-only"
@@ -247,6 +252,7 @@ source_modules = [
     "another_s3_manager.web_base",
 ]
 forbidden_modules = [
+    "another_s3_manager.storage.encryption",
     "another_s3_manager.storage.errors",
     "another_s3_manager.storage.limits",
     "another_s3_manager.storage.paths",

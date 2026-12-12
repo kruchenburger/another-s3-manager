@@ -82,3 +82,6 @@ src/another_s3_manager/static/app/*
 
 # MkDocs build output
 site/
+
+# SSE smoke stand: self-signed MinIO certificate (docker/docker-compose.sse.yml)
+docker/sse/certs/

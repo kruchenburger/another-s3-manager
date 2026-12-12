@@ -111,3 +111,15 @@ describe("BulkActionBar", () => {
     ).toBeDisabled();
   });
 });
+
+describe("BulkActionBar temporary links", () => {
+  it("disables Copy URLs and the validity picker with the reason for an SSE-C role", () => {
+    const reason =
+      "Temporary links aren't available for role 'r': its objects are encrypted with a customer key (SSE-C).";
+    renderBar({ presignUnavailableReason: reason });
+    const copy = screen.getByRole("button", { name: "Copy URLs" });
+    expect(copy).toBeDisabled();
+    expect(copy).toHaveAttribute("data-disabled-reason", reason);
+    expect(screen.getByRole("button", { name: "Choose link validity" })).toBeDisabled();
+  });
+});

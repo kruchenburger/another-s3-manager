@@ -35,6 +35,8 @@ interface FileRowProps {
   onDelete: (name: string) => void;
   disableDeletion?: boolean;
   deletionReason?: string;
+  /** Why temporary links are off for this role (SSE-C); null/undefined when they work. */
+  presignUnavailableReason?: string | null;
   /** Server default presigned TTL (seconds) — forwarded to FileActions. */
   defaultTtl?: number;
   /** Configured max presigned TTL (seconds) — forwarded to FileActions. */
@@ -58,6 +60,7 @@ export function FileRow({
   onDelete,
   disableDeletion = true,
   deletionReason,
+  presignUnavailableReason,
   defaultTtl,
   maxTtl,
 }: FileRowProps) {
@@ -183,6 +186,7 @@ export function FileRow({
             onDelete={() => onDelete(actionId)}
             disabled={disableDeletion}
             deletionReason={deletionReason ?? undefined}
+            presignUnavailableReason={presignUnavailableReason}
             defaultTtl={defaultTtl}
             maxTtl={maxTtl}
           />
@@ -199,6 +203,7 @@ export function FileRow({
             onDelete={() => onDelete(actionId)}
             disabled={disableDeletion}
             deletionReason={deletionReason ?? undefined}
+            presignUnavailableReason={presignUnavailableReason}
           />
         </Box>
       </Table.Td>

@@ -4,6 +4,25 @@ Pure rules over values the caller already resolved: the package imports no confi
 S3 client, constants or framework (enforced by import-linter).
 """
 
+from another_s3_manager.storage.encryption import (
+    NO_ENCRYPTION,
+    SSE_C_KEY_BYTES,
+    SSE_MODES,
+    SSE_OPERATIONS,
+    Encryption,
+    EncryptionMode,
+    InvalidEncryption,
+    PresignUnavailable,
+    check_customer_key,
+    check_encryption_fields,
+    encryption_from_role,
+    parse_client_bool,
+    presign_allowed,
+    redact_kms_key_ids,
+    require_presign_allowed,
+    require_role_presign_allowed,
+    sse_request_params,
+)
 from another_s3_manager.storage.errors import InvalidPath, PresignedTtlOutOfRange, UploadTooLarge
 from another_s3_manager.storage.limits import (
     PRESIGNED_URL_MIN_TTL,
@@ -28,7 +47,24 @@ from another_s3_manager.storage.paths import (
 )
 
 __all__ = [
+    "Encryption",
+    "EncryptionMode",
+    "InvalidEncryption",
     "InvalidPath",
+    "NO_ENCRYPTION",
+    "PresignUnavailable",
+    "SSE_C_KEY_BYTES",
+    "SSE_MODES",
+    "SSE_OPERATIONS",
+    "check_customer_key",
+    "check_encryption_fields",
+    "encryption_from_role",
+    "parse_client_bool",
+    "redact_kms_key_ids",
+    "require_role_presign_allowed",
+    "presign_allowed",
+    "require_presign_allowed",
+    "sse_request_params",
     "PRESIGNED_URL_MIN_TTL",
     "PathMode",
     "PresignedTtlOutOfRange",

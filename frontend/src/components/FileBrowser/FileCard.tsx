@@ -5,6 +5,7 @@ import { getFileIcon } from "@/utils/fileIcon";
 import { useConfig } from "@/hooks/useConfig";
 import { getPreviewType } from "@/utils/filePreview";
 import { usePresignedUrl } from "@/features/files/hooks/usePresignedUrl";
+import { buildDownloadUrl } from "@/features/files/api/filesApi";
 import { joinPath } from "@/utils/pathUtils";
 import { FileActions } from "./FileActions";
 import { STAGGER_ROW_LIMIT } from "./FileRow";
@@ -43,6 +44,8 @@ interface FileCardProps {
   onDelete: (name: string) => void;
   disableDeletion?: boolean;
   deletionReason?: string;
+  /** Why temporary links are off for this role (SSE-C); null/undefined when they work. */
+  presignUnavailableReason?: string | null;
   bucket: string;
   roleId: string;
   /** Current folder prefix (without trailing slash). */
@@ -69,6 +72,7 @@ export function FileCard({
   onDelete,
   disableDeletion = true,
   deletionReason,
+  presignUnavailableReason,
   bucket,
   roleId,
   path,
@@ -83,8 +87,19 @@ export function FileCard({
     getPreviewType(file.name, config?.preview_text_extensions ?? []) !== null;
   const kind = file.is_directory ? "other" : categorizePreview(file.name);
   const fullPath = joinPath(path, file.name);
-  const enabled = !file.is_directory && (kind === "image" || kind === "video");
-  const presigned = usePresignedUrl(bucket, roleId, fullPath, enabled);
+  const thumbnail =
+    !file.is_directory && (kind === "image" || kind === "video");
+  // A role without temporary links (SSE-C) shows thumbnails through the same-origin
+  // download route: <img>/<video> carry the session cookie and ignore its attachment header.
+  const presigned = usePresignedUrl(
+    bucket,
+    roleId,
+    fullPath,
+    thumbnail && !presignUnavailableReason,
+  );
+  const mediaUrl = presignUnavailableReason
+    ? buildDownloadUrl(bucket, roleId, fullPath)
+    : presigned.data?.url;
   const [mediaError, setMediaError] = useState(false);
   // Stagger only the first screenful; later / lazy-revealed cards appear instantly.
   const animateIn = index < STAGGER_ROW_LIMIT;
@@ -154,6 +169,7 @@ export function FileCard({
             onDelete={() => onDelete(actionId)}
             disabled={disableDeletion}
             deletionReason={deletionReason ?? undefined}
+            presignUnavailableReason={presignUnavailableReason}
             defaultTtl={defaultTtl}
             maxTtl={maxTtl}
           />
@@ -174,18 +190,18 @@ export function FileCard({
       <Group justify="center" align="center" mb="sm" mih={120}>
         {file.is_directory ? (
           <TypeIcon size={64} style={{ color: iconColor }} />
-        ) : kind === "image" && presigned.data?.url && !mediaError ? (
+        ) : kind === "image" && mediaUrl && !mediaError ? (
           <img
-            src={presigned.data.url}
+            src={mediaUrl}
             alt={file.name}
             loading="lazy"
             decoding="async"
             onError={() => setMediaError(true)}
             className={classes.thumbnail}
           />
-        ) : kind === "video" && presigned.data?.url && !mediaError ? (
+        ) : kind === "video" && mediaUrl && !mediaError ? (
           <video
-            src={presigned.data.url}
+            src={mediaUrl}
             preload="metadata"
             muted
             playsInline

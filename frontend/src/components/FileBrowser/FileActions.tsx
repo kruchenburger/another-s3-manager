@@ -24,6 +24,8 @@ export interface FileActionsProps {
   defaultTtl?: number;
   /** Configured max presigned TTL (seconds) — caps the popover options. */
   maxTtl?: number;
+  /** When set, Copy URL renders disabled with this reason (SSE-C roles). */
+  presignUnavailableReason?: string | null;
 }
 
 const DISABLED_DELETE_LABEL = DELETION_DISABLED;
@@ -42,11 +44,12 @@ export function FileActions({
   deletionReason,
   defaultTtl = 3600,
   maxTtl = 604800,
+  presignUnavailableReason,
 }: FileActionsProps) {
   const downloadLabel = filename ? `Download ${filename}` : "Download";
   const [ttlOpen, setTtlOpen] = useState(false);
 
-  const canOverrideTtl = Boolean(onCopyUrlWithTtl);
+  const canOverrideTtl = Boolean(onCopyUrlWithTtl) && !presignUnavailableReason;
 
   // Plain left-click always copies with the default TTL (one-click). The
   // per-link validity popover is opened with a right-click (context menu) —
@@ -67,17 +70,26 @@ export function FileActions({
   // components try to clone the same child and attach their own refs.
   // On the no-override branch the same tooltip-wrapped ActionIcon is rendered
   // directly, keeping visuals identical between the two paths.
-  const shareLabel = canOverrideTtl
-    ? "Copy link · right-click to set validity"
-    : "Copy shareable link";
+  const shareLabel = presignUnavailableReason
+    ? presignUnavailableReason
+    : canOverrideTtl
+      ? "Copy link · right-click to set validity"
+      : "Copy shareable link";
   const shareIcon = (
-    <Tooltip label={shareLabel} withArrow>
+    <Tooltip
+      label={shareLabel}
+      withArrow
+      multiline={Boolean(presignUnavailableReason)}
+      w={presignUnavailableReason ? 260 : undefined}
+    >
       <ActionIcon
         size="sm"
         variant="subtle"
         onClick={handleShareClick}
         onContextMenu={handleShareContextMenu}
         aria-label="Copy URL"
+        disabled={Boolean(presignUnavailableReason)}
+        data-disabled-reason={presignUnavailableReason ?? undefined}
       >
         <Share2 size={16} />
       </ActionIcon>

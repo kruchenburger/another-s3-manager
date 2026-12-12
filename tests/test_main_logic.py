@@ -1214,7 +1214,9 @@ async def test_me_role_permissions_are_computed_for_current_grants(monkeypatch, 
     patch_load_config(monkeypatch, main, {"roles": [{"name": "r", "allow_delete": False}, {"name": "other"}]})
     result = await main.get_current_user_info({"is_admin": admin, "allowed_roles": ["r", "gone"]})
     assert result["role_permissions"] == (
-        {"r": {"delete": False}, "other": {"delete": True}} if admin else {"r": {"delete": False}}
+        {"r": {"delete": False, "presign": True}, "other": {"delete": True, "presign": True}}
+        if admin
+        else {"r": {"delete": False, "presign": True}}
     )
     assert result["disable_deletion"] is False
     assert "session_identity" not in result

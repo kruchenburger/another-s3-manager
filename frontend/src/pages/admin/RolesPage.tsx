@@ -238,6 +238,23 @@ export function RolesPage() {
                         no delete
                       </Badge>
                     )}
+                    {r.sse_type && (
+                      <Badge ml="xs" variant="light" color="gray">
+                        {r.sse_type}
+                      </Badge>
+                    )}
+                    {r.sse_key_from_env && (
+                      <Badge ml="xs" variant="light" color="gray">
+                        key from environment
+                      </Badge>
+                    )}
+                    {r.sse_type === "SSE-C" &&
+                      !r.sse_key_from_env &&
+                      !r.managed_by_env && (
+                        <Badge ml="xs" variant="light" color="yellow">
+                          key not set
+                        </Badge>
+                      )}
                     {r.managed_by_env && (
                       // Click-to-open like FieldLabelWithHelp: a Tooltip can't hold a link.
                       <Popover width={280} position="top" withArrow shadow="md">

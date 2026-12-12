@@ -28,7 +28,30 @@ describe("useRolePermissions", () => {
   ])("derives permission from %j", (data, canDelete, reason) => {
     vi.mocked(useMe).mockReturnValue({ data } as never);
     const { result } = renderHook(() => useRolePermissions("r"));
-    expect(result.current).toEqual({ canDelete, reason });
+    expect(result.current).toEqual({
+      canDelete,
+      reason,
+      canPresign: true,
+      presignReason: null,
+    });
+  });
+
+  it.each([
+    [{ r: { delete: true, presign: false } }, false],
+    [{ r: { delete: true, presign: true } }, true],
+    [{ r: { delete: true } }, true],
+    [{}, true],
+  ])("derives temporary links from %j", (role_permissions, canPresign) => {
+    vi.mocked(useMe).mockReturnValue({
+      data: { disable_deletion: false, role_permissions },
+    } as never);
+    const { result } = renderHook(() => useRolePermissions("r"));
+    expect(result.current.canPresign).toBe(canPresign);
+    expect(result.current.presignReason).toBe(
+      canPresign
+        ? null
+        : "Temporary links aren't available for role 'r': its objects are encrypted with a customer key (SSE-C).",
+    );
   });
 
   it("fails closed on an error even when stale data permits deletion", () => {

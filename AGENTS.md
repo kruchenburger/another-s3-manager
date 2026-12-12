@@ -161,7 +161,31 @@ call it and translate its error.
   allowed). The `..` segment rule has one home (`paths.py`) and one SPA mirror
   (`hasDotDotSegment` in `folderOperations.ts`). MCP `presigned_url`
   uses `resolve_presigned_ttls` like web but clamps instead of rejecting; the default is
-  clamped into `[60, max]` by `storage.clamp_presigned_ttl` (also shown by `/api/config`). Limit values are resolved only by
+  clamped into `[60, max]` by `storage.clamp_presigned_ttl` (also shown by `/api/config`).
+  Server-side encryption (ASM-85) has one home, `storage/encryption.py`: the role's
+  `Encryption` value and its validation (`check_encryption_fields`: HTTPS and certificate
+  checks for SSE-C; `encryption_from_role` adds the key), the request parameters per S3
+  operation (`sse_request_params`), the presign rule (`require_role_presign_allowed`, SSE-C
+  refused, by mode only) and KMS key ID redaction (`redact_kms_key_ids`).
+  `config.resolve_role_encryption` is the only environment read: an env role reads
+  `SSE_KEY`, a file role only `ASM_SSE_KEY_<ROLE>` (`config.sse_key_env_for`; names without
+  A-Z/0-9 and two SSE-C roles on one variable are refused). A file role whose variable is set
+  is operator-managed: `config.check_sse_managed_roles` refuses web saves that create it or
+  change anything but description, buckets and `allow_delete` (422; load is unaffected), and
+  `GET /api/config` marks it `sse_key_from_env`; the SPA sends such a role back exactly as
+  received plus the three editable fields (`managedRoleEdit`). Connection flags compare as the
+  client reads them (`storage.parse_client_bool`). Startup logs one INFO line per SSE-C role
+  with its type, key variable and endpoint host: before setting `ASM_SSE_KEY_<ROLE>`, check
+  that role's endpoint in config.json — a role created in the UI may point anywhere. A missing key never stops the instance: save,
+  reload and startup accept it (startup logs one WARNING per role, `config.missing_sse_keys`)
+  and that role alone refuses its S3 requests. Unsafe or malformed setups (HTTP, certificate
+  checks off, wrong key length, collisions, invalid values) stop startup
+  (`refuse_invalid_role_encryption`, CRITICAL + exit 1). `config.require_role_presign_allowed` is the one presign entry point
+  (web `/api/me`, the presign route, MCP). `s3_client` applies the parameters with one
+  botocore `provide-client-params` handler per client and scrubs KMS key IDs from error
+  responses in an `after-call` handler; `verify=None` when checks are on, so `AWS_CA_BUNDLE`
+  is honoured. Web routes and MCP tools carry no SSE code.
+  `config` → `storage` is an allowed import (ignored edge in `access-no-adapters`). Limit values are resolved only by
   `config.py` (`resolve_max_file_size`, `resolve_presigned_ttls`,
   `resolve_max_client_load`, `resolve_global_read_cap`, `resolve_move_max_objects`).
   The MCP read cap is `access.effective_read_cap`.
@@ -177,7 +201,9 @@ call it and translate its error.
   through config's overlay).
 - `accounts/` owns the s3manager environment parser (`s3manager_env.py`, ASM-62): the
   cloudlena/s3manager `S3_<n>_*` / unnumbered variables become role dicts plus startup
-  warnings and refusals (exit 1, CRITICAL naming the variable). Pure: imports no config,
+  warnings and refusals (exit 1, CRITICAL naming the variable). `SSE_TYPE`/`SSE_KEY` map onto
+  the roles' encryption fields (not a refusal); `config.env_bootstrap` refuses invalid
+  encryption (key length, HTTPS) before the server starts. Pure: imports no config,
   Access, Storage, S3 client or framework (only the stdlib-only name rules in `utils`).
   Active only when `S3_1_NAME`, `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY` or a true `USE_IAM`
   is set and `S3MANAGER_COMPAT` is not `off`. `config.py` overlays env roles on every
@@ -439,6 +465,7 @@ Version is derived from git tag via `APP_VERSION` env var. In local development 
 | `METRICS_PASSWORD`                | No       | —                                       | Optional basic-auth password for `/metrics` (username `metrics`). If unset, endpoint is open                                                                                                            |
 | `S3MANAGER_COMPAT`                | No       | `auto`                                  | `auto` reads cloudlena/s3manager variables as read-only roles when an s3manager-specific one is set; `off` ignores them. Any other value stops startup                                                  |
 | `BASE_PATH`                       | No       | unset (root)                            | Serve under this path prefix, stripped or not by the proxy (`/teamx`). s3manager `ROOT_URL` is an alias while compat is active; both set and different, or an invalid value, stops startup              |
+| `ASM_SSE_KEY_<ROLE>`              | No       | —                                       | SSE-C key (exactly 32 bytes) of the config.json role whose upper-cased name, other characters as `_`, is `<ROLE>`. Never stored or logged; renaming the role changes the variable                       |
 
 ## Features
 
@@ -472,14 +499,14 @@ The React SPA consumes existing backend endpoints plus a small set added for SPA
 - `POST /api/buckets/{b}/move?role=...` — start a background copy-then-delete job; requires a UUID `operation_id`, items and destination; optional `new_name` for a single item. Returns 202 `{job_id}`. Roles are required on all three bucket routes.
 - `GET /api/jobs/{job_id}?failures_offset=0` — owner-only job progress and paginated failures; checks current role/bucket access.
 - `POST /api/jobs/{job_id}/cleanup` — owner-only, CSRF-protected removal of unchanged partial copies from that job. Move and cleanup obey `DISABLE_DELETION` OR config `disable_deletion`, and the role's `allow_delete`.
-- `GET /api/me` — extended to include `allowed_roles: string[]`, `role_permissions: {role: {delete: bool}}` (the role-level delete policy, already combined with the global flag; the SPA reads it through `useRolePermissions`) and `disable_deletion: bool` (env `DISABLE_DELETION` OR `config.disable_deletion`, env wins; surfaces the flag so the React UI can disable Delete controls before the user clicks)
+- `GET /api/me` — extended to include `allowed_roles: string[]`, `role_permissions: {role: {delete: bool, presign: bool}}` (the role-level delete policy, already combined with the global flag, and whether temporary links work: false for SSE-C roles; the SPA reads both through `useRolePermissions`) and `disable_deletion: bool` (env `DISABLE_DELETION` OR `config.disable_deletion`, env wins; surfaces the flag so the React UI can disable Delete controls before the user clicks)
 - `GET /api/buckets?role=...` — list buckets (already existed)
 - `GET /api/buckets/{b}/files?path=...&role=...` — list files (already existed)
 - `GET /api/buckets/{b}/files?...&client_load=1&search=<prefix>` — server-side name-prefix search: lists the current folder's immediate children (folders + files) whose name starts with `<prefix>`, case-sensitive, via S3 `ListObjectsV2(Prefix=…)`. client_load mode only (else 400). Powers the "Search on server" affordance shown when a folder is truncated.
 - `POST /api/buckets/{b}/upload` — single-file multipart upload (already existed)
 - `DELETE /api/buckets/{b}/files?path=...&role=...` — file or folder delete (already existed)
 - `GET /api/buckets/{b}/download?path=...&role=...` — streamed download (already existed; cookie-auth proxy used by Download button)
-- `GET /api/buckets/{b}/presigned?path=...&role=...&op=get[&expires_in=<seconds>]` — boto3 presigned GET URL. Lifetime defaults to `presigned_url_default_ttl` (config/env, default 1h); `expires_in` overrides it within `[60, presigned_url_max_ttl]` (else 400 `INVALID_EXPIRES_IN`). Returns `{url, expires_at, expires_in, warning?}` — `expires_in` echoes the granted TTL; `warning` is present for STS-backed roles (assume_role/profile) when the link outlives ~1h (it may expire when the role's session ends). Auto-applies a `; charset=utf-8` Content-Type override for known text extensions. Used by Copy URL (single + bulk, with a per-link "Valid for" override) and grid thumbnails.
+- `GET /api/buckets/{b}/presigned?path=...&role=...&op=get[&expires_in=<seconds>]` — boto3 presigned GET URL. Lifetime defaults to `presigned_url_default_ttl` (config/env, default 1h); `expires_in` overrides it within `[60, presigned_url_max_ttl]` (else 400 `INVALID_EXPIRES_IN`). Returns `{url, expires_at, expires_in, warning?}` — `expires_in` echoes the granted TTL; `warning` is present for STS-backed roles (assume_role/profile) when the link outlives ~1h (it may expire when the role's session ends). Auto-applies a `; charset=utf-8` Content-Type override for known text extensions. Used by Copy URL (single + bulk, with a per-link "Valid for" override) and grid thumbnails. SSE-C roles get 409 `{code: "PRESIGN_UNAVAILABLE", message}`; the SPA disables Copy URL and shows thumbnails through the download route. `GET /api/config` never returns a role's `sse_kms_key_id`; it marks a stored one with `sse_kms_key_id_set: true`, and a blank or omitted key ID on save keeps the stored one; the write-only `sse_kms_key_id_clear: true` drops it (bucket default key). Roles whose SSE-C key is set in the environment carry the response-only `sse_key_from_env: true`; `toWritableConfig` strips both markers.
 - `GET /api/admin/users` — list users with available roles (returns `{users, available_roles}`); each user's `allowed_roles` holds only roles present in config, grants to removed roles are listed in `missing_roles`
 - `POST /api/admin/users` — create user (multipart Form); 400 `Unknown role(s): …` for role names not in config
 - `PUT /api/admin/users/{u}` — update user (multipart Form, blocks self-demote); same unknown-role 400 when `allowed_roles` is sent

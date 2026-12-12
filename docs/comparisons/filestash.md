@@ -14,10 +14,10 @@ description: "Choose between one interface for several storage protocols and an 
 | AI agents         | [MCP server](../mcp.md), tokens tied to user accounts         | MCP gateway                                                   |
 | License           | MIT                                                           | AGPL-3.0                                                      |
 
-Choose **Filestash** when one team works with several protocols. Check which
+Choose Filestash when one team works with several protocols. Check which
 plugins your installation has enabled.
 
-Choose **ASM** when the storage is S3 and access is granted by bucket.
+Choose ASM when the storage is S3 and access is granted by bucket.
 
 Sources checked on 2026-12-12: [Filestash README](https://github.com/mickael-kerjean/filestash#readme),
 [plugin catalog](https://www.filestash.app/docs/plugin/) and

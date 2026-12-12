@@ -26,6 +26,8 @@ interface FileTableProps {
   onDelete: (name: string) => void;
   disableDeletion?: boolean;
   deletionReason?: string;
+  /** Why temporary links are off for this role (SSE-C); null/undefined when they work. */
+  presignUnavailableReason?: string | null;
   /** Server default presigned TTL (seconds) — forwarded to FileRow → FileActions. */
   defaultTtl?: number;
   /** Configured max presigned TTL (seconds) — forwarded to FileRow → FileActions. */
@@ -111,6 +113,7 @@ export function FileTable({
   onDelete,
   disableDeletion = true,
   deletionReason,
+  presignUnavailableReason,
   defaultTtl,
   maxTtl,
   scrollRef,
@@ -240,6 +243,7 @@ export function FileTable({
               onDelete={onDelete}
               disableDeletion={disableDeletion}
               deletionReason={deletionReason}
+              presignUnavailableReason={presignUnavailableReason}
               defaultTtl={defaultTtl}
               maxTtl={maxTtl}
             />

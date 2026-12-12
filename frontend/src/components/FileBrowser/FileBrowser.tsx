@@ -218,7 +218,11 @@ export function FileBrowser() {
   const uploadMutation = useUpload();
   const { mode, setMode } = useDisplayMode(roleId, bucket);
   const me = useMe();
-  const { canDelete, reason: deletionReason } = useRolePermissions(roleId);
+  const {
+    canDelete,
+    reason: deletionReason,
+    presignReason,
+  } = useRolePermissions(roleId);
   const disableDeletion = !canDelete;
 
   const {
@@ -1136,6 +1140,7 @@ export function FileBrowser() {
               <FileTable
                 disableDeletion={disableDeletion}
                 deletionReason={deletionReason ?? undefined}
+                presignUnavailableReason={presignReason}
                 path={pathFromUrl}
                 drag={drag}
                 onMove={openMove}
@@ -1172,6 +1177,7 @@ export function FileBrowser() {
               <FileGrid
                 disableDeletion={disableDeletion}
                 deletionReason={deletionReason ?? undefined}
+                presignUnavailableReason={presignReason}
                 drag={drag}
                 onMove={openMove}
                 files={filteredItems}
@@ -1296,6 +1302,7 @@ export function FileBrowser() {
         onDelete={() => requestDelete(Array.from(selected))}
         disableDeletion={disableDeletion}
         deletionReason={deletionReason ?? undefined}
+        presignUnavailableReason={presignReason}
         defaultTtl={presignedDefaultTtl}
         maxTtl={presignedMaxTtl}
         busy={bulkCopying}

@@ -22,6 +22,8 @@ interface FileRowActionsMenuProps {
   /** When true, Delete is rendered disabled (deletion off in server config). */
   disabled?: boolean;
   deletionReason?: string;
+  /** When set, Copy URL renders disabled with this reason (SSE-C roles). */
+  presignUnavailableReason?: string | null;
 }
 
 /** Compact touch variant of FileActions: a single ⋮ trigger + menu.
@@ -40,6 +42,7 @@ export function FileRowActionsMenu({
   onMove,
   disabled = false,
   deletionReason,
+  presignUnavailableReason,
 }: FileRowActionsMenuProps) {
   return (
     <Menu position="bottom-end" withinPortal>
@@ -59,9 +62,15 @@ export function FileRowActionsMenu({
           </Menu.Item>
         )}
         {!isDirectory && (
-          <Menu.Item leftSection={<Share2 size={14} />} onClick={onCopyUrl}>
-            Copy URL
-          </Menu.Item>
+          <Tooltip label={presignUnavailableReason} disabled={!presignUnavailableReason} multiline w={260}>
+            <Menu.Item
+              leftSection={<Share2 size={14} />}
+              onClick={onCopyUrl}
+              disabled={Boolean(presignUnavailableReason)}
+            >
+              Copy URL
+            </Menu.Item>
+          </Tooltip>
         )}
         {!isDirectory && canPreview && (
           <Menu.Item leftSection={<Eye size={14} />} onClick={onPreview}>
