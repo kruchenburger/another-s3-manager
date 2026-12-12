@@ -111,14 +111,237 @@ def test_post_file_role_naming_a_foreign_key_variable_422(app_client, config, mo
     assert "minio" not in config.CONFIG_FILE.read_text(encoding="utf-8")
 
 
-def test_post_file_role_with_its_own_variable_saves(app_client, config, monkeypatch):
-    monkeypatch.setenv("ASM_SSE_KEY_MINIO", KEY)
+def test_post_file_role_with_its_own_unset_variable_saves(app_client, config, monkeypatch):
+    """The admin chooses SSE-C first; the operator then sets ASM_SSE_KEY_MINIO and restarts."""
+    monkeypatch.delenv("ASM_SSE_KEY_MINIO", raising=False)
     _, headers = login(app_client)
     payload = config.file_config()
     payload["roles"].append(compat_role(sse_type="SSE-C", sse_customer_key_env="ASM_SSE_KEY_MINIO"))
     response = app_client.post("/api/config", json=payload, headers=headers)
     assert response.status_code == 200, response.text
-    assert KEY not in config.CONFIG_FILE.read_text(encoding="utf-8")
+    assert _saved_role(config)["sse_customer_key_env"] == "ASM_SSE_KEY_MINIO"
+    # Until the key exists the role refuses requests, naming the variable.
+    with pytest.raises(storage.InvalidEncryption, match="ASM_SSE_KEY_MINIO: is not set"):
+        config.resolve_role_encryption(_saved_role(config))
+
+
+# ---- Operator-managed SSE-C roles: the key is in the environment (item 1) ----
+
+MANAGED = {"sse_type": "SSE-C", "sse_customer_key_env": "ASM_SSE_KEY_MINIO"}
+
+
+def _post_roles(app_client, config, roles):
+    _, headers = login(app_client)
+    payload = config.file_config()
+    payload["roles"] = roles
+    return app_client.post("/api/config", json=payload, headers=headers)
+
+
+def test_web_cannot_create_a_role_whose_key_is_in_the_environment(app_client, config, monkeypatch):
+    monkeypatch.setenv("ASM_SSE_KEY_MINIO", KEY)
+    response = _post_roles(app_client, config, [compat_role(**MANAGED)])
+    assert response.status_code == 422
+    assert response.json()["detail"] == (
+        "role 'minio': ASM_SSE_KEY_MINIO is set in the environment, so an SSE-C role that reads it "
+        "can only be added in config.json; edit config.json and restart"
+    )
+    assert KEY not in response.text
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"endpoint_url": "https://attacker.example"},
+        {"use_ssl": False},
+        {"verify_ssl": False},
+        {"region": "us-west-2"},
+        {"addressing_style": "path"},
+        {"access_key_id": "OTHER"},
+        {"secret_access_key": "other-secret"},
+        {"sse_type": "SSE-S3", "sse_customer_key_env": None},
+        {"profile_name": "prod"},
+    ],
+)
+def test_web_cannot_change_connection_of_a_managed_role(app_client, config, monkeypatch, change):
+    monkeypatch.setenv("ASM_SSE_KEY_MINIO", KEY)
+    write(config, [compat_role(**MANAGED)])
+    edited = {key: value for key, value in {**compat_role(**MANAGED), **change}.items() if value is not None}
+    response = _post_roles(app_client, config, [edited])
+    assert response.status_code == 422, response.text
+    assert "its SSE-C key comes from ASM_SSE_KEY_MINIO in the environment" in response.json()["detail"]
+    assert "edit config.json and restart" in response.json()["detail"]
+    assert _saved_role(config)["endpoint_url"] == "https://minio.example:9000"
+
+
+def test_web_can_edit_description_buckets_and_delete_of_a_managed_role(app_client, config, monkeypatch):
+    monkeypatch.setenv("ASM_SSE_KEY_MINIO", KEY)
+    write(config, [compat_role(**MANAGED)])
+    # As the SPA sends it: secret blank (kept), defaults spelled out.
+    edited = {
+        **compat_role(**MANAGED),
+        "secret_access_key": "",
+        "use_ssl": True,
+        "verify_ssl": True,
+        "addressing_style": "auto",
+        "description": "new",
+        "allowed_buckets": ["b1"],
+        "allow_delete": False,
+        "sse_key_from_env": True,
+    }
+    response = _post_roles(app_client, config, [edited])
+    assert response.status_code == 200, response.text
+    saved = _saved_role(config)
+    assert saved["description"] == "new" and saved["allow_delete"] is False
+    assert saved["secret_access_key"] == SECRET
+    assert "sse_key_from_env" not in saved
+
+
+def test_web_can_delete_a_managed_role_but_not_recreate_it(app_client, config, monkeypatch):
+    monkeypatch.setenv("ASM_SSE_KEY_MINIO", KEY)
+    write(config, [compat_role(**MANAGED), compat_role(name="other")])
+    assert _post_roles(app_client, config, [compat_role(name="other", secret_access_key="")]).status_code == 200
+    recreated = compat_role(endpoint_url="https://attacker.example", **MANAGED)
+    response = _post_roles(app_client, config, [compat_role(name="other", secret_access_key=""), recreated])
+    assert response.status_code == 422
+    assert "can only be added in config.json" in response.json()["detail"]
+
+
+def test_get_config_marks_a_managed_role(app_client, config, monkeypatch):
+    monkeypatch.setenv("ASM_SSE_KEY_MINIO", KEY)
+    write(
+        config,
+        [compat_role(**MANAGED), compat_role(name="other", sse_type="SSE-C", sse_customer_key_env="ASM_SSE_KEY_OTHER")],
+    )
+    config.load_config(force_reload=True)
+    _, headers = login(app_client)
+    roles = {r["name"]: r for r in app_client.get("/api/config", headers=headers).json()["roles"]}
+    assert roles["minio"]["sse_key_from_env"] is True
+    assert "sse_key_from_env" not in roles["other"]  # variable not set: still editable
+
+
+def test_managed_role_rule_does_not_apply_on_load(config, monkeypatch):
+    """The operator edits config.json: loading a changed managed role is fine."""
+    monkeypatch.setenv("ASM_SSE_KEY_MINIO", KEY)
+    write(config, [compat_role(endpoint_url="https://moved.example", **MANAGED)])
+    assert config.load_config(force_reload=True)["roles"][0]["endpoint_url"] == "https://moved.example"
+
+
+# ---- Key variable collisions and names without A-Z/0-9 (item 2) ----
+
+
+@pytest.mark.parametrize(("first", "second"), [("a-b", "a_b"), ("Team A", "team-a"), ("ключ", "замк")])
+def test_two_sse_c_roles_on_one_variable_refused(config, first, second):
+    roles = [
+        compat_role(name=first, sse_type="SSE-C", sse_customer_key_env=config.sse_key_env_for(first)),
+        compat_role(name=second, sse_type="SSE-C", sse_customer_key_env=config.sse_key_env_for(second)),
+    ]
+    with pytest.raises(ValueError) as caught:
+        config.check_roles_encryption(roles)
+    if first == "ключ":
+        assert "rename the role" in str(caught.value)
+    else:
+        assert str(caught.value) == (
+            f"role '{second}': its SSE-C key variable {config.sse_key_env_for(second)} is also the variable "
+            f"of role '{first}'; rename one of them"
+        )
+    write(config, roles)
+    with pytest.raises(config.ConfigInvalid):
+        config.load_config(force_reload=True)
+
+
+def test_same_variable_is_fine_when_only_one_role_uses_sse_c(config):
+    config.check_roles_encryption(
+        [compat_role(name="a-b", sse_type="SSE-C", sse_customer_key_env="ASM_SSE_KEY_A_B"), compat_role(name="a_b")]
+    )
+
+
+def test_sse_c_name_without_letters_or_digits_refused(app_client, config):
+    response = _post_roles(
+        app_client, config, [compat_role(name="ключ", sse_type="SSE-C", sse_customer_key_env="ASM_SSE_KEY_____")]
+    )
+    assert response.status_code == 422
+    assert response.json()["detail"] == (
+        "role 'ключ': name: SSE-C reads its key from a variable named after the role, so the name needs "
+        "a letter A-Z or a digit; rename the role"
+    )
+
+
+# ---- Unverified TLS (item 3) ----
+
+
+def test_post_sse_c_with_verify_off_422(app_client, config):
+    response = _post_roles(
+        app_client, config, [compat_role(verify_ssl=False, sse_type="SSE-C", sse_customer_key_env="ASM_SSE_KEY_MINIO")]
+    )
+    assert response.status_code == 422
+    assert "verify_ssl" in response.json()["detail"] and "AWS_CA_BUNDLE" in response.json()["detail"]
+
+
+def test_env_sse_c_with_skip_verification_refused_at_bootstrap(config, monkeypatch):
+    set_env(monkeypatch, {**SSE_C_ENV, "SSE_KEY": KEY, "S3_1_SKIP_SSL_VERIFICATION": "true"})
+    report = config.env_bootstrap()
+    assert report.roles == ()
+    assert len(report.errors) == 1
+    assert report.errors[0].startswith("S3_1_SKIP_SSL_VERIFICATION: SSE-C sends the key with every request")
+
+
+# ---- Clearing a stored KMS key ID (item 5) ----
+
+
+@pytest.mark.parametrize("sent", [{}, {"sse_kms_key_id": ""}, {"sse_kms_key_id": "***REDACTED***"}])
+def test_clear_flag_drops_the_stored_kms_key_id(app_client, config, sent):
+    write(config, [compat_role(sse_type="SSE-KMS", sse_kms_key_id=KMS_ID)])
+    edited = {**compat_role(sse_type="SSE-KMS", secret_access_key=""), **sent, "sse_kms_key_id_clear": True}
+    response = _post_roles(app_client, config, [edited])
+    assert response.status_code == 200, response.text
+    saved = _saved_role(config)
+    assert "sse_kms_key_id" not in saved and "sse_kms_key_id_clear" not in saved
+    assert saved["sse_type"] == "SSE-KMS"
+
+
+def test_clear_flag_keeps_a_newly_sent_kms_key_id(app_client, config):
+    write(config, [compat_role(sse_type="SSE-KMS", sse_kms_key_id=KMS_ID)])
+    edited = {
+        **compat_role(sse_type="SSE-KMS", secret_access_key=""),
+        "sse_kms_key_id": "alias/new",
+        "sse_kms_key_id_clear": True,
+    }
+    assert _post_roles(app_client, config, [edited]).status_code == 200
+    assert _saved_role(config)["sse_kms_key_id"] == "alias/new"
+
+
+def test_clear_flag_must_be_boolean(app_client, config):
+    write(config, [compat_role(sse_type="SSE-KMS", sse_kms_key_id=KMS_ID)])
+    edited = {**compat_role(sse_type="SSE-KMS", secret_access_key=""), "sse_kms_key_id_clear": "yes"}
+    response = _post_roles(app_client, config, [edited])
+    assert response.status_code == 422
+    assert _saved_role(config)["sse_kms_key_id"] == KMS_ID
+
+
+# ---- Startup (smoke finding) ----
+
+
+def test_startup_check_refuses_a_missing_key_but_load_does_not(config, monkeypatch):
+    monkeypatch.delenv("ASM_SSE_KEY_MINIO", raising=False)
+    write(config, [compat_role(**MANAGED)])
+    config.load_config(force_reload=True)  # running process: the role refuses its requests instead
+    with pytest.raises(ValueError) as caught:
+        config.check_file_roles_encryption_at_startup()
+    assert str(caught.value) == "role 'minio': ASM_SSE_KEY_MINIO: is not set; it must hold the 32-byte SSE-C key"
+
+
+def test_startup_check_ignores_unparsable_files(config):
+    config.CONFIG_FILE.write_text("{not json", encoding="utf-8")
+    config.check_file_roles_encryption_at_startup()
+
+
+def test_presign_service_answers_for_a_role_without_its_key(config, monkeypatch):
+    monkeypatch.delenv("ASM_SSE_KEY_MINIO", raising=False)
+    cfg = {"roles": [compat_role(**MANAGED), compat_role(name="plain")]}
+    with pytest.raises(storage.PresignUnavailable):
+        config.require_role_presign_allowed("minio", cfg)
+    config.require_role_presign_allowed("plain", cfg)
+    config.require_role_presign_allowed("unknown", cfg)
 
 
 def test_file_role_naming_sse_key_is_config_invalid(config, monkeypatch):
@@ -129,11 +352,10 @@ def test_file_role_naming_sse_key_is_config_invalid(config, monkeypatch):
     assert "must be ASM_SSE_KEY_MINIO" in str(caught.value)
 
 
-def test_missing_variable_is_config_invalid_naming_it(config):
+def test_missing_variable_is_not_config_invalid(config):
+    """Reloads accept it (the role refuses its requests); startup refuses it (see below)."""
     write(config, [compat_role(sse_type="SSE-C", sse_customer_key_env="ASM_SSE_KEY_MINIO")])
-    with pytest.raises(config.ConfigInvalid) as caught:
-        config.load_config(force_reload=True)
-    assert str(caught.value) == ("role 'minio': ASM_SSE_KEY_MINIO: is not set; it must hold the 32-byte SSE-C key")
+    config.load_config(force_reload=True)
 
 
 @pytest.mark.parametrize(
@@ -156,17 +378,26 @@ def test_invalid_file_role_is_config_invalid(config, monkeypatch, fields, reason
     assert KMS_ID not in str(caught.value) and KEY not in str(caught.value)
 
 
-def test_post_invalid_role_422(app_client, config, monkeypatch):
-    monkeypatch.setenv("ASM_SSE_KEY_MINIO", "k" * 31)
+def test_post_invalid_role_422(app_client, config):
     _, headers = login(app_client)
     payload = config.file_config()
-    payload["roles"].append(compat_role(sse_type="SSE-C", sse_customer_key_env="ASM_SSE_KEY_MINIO"))
+    payload["roles"].append(compat_role(sse_type="SSE-C", sse_customer_key_env="ASM_SSE_KEY_MINIO", use_ssl=False))
     response = app_client.post("/api/config", json=payload, headers=headers)
     assert response.status_code == 422
     assert response.json()["detail"] == (
-        "role 'minio': ASM_SSE_KEY_MINIO: the SSE-C key must be exactly 32 bytes (the value's UTF-8 bytes, not base64)"
+        "role 'minio': endpoint: SSE-C sends the key with every request; use an HTTPS endpoint"
     )
     assert "minio" not in config.CONFIG_FILE.read_text(encoding="utf-8")
+
+
+def test_short_key_in_the_environment_is_config_invalid(config, monkeypatch):
+    monkeypatch.setenv("ASM_SSE_KEY_MINIO", "k" * 31)
+    write(config, [compat_role(sse_type="SSE-C", sse_customer_key_env="ASM_SSE_KEY_MINIO")])
+    with pytest.raises(config.ConfigInvalid) as caught:
+        config.load_config(force_reload=True)
+    assert str(caught.value) == (
+        "role 'minio': ASM_SSE_KEY_MINIO: the SSE-C key must be exactly 32 bytes (the value's UTF-8 bytes, not base64)"
+    )
 
 
 @pytest.mark.parametrize("key", ["k" * 31, "k" * 33, "é" * 32])

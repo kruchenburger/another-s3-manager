@@ -41,11 +41,18 @@ describe("toWritableConfig encryption", () => {
     const withMarker = {
       ...config,
       roles: [
-        { name: "Kms", type: "default", sse_type: "SSE-KMS", sse_kms_key_id_set: true },
+        {
+          name: "Kms",
+          type: "default",
+          sse_type: "SSE-KMS",
+          sse_kms_key_id_set: true,
+          sse_key_from_env: true,
+        },
       ],
     } as unknown as AppConfig;
     const [role] = toWritableConfig(withMarker).roles;
     expect(role).not.toHaveProperty("sse_kms_key_id_set");
+    expect(role).not.toHaveProperty("sse_key_from_env");
     expect(role!.sse_type).toBe("SSE-KMS");
   });
 });

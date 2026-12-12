@@ -225,6 +225,11 @@ export interface AppRole {
   // Response-only (GET /api/config): a KMS key ID is stored for this role.
   // toWritableConfig drops it from saves.
   sse_kms_key_id_set?: boolean;
+  // Write-only: drop the stored KMS key ID (use the bucket's default key).
+  sse_kms_key_id_clear?: boolean;
+  // Response-only (GET /api/config): an SSE-C role whose key variable is set in the
+  // environment. Its connection fields are operator-managed (edit config.json).
+  sse_key_from_env?: boolean;
   // Response-only (GET /api/config): the role is set by environment variables,
   // read-only in the UI and left out of save payloads.
   managed_by_env?: boolean;

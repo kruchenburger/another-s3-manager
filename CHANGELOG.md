@@ -18,14 +18,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   variable `ASM_SSE_KEY_<ROLE NAME>` (upper-cased, other characters become `_`); renaming
   the role changes the variable. `SSE_KEY` is for the s3manager environment roles only,
   so an admin can't point a role at an endpoint they control and have ASM send it
-  someone else's key. The KMS key ID stays in the export but never appears in
-  `GET /api/config` or the logs.
+  someone else's key. Two SSE-C roles may not map to one variable (`a-b` and `a_b`), and
+  an SSE-C role's name needs a letter A-Z or a digit.
+- A file role whose SSE-C key variable is set is operator-managed: the web API can't create
+  it, and only its description, buckets and delete permission can change there (422
+  otherwise: edit `config.json` and restart). Deleting it from the web stays possible.
+  The Roles page marks it "key from environment" and locks its connection fields. Choosing
+  SSE-C before the variable exists saves; the role refuses requests until the key is set
+  and ASM restarts.
+- The KMS key ID stays in the export but never appears in `GET /api/config`, the logs or
+  error texts: S3 error messages lose the role's key ID and any KMS ARN before they reach
+  an HTTP answer, an MCP error or a log line. The Roles form can switch a stored key ID back
+  to the bucket's default key.
 
 ### Changed
 
 - `SSE_TYPE` no longer stops startup; it maps onto the environment roles as above.
-  Startup still refuses an SSE-C key that is not exactly 32 bytes, a missing key
-  variable, and SSE-C over plain HTTP (the key travels with every request).
+  Startup refuses, with one CRITICAL line naming the role and variable and exit code 1,
+  an SSE-C key that is not exactly 32 bytes, a missing key variable, SSE-C over plain HTTP
+  and SSE-C with certificate checks off (`verify_ssl: false`,
+  `S3_<n>_SKIP_SSL_VERIFICATION=true`): the key travels with every request. Trust a
+  self-signed endpoint with `AWS_CA_BUNDLE`, which ASM now honours whenever checks are on.
 - Temporary links are refused for SSE-C roles (409 `PRESIGN_UNAVAILABLE`, MCP error of the
   same code): a link can't carry the customer key. Copy URL is disabled with the reason in
   the UI; download, preview and grid thumbnails go through ASM.

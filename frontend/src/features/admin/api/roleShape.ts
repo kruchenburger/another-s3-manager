@@ -13,7 +13,10 @@ function encryptionFields(role: AppRole): Partial<AppRole> {
   const mode = role.sse_type ?? null;
   const fields: Partial<AppRole> = { sse_type: mode };
   const kmsKeyId = role.sse_kms_key_id?.trim();
-  if (mode === "SSE-KMS" && kmsKeyId) fields.sse_kms_key_id = kmsKeyId;
+  // "Use the bucket's default key" wins over a typed ID (the input is disabled then).
+  if (mode === "SSE-KMS" && role.sse_kms_key_id_clear)
+    fields.sse_kms_key_id_clear = true;
+  else if (mode === "SSE-KMS" && kmsKeyId) fields.sse_kms_key_id = kmsKeyId;
   if (mode === "SSE-C") fields.sse_customer_key_env = sseKeyEnvFor(role.name);
   return fields;
 }
@@ -26,6 +29,27 @@ function encryptionFields(role: AppRole): Partial<AppRole> {
  */
 export function sseKeyEnvFor(roleName: string): string {
   return `ASM_SSE_KEY_${roleName.toUpperCase().replace(/[^A-Z0-9]/g, "_")}`;
+}
+
+/**
+ * Mirrors config.check_roles_encryption's naming rules for an SSE-C role: the name needs
+ * a letter A-Z or a digit, and no other SSE-C role may map to the same variable
+ * (`a-b` and `a_b` both read ASM_SSE_KEY_A_B). `otherRoles` excludes the role itself.
+ */
+export function sseKeyEnvError(
+  roleName: string,
+  otherRoles: Pick<AppRole, "name" | "sse_type">[],
+): string | null {
+  if (!/[A-Z0-9]/.test(roleName.toUpperCase())) {
+    return "SSE-C reads its key from a variable named after the role, so the name needs a letter A-Z or a digit; rename the role";
+  }
+  const variable = sseKeyEnvFor(roleName);
+  const clash = otherRoles.find(
+    (r) => r.sse_type === "SSE-C" && sseKeyEnvFor(r.name) === variable,
+  );
+  return clash
+    ? `Role '${clash.name}' already reads its key from ${variable}; rename one of them`
+    : null;
 }
 
 /**

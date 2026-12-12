@@ -17,6 +17,8 @@ import re
 from contextvars import ContextVar
 from typing import ClassVar
 
+from another_s3_manager import storage
+
 safe_storage_logging = ContextVar("safe_storage_logging", default=False)
 
 
@@ -288,7 +290,8 @@ def classify_boto_error(error: BaseException) -> S3OperationError:
     if isinstance(response, dict):
         err_dict = response.get("Error", {}) if isinstance(response.get("Error"), dict) else {}
         code = str(err_dict.get("Code") or "Unknown")
-        message = str(err_dict.get("Message") or str(error) or "S3 error")
+        # Second line of defence after the client's after-call scrub: no KMS ARN in any detail.
+        message = storage.redact_kms_key_ids(str(err_dict.get("Message") or str(error) or "S3 error"))
         http_status = 500
         meta = response.get("ResponseMetadata", {})
         if isinstance(meta, dict):

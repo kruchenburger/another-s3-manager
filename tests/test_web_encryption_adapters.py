@@ -111,3 +111,59 @@ def test_startup_logs_encryption_without_values(monkeypatch, tmp_path, main_log)
         "role s3: server-side encryption SSE-S3",
     ]
     assert KMS_ID not in main_log.text and KEY not in main_log.text
+
+
+@pytest.mark.parametrize(
+    ("fields", "expected"),
+    [
+        (
+            {"sse_customer_key_env": "ASM_SSE_KEY_SSEC"},
+            "config.json: role 'ssec': ASM_SSE_KEY_SSEC: is not set; it must hold the 32-byte SSE-C key",
+        ),
+        (
+            {"sse_customer_key_env": "ASM_SSE_KEY_SSEC", "endpoint_url": "http://minio:9000", "use_ssl": False},
+            "config.json: role 'ssec': endpoint: SSE-C sends the key with every request; use an HTTPS endpoint",
+        ),
+    ],
+    ids=["missing-key", "http-endpoint"],
+)
+def test_serve_refuses_invalid_file_role_encryption_with_exit_1(tmp_path, fields, expected):
+    """The image entry point: one CRITICAL line naming the role and variable, exit 1, no traceback."""
+    import json
+    import os
+    import subprocess
+    import sys
+
+    role = {
+        "name": "ssec",
+        "type": "s3_compatible",
+        "access_key_id": "AK",
+        "secret_access_key": "file-secret-9c1e",
+        "endpoint_url": "https://minio:9000",
+        "sse_type": "SSE-C",
+        **fields,
+    }
+    (tmp_path / "config.json").write_text(json.dumps({"roles": [role]}), encoding="utf-8")
+    env = {key: value for key, value in os.environ.items() if not key.startswith(("S3_", "ASM_SSE_KEY_"))}
+    env.pop("SSE_KEY", None)
+    env.pop("SSE_TYPE", None)
+    env.update(
+        {
+            "DATA_DIR": str(tmp_path),
+            "JWT_SECRET_KEY": "test-secret-key",
+            "S3_FILE_MANAGER_CONFIG": str(tmp_path / "config.json"),
+        }
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", "from another_s3_manager.main import serve; serve()"],
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 1, output
+    assert expected in output
+    assert "CRITICAL" in output
+    assert "Traceback" not in output and "file-secret-9c1e" not in output

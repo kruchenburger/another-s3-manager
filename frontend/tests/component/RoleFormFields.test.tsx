@@ -29,6 +29,7 @@ function renderFields(props: {
   step: "type" | "credentials" | "all";
   mode?: "create" | "edit";
   disabled?: boolean;
+  connectionLocked?: boolean;
 }) {
   const form = makeForm(props.initial ?? {});
   return render(
@@ -38,6 +39,7 @@ function renderFields(props: {
         step={props.step}
         mode={props.mode ?? "create"}
         disabled={props.disabled}
+        connectionLocked={props.connectionLocked}
       />
     </MantineProvider>,
   );
@@ -172,5 +174,47 @@ describe("RoleFormFields encryption", () => {
     expect(variable).toHaveValue("ASM_SSE_KEY_TEAM_A");
     expect(variable).toHaveAttribute("readonly");
     expect(screen.queryByLabelText(/KMS key ID/)).not.toBeInTheDocument();
+  });
+});
+
+describe("RoleFormFields operator-managed SSE-C role", () => {
+  const managed: Partial<AppRole> = {
+    type: "s3_compatible",
+    name: "vault",
+    endpoint_url: "https://minio:9000",
+    sse_type: "SSE-C",
+    sse_key_from_env: true,
+  };
+
+  it("locks connection and encryption fields, keeps description, buckets and delete editable", () => {
+    renderFields({ step: "all", mode: "edit", initial: managed, connectionLocked: true });
+    expect(screen.getByText("Key from environment")).toBeInTheDocument();
+    expect(screen.getByLabelText(/Endpoint URL/)).toBeDisabled();
+    expect(screen.getByLabelText(/Access key ID/)).toBeDisabled();
+    expect(screen.getByLabelText("Verify SSL")).toBeDisabled();
+    expect(screen.getByLabelText(/^Description/)).not.toBeDisabled();
+    expect(screen.getByRole("switch", { name: /Allow deleting files/ })).not.toBeDisabled();
+    expect(screen.getByLabelText(/Key variable/)).toHaveValue("ASM_SSE_KEY_VAULT");
+  });
+
+  it("tells the admin to set the variable and restart while the key is missing", () => {
+    renderFields({
+      step: "all",
+      initial: { ...managed, sse_key_from_env: false },
+    });
+    expect(
+      screen.getByText(/Set ASM_SSE_KEY_VAULT to exactly 32 bytes and restart ASM/),
+    ).toBeInTheDocument();
+  });
+
+  it("offers the bucket's default key when a KMS key ID is stored", () => {
+    renderFields({
+      step: "all",
+      mode: "edit",
+      initial: { type: "default", sse_type: "SSE-KMS", sse_kms_key_id_set: true },
+    });
+    expect(
+      screen.getByLabelText("Use the bucket's default key instead of the stored key ID"),
+    ).toBeInTheDocument();
   });
 });

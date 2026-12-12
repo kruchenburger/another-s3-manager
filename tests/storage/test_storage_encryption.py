@@ -88,9 +88,7 @@ def test_kms_key_id_length_bounds_accepted():
         assert storage.encryption_from_role(role(sse_type="SSE-KMS", sse_kms_key_id=value), None).kms_key_id == value
 
 
-@pytest.mark.parametrize(
-    "key", [b"k" * 31, b"k" * 33, "é" * 32, b"", None], ids=["31", "33", "32-char-multibyte", "0", "none"]
-)
+@pytest.mark.parametrize("key", [b"k" * 31, b"k" * 33, "é" * 32, b""], ids=["31", "33", "32-char-multibyte", "0"])
 def test_customer_key_must_be_32_bytes(key):
     if isinstance(key, str):
         key = key.encode("utf-8")  # 32 characters, 64 bytes
@@ -100,6 +98,67 @@ def test_customer_key_must_be_32_bytes(key):
     assert str(caught.value) == (
         "ASM_SSE_KEY_A: the SSE-C key must be exactly 32 bytes (the value's UTF-8 bytes, not base64)"
     )
+
+
+def test_customer_key_missing_names_the_variable():
+    with pytest.raises(storage.InvalidEncryption) as caught:
+        storage.encryption_from_role(role(sse_type="SSE-C", sse_customer_key_env="ASM_SSE_KEY_A"), None)
+    assert str(caught.value) == "ASM_SSE_KEY_A: is not set; it must hold the 32-byte SSE-C key"
+
+
+def test_field_check_needs_no_key():
+    """Saves validate SSE-C before its variable is set; the key is checked per request."""
+    storage.check_encryption_fields(role(sse_type="SSE-C", sse_customer_key_env="ASM_SSE_KEY_A"))
+
+
+@pytest.mark.parametrize("value", [False, "false", "0", "no", 0])
+def test_sse_c_requires_certificate_checks(value):
+    with pytest.raises(storage.InvalidEncryption) as caught:
+        storage.encryption_from_role(role(sse_type="SSE-C", sse_customer_key_env="SSE_KEY", verify_ssl=value), KEY)
+    assert caught.value.field == "verify_ssl"
+    assert "AWS_CA_BUNDLE" in caught.value.reason
+
+
+@pytest.mark.parametrize("value", [None, True, "true", "1"])
+def test_sse_c_with_certificate_checks_accepted(value):
+    fields = {} if value is None else {"verify_ssl": value}
+    assert storage.encryption_from_role(role(sse_type="SSE-C", sse_customer_key_env="SSE_KEY", **fields), KEY)
+
+
+@pytest.mark.parametrize("mode", ["SSE-S3", "SSE-KMS", None])
+def test_unverified_tls_is_fine_without_a_customer_key(mode):
+    storage.encryption_from_role(role(sse_type=mode, verify_ssl=False), None)
+
+
+@pytest.mark.parametrize(
+    ("mode", "allowed"), [("SSE-C", False), ("SSE-KMS", True), ("SSE-S3", True), (None, True), ("bogus", True)]
+)
+def test_role_presign_rule_reads_the_mode_only(mode, allowed):
+    target = role(sse_type=mode)  # no key, no variable: the rule needs neither
+    if allowed:
+        storage.require_role_presign_allowed(target)
+    else:
+        with pytest.raises(storage.PresignUnavailable) as caught:
+            storage.require_role_presign_allowed(target)
+        assert caught.value.role == "r"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"Access denied for {KMS_ID} while encrypting",
+        "The alias arn:aws:kms:us-east-1:111122223333:alias/team does not exist",
+        "Key 'arn:aws-us-gov:kms:us-gov-west-1:111122223333:key/abc' is disabled",
+    ],
+)
+def test_kms_arns_are_redacted(text):
+    out = storage.redact_kms_key_ids(text)
+    assert "arn:aws" not in out and "[KMS key]" in out
+
+
+def test_configured_kms_key_id_is_redacted():
+    out = storage.redact_kms_key_ids("KMS key asm-smoke-key is not found", "asm-smoke-key")
+    assert out == "KMS key [KMS key] is not found"
 
 
 @pytest.mark.parametrize(

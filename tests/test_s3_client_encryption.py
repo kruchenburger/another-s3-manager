@@ -265,3 +265,48 @@ def test_presign_ok_for_kms(moto_s3, monkeypatch, user):
     _encrypted(moto_s3, monkeypatch, "SSE-KMS")
     url = s3_client.generate_presigned_url_for_role("Default", BUCKET, "a.txt", user)
     assert url.startswith("https://") and "server-side-encryption" not in url.lower()
+
+
+# ---- KMS key IDs never leave through S3 error texts (review item 4) ----
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        f"The KMS key {KMS_ID} is disabled",
+        "User is not authorized to use arn:aws:kms:eu-central-1:111122223333:key/1234abcd-12ab",
+    ],
+)
+def test_error_texts_lose_the_kms_key_id(moto_s3, monkeypatch, message):
+    from botocore.exceptions import ClientError
+    from botocore.stub import Stubber
+
+    from another_s3_manager.errors import classify_boto_error
+
+    _encrypted(moto_s3, monkeypatch, "SSE-KMS")
+    client = s3_client.get_s3_client("Default")
+    with Stubber(client) as stub:
+        stub.add_client_error("put_object", service_error_code="KMS.DisabledException", service_message=message)
+        with pytest.raises(ClientError) as caught:
+            client.put_object(Bucket=BUCKET, Key="k", Body=b"x")
+    texts = [str(caught.value), str(classify_boto_error(caught.value))]
+    for text in texts:
+        assert KMS_ID not in text and "arn:aws:kms" not in text
+        assert "[KMS key]" in text
+
+
+def test_classifier_redacts_kms_arns_without_the_client_handler():
+    from botocore.exceptions import ClientError
+
+    from another_s3_manager.errors import classify_boto_error
+
+    error = ClientError(
+        {"Error": {"Code": "AccessDenied", "Message": "no access to arn:aws:kms:us-east-1:1:key/x"}}, "PutObject"
+    )
+    assert "arn:aws:kms" not in str(classify_boto_error(error))
+
+
+def test_ca_bundle_reaches_botocore_when_checks_are_on(monkeypatch, tmp_path):
+    """verify=None lets botocore read AWS_CA_BUNDLE (a self-signed SSE-C endpoint is trusted, not skipped)."""
+    assert s3_client._verify_arg(True) is None
+    assert s3_client._verify_arg(False) is False

@@ -10,7 +10,11 @@ import {
 import { useEffect, useState } from "react";
 import { useForm } from "@mantine/form";
 import { notifications } from "@mantine/notifications";
-import { roleAllowsDelete, stripIrrelevantFields } from "@/features/admin/api/roleShape";
+import {
+  roleAllowsDelete,
+  sseKeyEnvError,
+  stripIrrelevantFields,
+} from "@/features/admin/api/roleShape";
 import { RoleFormFields } from "@/components/Admin/RoleFormFields";
 import type { AppConfig, AppRole } from "@/types/api";
 
@@ -45,6 +49,8 @@ const EMPTY_ROLE = {
   sse_kms_key_id: "",
   sse_customer_key_env: "",
   sse_kms_key_id_set: false,
+  sse_kms_key_id_clear: false,
+  sse_key_from_env: false,
 } as AppRole;
 
 interface RoleDrawerProps {
@@ -142,6 +148,16 @@ export function RoleDrawer({
         values.type === "s3_compatible" && (!v || v.trim().length === 0)
           ? "Required for s3_compatible type"
           : null,
+      sse_type: (v, values) => {
+        if (v !== "SSE-C") return null;
+        if (values.type === "s3_compatible" && values.verify_ssl === false) {
+          return "SSE-C sends the key with every request; turn Verify SSL on (trust a self-signed endpoint with AWS_CA_BUNDLE)";
+        }
+        const others = (config?.roles ?? []).filter(
+          (r) => r.name !== (initialRole?.name ?? values.name) && !r.managed_by_env,
+        );
+        return sseKeyEnvError(values.name, others);
+      },
     },
   });
 
@@ -184,6 +200,7 @@ export function RoleDrawer({
         // Hidden by the API like the secret: blank keeps the stored key ID.
         sse_type: initialRole.sse_type ?? null,
         sse_kms_key_id: "",
+        sse_kms_key_id_clear: false,
       };
       form.setInitialValues(populated);
       form.setValues(populated);
@@ -371,6 +388,7 @@ export function RoleDrawer({
               form={form}
               disabled={readOnly}
               mode="edit"
+              connectionLocked={initialRole?.sse_key_from_env === true}
               invalidDeletePermission={
                 initialRole !== undefined &&
                 Object.prototype.hasOwnProperty.call(initialRole, "allow_delete") &&

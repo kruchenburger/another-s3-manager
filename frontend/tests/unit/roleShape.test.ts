@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   roleAllowsDelete,
+  sseKeyEnvError,
   sseKeyEnvFor,
   stripIrrelevantFields,
 } from "@/features/admin/api/roleShape";
@@ -70,5 +71,47 @@ describe("stripIrrelevantFields encryption", () => {
     ["Prod R2.eu", "ASM_SSE_KEY_PROD_R2_EU"],
   ])("maps role %s to %s like the server", (name, variable) => {
     expect(sseKeyEnvFor(name)).toBe(variable);
+  });
+});
+
+describe("KMS key ID clearing", () => {
+  const base = { name: "k", type: "default", sse_type: "SSE-KMS" } as AppRole;
+
+  it("sends the clear flag instead of a typed key ID", () => {
+    const out = stripIrrelevantFields({
+      ...base,
+      sse_kms_key_id: "alias/typed",
+      sse_kms_key_id_clear: true,
+    });
+    expect(out.sse_kms_key_id_clear).toBe(true);
+    expect(out).not.toHaveProperty("sse_kms_key_id");
+  });
+
+  it("never sends the flag outside SSE-KMS", () => {
+    const out = stripIrrelevantFields({
+      ...base,
+      sse_type: "SSE-S3",
+      sse_kms_key_id_clear: true,
+    });
+    expect(out).not.toHaveProperty("sse_kms_key_id_clear");
+  });
+});
+
+describe("sseKeyEnvError (mirrors config.check_roles_encryption)", () => {
+  it("refuses a name without A-Z or 0-9", () => {
+    expect(sseKeyEnvError("ключ", [])).toMatch(/rename the role/);
+  });
+
+  it.each([
+    ["a_b", "a-b"],
+    ["team-a", "Team A"],
+  ])("refuses %s when SSE-C role %s maps to the same variable", (name, other) => {
+    expect(sseKeyEnvError(name, [{ name: other, sse_type: "SSE-C" }])).toBe(
+      `Role '${other}' already reads its key from ${sseKeyEnvFor(name)}; rename one of them`,
+    );
+  });
+
+  it("ignores roles that don't use SSE-C", () => {
+    expect(sseKeyEnvError("a_b", [{ name: "a-b", sse_type: "SSE-S3" }])).toBeNull();
   });
 });

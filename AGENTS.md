@@ -159,12 +159,22 @@ call it and translate its error.
   uses `resolve_presigned_ttls` like web but clamps instead of rejecting; the default is
   clamped into `[60, max]` by `storage.clamp_presigned_ttl` (also shown by `/api/config`).
   Server-side encryption (ASM-85) has one home, `storage/encryption.py`: the role's
-  `Encryption` value and its validation (`encryption_from_role`), the request parameters per
-  S3 operation (`sse_request_params`) and the presign rule (`require_presign_allowed`, SSE-C
-  refused). `config.resolve_role_encryption` is the only environment read: an env role reads
-  `SSE_KEY`, a file role only `ASM_SSE_KEY_<ROLE>` (`config.sse_key_env_for`), so the variable
-  binds the key to the role. `s3_client` applies the parameters with one botocore
-  `provide-client-params` handler per client; web routes and MCP tools carry no SSE code.
+  `Encryption` value and its validation (`check_encryption_fields`: HTTPS and certificate
+  checks for SSE-C; `encryption_from_role` adds the key), the request parameters per S3
+  operation (`sse_request_params`), the presign rule (`require_role_presign_allowed`, SSE-C
+  refused, by mode only) and KMS key ID redaction (`redact_kms_key_ids`).
+  `config.resolve_role_encryption` is the only environment read: an env role reads
+  `SSE_KEY`, a file role only `ASM_SSE_KEY_<ROLE>` (`config.sse_key_env_for`; names without
+  A-Z/0-9 and two SSE-C roles on one variable are refused). A file role whose variable is set
+  is operator-managed: `config.check_sse_managed_roles` refuses web saves that create it or
+  change anything but description, buckets and `allow_delete` (422; load is unaffected), and
+  `GET /api/config` marks it `sse_key_from_env`. A missing key is accepted on save and reload
+  (the role refuses its requests) and refused at startup (`refuse_invalid_role_encryption`,
+  CRITICAL + exit 1). `config.require_role_presign_allowed` is the one presign entry point
+  (web `/api/me`, the presign route, MCP). `s3_client` applies the parameters with one
+  botocore `provide-client-params` handler per client and scrubs KMS key IDs from error
+  responses in an `after-call` handler; `verify=None` when checks are on, so `AWS_CA_BUNDLE`
+  is honoured. Web routes and MCP tools carry no SSE code.
   `config` → `storage` is an allowed import (ignored edge in `access-no-adapters`). Limit values are resolved only by
   `config.py` (`resolve_max_file_size`, `resolve_presigned_ttls`,
   `resolve_max_client_load`, `resolve_global_read_cap`, `resolve_move_max_objects`).
@@ -467,7 +477,7 @@ The React SPA consumes existing backend endpoints plus a small set added for SPA
 - `POST /api/buckets/{b}/upload` — single-file multipart upload (already existed)
 - `DELETE /api/buckets/{b}/files?path=...&role=...` — file or folder delete (already existed)
 - `GET /api/buckets/{b}/download?path=...&role=...` — streamed download (already existed; cookie-auth proxy used by Download button)
-- `GET /api/buckets/{b}/presigned?path=...&role=...&op=get[&expires_in=<seconds>]` — boto3 presigned GET URL. Lifetime defaults to `presigned_url_default_ttl` (config/env, default 1h); `expires_in` overrides it within `[60, presigned_url_max_ttl]` (else 400 `INVALID_EXPIRES_IN`). Returns `{url, expires_at, expires_in, warning?}` — `expires_in` echoes the granted TTL; `warning` is present for STS-backed roles (assume_role/profile) when the link outlives ~1h (it may expire when the role's session ends). Auto-applies a `; charset=utf-8` Content-Type override for known text extensions. Used by Copy URL (single + bulk, with a per-link "Valid for" override) and grid thumbnails. SSE-C roles get 409 `{code: "PRESIGN_UNAVAILABLE", message}`; the SPA disables Copy URL and shows thumbnails through the download route. `GET /api/config` never returns a role's `sse_kms_key_id`; it marks a stored one with `sse_kms_key_id_set: true`, and a blank or omitted key ID on save keeps the stored one.
+- `GET /api/buckets/{b}/presigned?path=...&role=...&op=get[&expires_in=<seconds>]` — boto3 presigned GET URL. Lifetime defaults to `presigned_url_default_ttl` (config/env, default 1h); `expires_in` overrides it within `[60, presigned_url_max_ttl]` (else 400 `INVALID_EXPIRES_IN`). Returns `{url, expires_at, expires_in, warning?}` — `expires_in` echoes the granted TTL; `warning` is present for STS-backed roles (assume_role/profile) when the link outlives ~1h (it may expire when the role's session ends). Auto-applies a `; charset=utf-8` Content-Type override for known text extensions. Used by Copy URL (single + bulk, with a per-link "Valid for" override) and grid thumbnails. SSE-C roles get 409 `{code: "PRESIGN_UNAVAILABLE", message}`; the SPA disables Copy URL and shows thumbnails through the download route. `GET /api/config` never returns a role's `sse_kms_key_id`; it marks a stored one with `sse_kms_key_id_set: true`, and a blank or omitted key ID on save keeps the stored one; the write-only `sse_kms_key_id_clear: true` drops it (bucket default key). Roles whose SSE-C key is set in the environment carry the response-only `sse_key_from_env: true`; `toWritableConfig` strips both markers.
 - `GET /api/admin/users` — list users with available roles (returns `{users, available_roles}`); each user's `allowed_roles` holds only roles present in config, grants to removed roles are listed in `missing_roles`
 - `POST /api/admin/users` — create user (multipart Form); 400 `Unknown role(s): …` for role names not in config
 - `PUT /api/admin/users/{u}` — update user (multipart Form, blocks self-demote); same unknown-role 400 when `allowed_roles` is sent

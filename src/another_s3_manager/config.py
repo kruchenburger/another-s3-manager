@@ -179,7 +179,13 @@ def env_bootstrap() -> accounts.EnvBootstrap:
         try:
             resolve_role_encryption(role, from_env=True)
         except storage.InvalidEncryption as error:
-            where = source if error.field == "endpoint" else _ENV_SSE_VARIABLES.get(error.field, error.field)
+            if error.field == "endpoint":
+                where = source
+            elif error.field == "verify_ssl":
+                prefix = source[:-1] if source.endswith("_*") else ""
+                where = f"{prefix}SKIP_SSL_VERIFICATION"
+            else:
+                where = _ENV_SSE_VARIABLES.get(error.field, error.field)
             line = f"{where}: {error.reason}"
             if line not in errors:
                 errors.append(line)
@@ -353,9 +359,19 @@ def merge_role_security_fields(new_roles: list[dict], old_roles: list[dict]) -> 
         if "allow_delete" in role and type(role["allow_delete"]) is not bool:
             raise ValueError("allow_delete must be boolean")
         role.pop("sse_kms_key_id_set", None)
+        role.pop("sse_key_from_env", None)
+        # Write-only; kept until preserve_role_secrets so a second merge pass acts the same way.
+        clear_kms = role.get("sse_kms_key_id_clear", False)
+        if type(clear_kms) is not bool:
+            raise ValueError("sse_kms_key_id_clear must be boolean")
         kept = {key for key in _ROLE_SSE_FIELDS if key not in role and key in old}
         for key in kept:
             role[key] = deepcopy(old[key])
+        if clear_kms:
+            # "Use the bucket's default key": drop a kept or blank key ID, keep a newly sent one.
+            sent = role.get("sse_kms_key_id")
+            if "sse_kms_key_id" in kept or not (isinstance(sent, str) and sent.strip() not in ("", _REDACTED_SECRET)):
+                role.pop("sse_kms_key_id", None)
         if "sse_kms_key_id" in kept and role.get("sse_type") != "SSE-KMS":
             del role["sse_kms_key_id"]
         if "sse_customer_key_env" in kept and role.get("sse_type") != "SSE-C":
@@ -377,6 +393,7 @@ def preserve_role_secrets(new_roles: list[dict], old_roles: list[dict]) -> None:
     """
     existing = {role.get("name"): role for role in old_roles}
     for role in new_roles:
+        role.pop("sse_kms_key_id_clear", None)
         _preserve_kms_key_id(role, existing.get(role.get("name")))
         role_type = role.get("type")
         if role_type not in _SECRET_KEY_ROLE_TYPES:
@@ -427,45 +444,165 @@ def sse_key_env_for(role_name: Any) -> str:
     return "ASM_SSE_KEY_" + re.sub(r"[^A-Z0-9]", "_", str(role_name).upper())
 
 
+def _check_key_variable(role: Dict[str, Any], from_env: Optional[bool]) -> Optional[str]:
+    """The SSE-C key variable a role may read (None unless SSE-C with a variable named)."""
+    key_env = role.get("sse_customer_key_env")
+    if role.get("sse_type") != "SSE-C" or key_env is None:
+        return None
+    if from_env is None:
+        from_env = role.get("name") in env_role_names()
+    if not from_env and not re.search(r"[A-Z0-9]", str(role.get("name")).upper()):
+        raise storage.InvalidEncryption(
+            "name",
+            "SSE-C reads its key from a variable named after the role, so the name needs "
+            "a letter A-Z or a digit; rename the role",
+        )
+    expected = "SSE_KEY" if from_env else sse_key_env_for(role.get("name"))
+    if key_env != expected:
+        raise storage.InvalidEncryption(
+            "sse_customer_key_env",
+            f"must be {expected}: a role reads its SSE-C key only from the variable named after it",
+        )
+    return key_env
+
+
+def _customer_key(key_env: Optional[str]) -> Optional[bytes]:
+    value = os.environ.get(key_env, "") if key_env else ""
+    # Raw bytes as the process received them (upstream uses []byte(SSE_KEY)).
+    return value.encode("utf-8", "surrogateescape") if value else None
+
+
 def resolve_role_encryption(role: Dict[str, Any], *, from_env: Optional[bool] = None) -> storage.Encryption:
     """A role's server-side encryption, with its SSE-C key read from the variable it names.
 
     The only environment read for SSE. An environment (s3manager) role reads `SSE_KEY`; a
     config.json role reads only `sse_key_env_for(name)`. `from_env=None` decides by the role
     name (a file role can never share a name with an environment role). Raises
-    storage.InvalidEncryption (a ValueError) naming the field or variable, never a value.
+    storage.InvalidEncryption (a ValueError) naming the field or variable, never a value;
+    an SSE-C role whose variable isn't set is refused here, per request.
     """
-    key_env = role.get("sse_customer_key_env")
-    customer_key = None
-    if role.get("sse_type") == "SSE-C" and key_env is not None:
-        if from_env is None:
-            from_env = role.get("name") in env_role_names()
-        expected = "SSE_KEY" if from_env else sse_key_env_for(role.get("name"))
-        if key_env != expected:
-            raise storage.InvalidEncryption(
-                "sse_customer_key_env",
-                f"must be {expected}: a role reads its SSE-C key only from the variable named after it",
-            )
-        value = os.environ.get(key_env, "")
-        if not value:
-            raise storage.InvalidEncryption(key_env, "is not set; it must hold the 32-byte SSE-C key")
-        # Raw bytes as the process received them (upstream uses []byte(SSE_KEY)).
-        customer_key = value.encode("utf-8", "surrogateescape")
-    return storage.encryption_from_role(role, customer_key)
+    key_env = _check_key_variable(role, from_env)
+    return storage.encryption_from_role(role, _customer_key(key_env))
 
 
-def check_roles_encryption(roles: list) -> None:
+def check_roles_encryption(roles: list, *, require_keys: bool = False) -> None:
     """Refuse the first config.json role whose encryption settings are invalid (ValueError naming the role).
 
-    Callers pass file roles only (load and save), so `SSE_KEY` is refused here.
+    Callers pass file roles only, so `SSE_KEY` is refused here. Two SSE-C roles may not map to
+    one key variable. A key variable that isn't set is accepted on save and reload (the role
+    refuses its requests until the key exists) and refused at startup (`require_keys=True`);
+    a set key must be exactly 32 bytes.
     """
+    variables: Dict[str, Any] = {}
     for role in roles or []:
         if not isinstance(role, dict):
             continue
+        name = role.get("name")
         try:
-            resolve_role_encryption(role, from_env=False)
+            storage.check_encryption_fields(role)
+            key_env = _check_key_variable(role, False)
+            if key_env is not None:
+                customer_key = _customer_key(key_env)
+                if customer_key is not None:
+                    storage.check_customer_key(key_env, customer_key)
+                elif require_keys:
+                    raise storage.InvalidEncryption(key_env, "is not set; it must hold the 32-byte SSE-C key")
         except storage.InvalidEncryption as error:
-            raise ValueError(f"role '{role.get('name')}': {error}") from None
+            raise ValueError(f"role '{name}': {error}") from None
+        if key_env is not None:
+            if key_env in variables:
+                raise ValueError(
+                    f"role '{name}': its SSE-C key variable {key_env} is also the variable of role "
+                    f"'{variables[key_env]}'; rename one of them"
+                )
+            variables[key_env] = name
+
+
+def check_file_roles_encryption_at_startup() -> None:
+    """Startup refusal for config.json encryption (ValueError naming the role and variable).
+
+    Reads the file directly so only encryption problems stop startup; any other invalid
+    content keeps answering with ConfigInvalid until it is fixed, as before.
+    """
+    if not CONFIG_FILE.exists():
+        return
+    try:
+        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+    except (OSError, ValueError):
+        return
+    roles = raw.get("roles") if isinstance(raw, dict) else None
+    if isinstance(roles, list):
+        check_roles_encryption(roles, require_keys=True)
+
+
+def require_role_presign_allowed(role_name: str, config: Optional[Dict[str, Any]] = None) -> None:
+    """Role name -> its stored role -> may it sign temporary links (raises storage.PresignUnavailable).
+
+    The one service entry point for web (`/api/me`, the presign route) and MCP. An unknown role
+    passes: the S3 client refuses it with its own error.
+    """
+    roles = (config if config is not None else load_config()).get("roles", [])
+    role = next((r for r in roles if isinstance(r, dict) and r.get("name") == role_name), None)
+    if role is not None:
+        storage.require_role_presign_allowed(role)
+
+
+def sse_key_from_env(role: Dict[str, Any]) -> bool:
+    """A config.json SSE-C role whose key variable is set: operator-managed, like environment roles."""
+    if role.get("sse_type") != "SSE-C":
+        return False
+    return bool(os.environ.get(sse_key_env_for(role.get("name")), ""))
+
+
+# Fields a web admin may still change on an operator-managed SSE-C role; everything else
+# decides where the key goes (endpoint, TLS, identity, credentials, encryption).
+_SSE_MANAGED_EDITABLE_FIELDS = frozenset({"description", "allowed_buckets", "allow_delete"})
+# Missing equals the client default for these (s3_client reads them with default True / auto).
+_CONNECTION_DEFAULTS = {"use_ssl": True, "verify_ssl": True, "addressing_style": "auto"}
+
+
+def _connection_fields(role: Dict[str, Any]) -> Dict[str, Any]:
+    fields = {}
+    for key, value in role.items():
+        if key in _SSE_MANAGED_EDITABLE_FIELDS or value in (None, "", []):
+            continue
+        if _CONNECTION_DEFAULTS.get(key, object()) == value:
+            continue
+        fields[key] = value
+    return fields
+
+
+def check_sse_managed_roles(new_roles: list[dict], old_roles: list[dict]) -> None:
+    """Web saves can't redirect an environment-held SSE-C key (ValueError; the route answers 422).
+
+    A config.json role whose `ASM_SSE_KEY_<ROLE>` is set gets that key on every request, so
+    whoever controls its endpoint receives the key. Through the web API such a role can't be
+    created (or renamed into) and none of its connection, identity or encryption fields can
+    change; deleting it and editing description, buckets and delete permission stay allowed.
+    The operator edits config.json and restarts. Runs after preserve_role_secrets, so a kept
+    secret compares equal.
+    """
+    existing = {role.get("name"): role for role in old_roles if isinstance(role, dict)}
+    for role in new_roles:
+        if not isinstance(role, dict):
+            continue
+        name = role.get("name")
+        old = existing.get(name)
+        old_managed = old is not None and sse_key_from_env(old)
+        if not (old_managed or sse_key_from_env(role)):
+            continue
+        variable = sse_key_env_for(name)
+        if not old_managed:
+            raise ValueError(
+                f"role '{name}': {variable} is set in the environment, so an SSE-C role that reads it "
+                "can only be added in config.json; edit config.json and restart"
+            )
+        if _connection_fields(role) != _connection_fields(old):
+            raise ValueError(
+                f"role '{name}': its SSE-C key comes from {variable} in the environment, so only its "
+                "description, buckets and delete permission can change here; edit config.json and restart"
+            )
 
 
 def role_encryption_summary(role: Dict[str, Any]) -> Optional[str]:
@@ -474,7 +611,10 @@ def role_encryption_summary(role: Dict[str, Any]) -> Optional[str]:
     if mode == "SSE-KMS":
         return "SSE-KMS (key ID set)" if role.get("sse_kms_key_id") else "SSE-KMS (default key)"
     if mode == "SSE-C":
-        return f"SSE-C (key from {role.get('sse_customer_key_env')})"
+        key_env = role.get("sse_customer_key_env")
+        if not os.environ.get(str(key_env), ""):
+            return f"SSE-C (key variable {key_env} is not set)"
+        return f"SSE-C (key from {key_env})"
     if mode == "SSE-S3":
         return "SSE-S3"
     return None

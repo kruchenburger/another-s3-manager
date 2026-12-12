@@ -16,8 +16,11 @@
 #   SSE_TYPE=KMS   SSE_KEY=asm-smoke-key        docker compose -f docker/docker-compose.sse.yml up -d
 #   SSE_TYPE=SSE-C SSE_KEY=<exactly 32 bytes>   docker compose -f docker/docker-compose.sse.yml up -d
 #
+# ASM trusts the self-signed certificate through AWS_CA_BUNDLE: SSE-C refuses roles that
+# skip certificate checks, because the key travels with every request.
 # File roles (Admin → Roles) read their SSE-C key from ASM_SSE_KEY_<ROLE NAME>; for a role
-# named "smoke-c" export ASM_SSE_KEY_SMOKE_C=<exactly 32 bytes> before `up`.
+# named "smoke-c" export ASM_SSE_KEY_SMOKE_C=<exactly 32 bytes> before `up`. With the variable
+# set, the role's connection settings are locked in the UI (edit config.json instead).
 # `docker compose ... logs app | grep -c <key>` must print 0 for the SSE-C key and the KMS key ID.
 # Offline check (starts nothing):
 #   SMOKE_ADMIN_PASSWORD=x MINIO_KMS_SECRET_KEY=k:x docker compose -f docker/docker-compose.sse.yml config --quiet
@@ -66,8 +69,8 @@ services:
       S3_1_ACCESS_KEY_ID: smokeadmin
       S3_1_SECRET_ACCESS_KEY: "Sm0ke-Secret-9f2c"
       S3_1_USE_SSL: "true"
-      # Self-signed MinIO certificate; ASM logs a warning for this.
-      S3_1_SKIP_SSL_VERIFICATION: "true"
+      # The self-signed MinIO certificate is the CA (CN/SAN "minio"); checks stay on.
+      AWS_CA_BUNDLE: /certs/public.crt
       # Empty means unset, as in s3manager.
       SSE_TYPE: "${SSE_TYPE:-}"
       SSE_KEY: "${SSE_KEY:-}"
@@ -76,6 +79,7 @@ services:
       COOKIE_SECURE: "false"
     volumes:
       - asm-data:/app/data
+      - ./sse/certs/public.crt:/certs/public.crt:ro
 
 volumes:
   asm-data:

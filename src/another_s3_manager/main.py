@@ -296,6 +296,7 @@ def run_startup_tasks() -> None:
             ", ".join(role["name"] for role in compat.roles),
         )
     _log_role_encryption()
+    refuse_invalid_role_encryption()
 
     # 1. DB migrations — must complete before any request hits a model
     try:
@@ -366,6 +367,20 @@ def _log_role_encryption() -> None:
         summary = config_module.role_encryption_summary(role)
         if summary is not None:
             logger.info("role %s: server-side encryption %s", role.get("name"), summary)
+
+
+def refuse_invalid_role_encryption() -> None:
+    """Stop with one CRITICAL line when a config.json role's encryption can't be honoured.
+
+    Runs in startup, before uvicorn, so the refusal is a plain exit 1 (no lifespan traceback).
+    The text names the role and the variable or field, never a key or key ID; it is logged as
+    a string so the log redaction filter sees the final text.
+    """
+    try:
+        config_module.check_file_roles_encryption_at_startup()
+    except ValueError as error:
+        logger.critical("config.json: %s", str(error))
+        sys.exit(1)
 
 
 def _compat_default_admin_refusal() -> str:
@@ -1057,11 +1072,12 @@ async def get_current_user_info(current_user: Dict[str, Any] = Depends(get_curre
 
 
 def _role_presign_allowed(config: Dict[str, Any], role: str) -> bool:
-    """Whether the role can sign temporary links (false for SSE-C); the rule lives in Storage."""
-    role_config = next((r for r in config.get("roles", []) if r.get("name") == role), None)
-    if role_config is None:
-        return True
-    return storage.presign_allowed(config_module.resolve_role_encryption(role_config))
+    """Whether the role can sign temporary links (false for SSE-C)."""
+    try:
+        config_module.require_role_presign_allowed(role, config)
+    except storage.PresignUnavailable:
+        return False
+    return True
 
 
 @app.get("/api/app-info")
@@ -1778,6 +1794,10 @@ async def get_config(
         if role.get("name") in env_role_names:
             # Response-only, like is_read_only: the SPA leaves these roles out of saves.
             sanitized["managed_by_env"] = True
+        elif config_module.sse_key_from_env(role):
+            # Response-only: the SSE-C key is in the environment, so the Roles form locks
+            # the connection fields (the save rule refuses changing them anyway).
+            sanitized["sse_key_from_env"] = True
         # Keep access_key_id, role_arn and profile_name as they're not sensitive
         return sanitized
 
@@ -2189,6 +2209,8 @@ async def update_config(
             except ValueError as error:
                 raise HTTPException(status_code=400, detail=str(error)) from None
             try:
+                # The managed-role rule first: its answer ("edit config.json") is the actionable one.
+                config_module.check_sse_managed_roles(config.get("roles", []), current_config.get("roles", []))
                 config_module.check_roles_encryption(config.get("roles", []))
             except ValueError as error:
                 raise HTTPException(status_code=422, detail=str(error)) from None

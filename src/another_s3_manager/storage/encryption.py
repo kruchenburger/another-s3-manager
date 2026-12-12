@@ -8,6 +8,7 @@ handler. No other module names an SSE request parameter (tests enforce it).
 Secrets: the SSE-C key and the KMS key ID never appear in an error text or a repr.
 """
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Literal
@@ -77,6 +78,18 @@ def _tls_off(role: Mapping) -> bool:
     return not bool(use_ssl)
 
 
+def _verify_off(role: Mapping) -> bool:
+    """Certificate checks are on unless `verify_ssl` says otherwise (same reading as `use_ssl`)."""
+    verify = role.get("verify_ssl")
+    if verify is None:
+        return False
+    if isinstance(verify, bool):
+        return not verify
+    if isinstance(verify, str):
+        return verify.strip().lower() not in _TRUTHY
+    return not bool(verify)
+
+
 def _check_kms_key_id(value: object) -> str:
     if (
         not isinstance(value, str)
@@ -89,11 +102,11 @@ def _check_kms_key_id(value: object) -> str:
     return value
 
 
-def encryption_from_role(role: Mapping, customer_key: bytes | None) -> Encryption:
-    """Validate a role's `sse_*` fields and build its Encryption.
+def check_encryption_fields(role: Mapping) -> None:
+    """Every encryption rule of a role except the key itself (its presence and length).
 
-    `customer_key` is the SSE-C key the caller read from the variable the role names
-    (`sse_customer_key_env`); it is ignored by the other modes, which refuse that field.
+    Saves and config reloads run this, so a role whose SSE-C key variable isn't set yet can be
+    saved; `encryption_from_role` adds the key check when a request needs the key.
     """
     mode = role.get("sse_type")
     kms_key_id = role.get("sse_kms_key_id")
@@ -104,20 +117,50 @@ def encryption_from_role(role: Mapping, customer_key: bytes | None) -> Encryptio
         raise InvalidEncryption("sse_kms_key_id", "is allowed only with sse_type SSE-KMS")
     if key_env is not None and mode != "SSE-C":
         raise InvalidEncryption("sse_customer_key_env", "is allowed only with sse_type SSE-C")
+    if mode == "SSE-KMS" and kms_key_id is not None:
+        _check_kms_key_id(kms_key_id)
+    if mode != "SSE-C":
+        return
+    if not isinstance(key_env, str) or not key_env:
+        raise InvalidEncryption("sse_customer_key_env", "is required with sse_type SSE-C")
+    if _tls_off(role):
+        raise InvalidEncryption("endpoint", "SSE-C sends the key with every request; use an HTTPS endpoint")
+    if _verify_off(role):
+        # The key would go to a peer nobody checked; a self-signed endpoint is trusted via its CA.
+        raise InvalidEncryption(
+            "verify_ssl",
+            "SSE-C sends the key with every request; keep certificate checks on "
+            "(trust a self-signed endpoint with AWS_CA_BUNDLE)",
+        )
+
+
+def check_customer_key(key_env: str, customer_key: bytes) -> None:
+    """The SSE-C key read from `key_env` is exactly 32 bytes (the error names the variable only)."""
+    if len(customer_key) != SSE_C_KEY_BYTES:
+        raise InvalidEncryption(
+            key_env, f"the SSE-C key must be exactly {SSE_C_KEY_BYTES} bytes (the value's UTF-8 bytes, not base64)"
+        )
+
+
+def encryption_from_role(role: Mapping, customer_key: bytes | None) -> Encryption:
+    """Validate a role's `sse_*` fields and build its Encryption.
+
+    `customer_key` is the SSE-C key the caller read from the variable the role names
+    (`sse_customer_key_env`); it is ignored by the other modes, which refuse that field.
+    """
+    check_encryption_fields(role)
+    mode = role.get("sse_type")
     if mode is None:
         return NO_ENCRYPTION
     if mode == "SSE-S3":
         return Encryption(mode="SSE-S3")
+    kms_key_id = role.get("sse_kms_key_id")
     if mode == "SSE-KMS":
-        return Encryption(mode="SSE-KMS", kms_key_id=None if kms_key_id is None else _check_kms_key_id(kms_key_id))
-    if not isinstance(key_env, str) or not key_env:
-        raise InvalidEncryption("sse_customer_key_env", "is required with sse_type SSE-C")
-    if customer_key is None or len(customer_key) != SSE_C_KEY_BYTES:
-        raise InvalidEncryption(
-            key_env, f"the SSE-C key must be exactly {SSE_C_KEY_BYTES} bytes (the value's UTF-8 bytes, not base64)"
-        )
-    if _tls_off(role):
-        raise InvalidEncryption("endpoint", "SSE-C sends the key with every request; use an HTTPS endpoint")
+        return Encryption(mode="SSE-KMS", kms_key_id=kms_key_id)
+    key_env = role["sse_customer_key_env"]
+    if customer_key is None:
+        raise InvalidEncryption(key_env, "is not set; it must hold the 32-byte SSE-C key")
+    check_customer_key(key_env, customer_key)
     return Encryption(mode="SSE-C", customer_key=bytes(customer_key))
 
 
@@ -172,3 +215,24 @@ def require_presign_allowed(enc: Encryption, *, role: str) -> None:
     """Raise PresignUnavailable (naming the role) when the role can't sign temporary links."""
     if not presign_allowed(enc):
         raise PresignUnavailable(role)
+
+
+def require_role_presign_allowed(role: Mapping) -> None:
+    """The presign rule read from a role's fields: it depends on the mode only, never on the key.
+
+    So it answers for a role whose SSE-C key variable isn't set yet, and builds no Encryption.
+    """
+    mode = role.get("sse_type")
+    require_presign_allowed(Encryption(mode=mode if mode in SSE_MODES else None), role=str(role.get("name")))
+
+
+# KMS key ARNs and alias ARNs, wherever a storage service quotes them.
+_KMS_ARN = re.compile(r"arn:aws[a-z-]*:kms:[^\s'\"<>,;)]+")
+REDACTED_KMS_KEY = "[KMS key]"
+
+
+def redact_kms_key_ids(text: str, kms_key_id: str | None = None) -> str:
+    """`text` without the role's configured KMS key ID or any KMS ARN (S3/KMS error messages quote them)."""
+    if kms_key_id:
+        text = text.replace(kms_key_id, REDACTED_KMS_KEY)
+    return _KMS_ARN.sub(REDACTED_KMS_KEY, text)
