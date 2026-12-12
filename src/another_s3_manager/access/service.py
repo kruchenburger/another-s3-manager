@@ -312,11 +312,7 @@ def change_own_password(actor, current_password, new_password, *, policy=None):
         raise AuthenticationError("incorrect_current_password", "Current password is incorrect")
     if current_password == new_password:
         raise AccessDenied("same_password", "New password must differ from the current one")
-    from another_s3_manager.utils import validate_password
-
-    failures = validate_password(new_password, policy or {})
-    if failures:
-        raise AccessDenied("password_policy", "Password does not meet policy", {"failed_requirements": failures})
+    passwords.require_password_policy(new_password, policy or {})
     _confirm_password_snapshot(snapshot, new_hash=passwords.hash_password(new_password))
 
 
@@ -577,11 +573,35 @@ def recovery_target_identity(username):
     return account_identity(snapshot) if snapshot is not None else None
 
 
+def recovery_password_policy() -> tuple[dict, bool]:
+    """Return only the console password requirements and whether recovery used the fallback."""
+    from another_s3_manager.config import ConfigInvalid, load_config
+
+    fallback = {
+        "password_min_length": 8,
+        "password_min_uppercase": 1,
+        "password_min_lowercase": 1,
+        "password_min_digits": 1,
+        "password_min_special": 0,
+    }
+    try:
+        config = load_config(force_reload=True)
+    except (ConfigInvalid, ValueError, OSError):
+        return fallback, True
+    return {key: config[key] for key in fallback if key in config}, False
+
+
+def require_recovery_password(password: str) -> bool:
+    """Raise on refusal, otherwise return whether the fallback policy was used."""
+    policy, fallback = recovery_password_policy()
+    passwords.require_password_policy(password, policy, report_failures=not fallback)
+    return fallback
+
+
 def recover_local_account(username, *, password=None, enable=False, expected_identity=None):
     from sqlalchemy import select
 
     from another_s3_manager.models import User
-    from another_s3_manager.utils import validate_password
 
     snapshot = users.get_user_by_username(username)
     if snapshot is None:
@@ -589,25 +609,9 @@ def recover_local_account(username, *, password=None, enable=False, expected_ide
     expected_identity = expected_identity or account_identity(snapshot)
     new_hash = None
     if not enable:
-        from another_s3_manager.config import ConfigInvalid, load_config
-
-        try:
-            policy = load_config(force_reload=True)
-        except (ConfigInvalid, ValueError, OSError):
-            policy = {
-                "password_min_length": 8,
-                "password_min_uppercase": 1,
-                "password_min_lowercase": 1,
-                "password_min_digits": 1,
-                "password_min_special": 0,
-            }
-        if (
-            not isinstance(password, str)
-            or not password.strip()
-            or password == "!"
-            or validate_password(password, policy)
-        ):
+        if not isinstance(password, str) or not password.strip() or password == "!":
             raise AccessDenied("password_policy", "Password does not meet policy")
+        require_recovery_password(password)
         new_hash = passwords.hash_password(password)
     with users.write_scope() as session:
         row = session.scalar(select(User).where(User.username == username))

@@ -313,6 +313,64 @@ def test_cli_enforces_password_policy(capsys):
     assert verify_password("change_me_pls", _admin()["password_hash"])  # untouched
 
 
+@pytest.mark.parametrize("admin_exists", [True, False])
+def test_cli_invalid_config_refuses_weak_password_without_writing(admin_exists, capsys):
+    from another_s3_manager import config, users
+    from another_s3_manager.reset_admin_password import main
+
+    if admin_exists:
+        _seed_admin("Original1", must_change_password=True)
+    before = users.get_user_by_username("admin")
+    config.load_config()
+    config.CONFIG_FILE.write_text("{broken")
+
+    with pytest.raises(SystemExit) as exc:
+        main(["Short1", "--yes"])
+
+    assert exc.value.code == 1
+    assert capsys.readouterr().err.strip() == "error: Password does not meet policy"
+    assert users.get_user_by_username("admin") == before
+    assert config.CONFIG_FILE.read_text() == "{broken"
+
+
+def test_cli_invalid_config_accepts_password_at_fallback_minimum(capsys):
+    from another_s3_manager import access, config
+    from another_s3_manager.reset_admin_password import main
+
+    _seed_admin("Original1", must_change_password=True)
+    before = _admin()
+    config.CONFIG_FILE.write_text("{broken")
+
+    assert main(["Abcdefg1", "--yes"]) == 0
+
+    after = _admin()
+    assert access.verify_password("Abcdefg1", after["password_hash"])
+    assert after["password_set_via"] == "cli"
+    assert after["session_epoch"] == before["session_epoch"] + 1
+    assert after["must_change_password"] is False
+    assert "using the fallback policy" in capsys.readouterr().err
+
+
+def test_cli_invalid_config_still_requires_explicit_local_for_oidc_admin(capsys):
+    from another_s3_manager import config, users
+    from another_s3_manager.database import session_scope
+    from another_s3_manager.models import User
+    from another_s3_manager.reset_admin_password import main
+
+    admin = users.create_user("admin", "!", is_admin=True)
+    with session_scope() as session:
+        session.get(User, admin["id"]).auth_source = "oidc"
+    before = _admin()
+    config.CONFIG_FILE.write_text("{broken")
+
+    with pytest.raises(SystemExit) as exc:
+        main(["Abcdefg1", "--yes"])
+
+    assert exc.value.code == 1
+    assert "error: Use --local for an OIDC account" in capsys.readouterr().err
+    assert _admin() == before
+
+
 def test_cli_rejects_whitespace_only_password(capsys):
     """Pins the dedicated empty/whitespace guard itself — the default policy (min length 8 +
     upper/lower/digit) also rejects "   ", so an exit-code-only assertion would still pass
