@@ -48,7 +48,7 @@ from pydantic import BaseModel, Field, ValidationError, field_validator
 from starlette.concurrency import run_in_threadpool
 
 import another_s3_manager.config as config_module
-from another_s3_manager import move_jobs
+from another_s3_manager import move_jobs, storage
 from another_s3_manager import users as users_module
 from another_s3_manager.api_tokens import count_active_tokens
 from another_s3_manager.auth import (
@@ -126,8 +126,6 @@ from another_s3_manager.utils import (
     format_boto_error,
     format_content_disposition,
     sanitize_bucket_name,
-    sanitize_path,
-    sanitize_search_prefix,
     validate_password,
 )
 
@@ -2343,8 +2341,8 @@ async def list_files(
     try:
         try:
             bucket_name = sanitize_bucket_name(bucket_name)
-            path = sanitize_path(path)
-            search_prefix = sanitize_search_prefix(search) if isinstance(search, str) and search else ""
+            path = storage.folder_path(path, mode="strict")
+            search_prefix = storage.search_prefix(search)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
 
@@ -2446,7 +2444,7 @@ async def upload_file(
         # Validate and sanitize inputs
         try:
             bucket_name = sanitize_bucket_name(bucket_name)
-            key = sanitize_path(key)
+            key = storage.object_key(key, mode="strict")
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
 
@@ -2606,7 +2604,7 @@ async def download_file(
         # Validate and sanitize inputs
         try:
             bucket_name = sanitize_bucket_name(bucket_name)
-            path = sanitize_path(path)
+            path = storage.object_key(path, mode="strict")
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
 
@@ -2725,7 +2723,7 @@ async def get_presigned_url(
 
     try:
         bucket_name = sanitize_bucket_name(bucket_name)
-        path = sanitize_path(path)
+        path = storage.object_key(path, mode="strict")
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -2795,30 +2793,14 @@ async def delete_file(
         if error.code == "DELETION_DISABLED":
             raise _delete_access_error(error, early=True) from None
     try:
-        # A trailing "/" is the directory-delete signal delete_object_for_role
-        # relies on (recursive delete vs. exact single-key delete) — capture it
-        # from the RAW query value before sanitize_path strips every leading
-        # and trailing "/" for path-traversal safety.
-        wants_recursive_delete = path.rstrip().endswith("/")
-
-        # Validate and sanitize inputs
+        # Validate and sanitize inputs. storage.delete_target keeps the trailing "/"
+        # directory-delete signal (recursive vs. exact single-key delete) and
+        # refuses the bucket root.
         try:
             bucket_name = sanitize_bucket_name(bucket_name)
-            path = sanitize_path(path)
+            path = storage.delete_target(path, mode="strict")
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
-
-        if not path:
-            raise HTTPException(status_code=400, detail="Cannot delete root path")
-
-        # Restore the directory signal sanitize_path just stripped. Without
-        # this, a folder delete would reach delete_object_for_role as a bare
-        # key (no trailing slash) and either 404 (exact-key miss) or, pre-fix,
-        # silently prefix-match and delete unrelated siblings. Guarded by
-        # `not path.endswith("/")` so this stays a no-op if sanitize_path ever
-        # stops stripping the trailing slash (e.g. under test monkeypatching).
-        if wants_recursive_delete and not path.endswith("/"):
-            path = path + "/"
 
         # The role-specific delete policy is enforced inside delete_object_for_role,
         # after its role/bucket access check and before every delete call.
@@ -2866,14 +2848,7 @@ class FolderRequest(BaseModel):
     @field_validator("path")
     @classmethod
     def validate_folder_path(cls, value):
-        from another_s3_manager.utils import validate_new_name, validate_source_key
-
-        if ".." in value:
-            raise ValueError("NAME_DOT_DOT")
-        validate_source_key(value)
-        validate_new_name(value.rsplit("/", 1)[-1])
-        validate_source_key(value + "/")
-        return value
+        return storage.new_folder_path(value)
 
 
 class MoveStartRequest(move_jobs.MoveRequest):
@@ -3081,7 +3056,7 @@ async def serve_spa(full_path: str):
     if full_path in _RESERVED_EXACT or full_path.startswith(_RESERVED_PREFIXES):
         raise HTTPException(status_code=404, detail="Not found")
 
-    # Block path traversal at the route level (sanitize_path is for S3 keys)
+    # Block path traversal at the route level (storage path rules are for S3 keys)
     if ".." in full_path or full_path.startswith("/"):
         raise HTTPException(status_code=400, detail="Invalid path")
 

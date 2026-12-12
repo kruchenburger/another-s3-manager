@@ -114,6 +114,7 @@ forbidden_modules = [
     "another_s3_manager.s3_client",
     "another_s3_manager.move_jobs",
     "another_s3_manager.move_reservations",
+    "another_s3_manager.storage",
     "fastapi",
     "starlette",
     "mcp",
@@ -142,6 +143,7 @@ source_modules = [
     "another_s3_manager.move_reservations",
     "another_s3_manager.reset_admin_password",
     "another_s3_manager.s3_client",
+    "another_s3_manager.storage",
     "another_s3_manager.utils",
 ]
 forbidden_modules = [
@@ -172,6 +174,7 @@ source_modules = [
     "another_s3_manager.s3_client",
     "another_s3_manager.move_jobs",
     "another_s3_manager.move_reservations",
+    "another_s3_manager.storage",
 ]
 forbidden_modules = [
     "another_s3_manager.main",
@@ -179,3 +182,61 @@ forbidden_modules = [
     "another_s3_manager.reset_admin_password",
 ]
 # Not yet forbidden: fastapi (s3_client raises HTTPException; users -> auth -> fastapi).
+
+[[tool.importlinter.contracts]]
+id = "storage-package-pure"
+name = "The Storage package imports no adapter, no config/Access, no S3 client and no framework"
+type = "forbidden"
+source_modules = ["another_s3_manager.storage"]
+forbidden_modules = [
+    "another_s3_manager.main",
+    "another_s3_manager.mcp_server",
+    "another_s3_manager.reset_admin_password",
+    "another_s3_manager.auth",
+    "another_s3_manager.access",
+    "another_s3_manager.config",
+    "another_s3_manager.s3_client",
+    "another_s3_manager.move_jobs",
+    "another_s3_manager.move_reservations",
+    "another_s3_manager.database",
+    "another_s3_manager.models",
+    "fastapi",
+    "starlette",
+    "mcp",
+    "boto3",
+    "botocore",
+]
+
+[[tool.importlinter.contracts]]
+id = "storage-api-only"
+name = "Everything outside Storage uses its public API (the package root), never its internals"
+type = "forbidden"
+# Access plus every top-level module (the access-api-only list and the two compatibility shims).
+# tests/test_storage_boundaries.py keeps this list and forbidden_modules complete.
+source_modules = [
+    "another_s3_manager.access",
+    "another_s3_manager.api_tokens",
+    "another_s3_manager.auth",
+    "another_s3_manager.config",
+    "another_s3_manager.constants",
+    "another_s3_manager.database",
+    "another_s3_manager.errors",
+    "another_s3_manager.logging_setup",
+    "another_s3_manager.main",
+    "another_s3_manager.mcp_server",
+    "another_s3_manager.metrics",
+    "another_s3_manager.migration",
+    "another_s3_manager.models",
+    "another_s3_manager.move_jobs",
+    "another_s3_manager.move_reservations",
+    "another_s3_manager.reset_admin_password",
+    "another_s3_manager.s3_client",
+    "another_s3_manager.users",
+    "another_s3_manager.utils",
+]
+forbidden_modules = [
+    "another_s3_manager.storage.errors",
+    "another_s3_manager.storage.paths",
+]
+# Reaching the internals through the package root is the point of the public API.
+allow_indirect_imports = true
