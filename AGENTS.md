@@ -19,7 +19,8 @@ from the workspace root when shared tooling is required.
   identity provisioning and literal claim mapping. Web/MCP/CLI/Storage use only
   the Access package root. No migration is added by this feature; PR 2 supplies
   identities, the transaction ledger and applied-mode storage.
-- Enable only with `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `PUBLIC_URL` (canonical origin).
+- Enable only with `OIDC_ISSUER`, `OIDC_CLIENT_ID`, `PUBLIC_URL` (canonical origin, plus
+  the base path when one is set; startup refuses a mismatch with SSO on).
   `OIDC_CLIENT_SECRET_FILE` wins over `OIDC_CLIENT_SECRET`; unreadable files fail.
   No secret enters config, export or logs. HTTPS requires Secure cookies.
   `OIDC_ALLOW_INSECURE_HTTP=true` is development-only and does not permit private IPs.
@@ -63,7 +64,9 @@ from the workspace root when shared tooling is required.
 - Cookies have one home in `auth.py`: with `COOKIE_SECURE` true they are
   `__Host-access_token` and `__Host-oidc_tx_*` (Secure, Path=/, no Domain); a plain
   `access_token` is not a session. `COOKIE_SECURE=false` keeps the old names and
-  logs a startup warning. The client secret is read at code exchange (live
+  logs a startup warning. Under a base path every name gets `-<12 hex of sha256(base)>`
+  (`auth.cookie_name`), still `Path=/`; the plain-mode transaction path becomes
+  `<base>/api/auth/oidc/`. Without a base the names are unchanged. The client secret is read at code exchange (live
   rotation; only SSO fails if unreadable) and checked once at startup. Plain
   `http://` IdP origins must be in `OIDC_ALLOWED_PRIVATE_ORIGINS`. Rule claims are
   a fail-closed allowlist with one home in `access/oidc/mapping.py`
@@ -113,7 +116,8 @@ another-s3-manager/
 │       ├── models.py         # ORM models (User, Role, Ban)
 │       ├── s3_client.py      # S3 client, role management
 │       ├── users.py          # Import-only compatibility shim for access/users.py
-│       ├── utils.py          # Bucket/role name validation, boto error and header formatting
+│       ├── utils.py          # Bucket/role name validation, base-path syntax, boto error and header formatting
+│       ├── web_base.py       # Sub-path hosting: BasePathMiddleware, <base> injection (web adapter)
 │       └── static/app/       # React SPA build output (generated, not tracked)
 ├── migrations/               # Alembic migrations (env.py + versions/)
 ├── alembic.ini
@@ -380,11 +384,26 @@ It is served by a single catch-all FastAPI route in `main.py` (not a
 invariant: API routes → `/mcp` mount → SPA catch-all LAST** — the catch-all is
 greedy, anything registered after it is unreachable. Unknown `api/`/`mcp/`
 paths (plus bare `api`/`mcp`/`metrics`/`health`) get a JSON 404 from the
-catch-all instead of index.html; bare `/mcp` 307-redirects to `/mcp/`. The
+catch-all instead of index.html; a bare `/mcp` is served directly (the
+`_mcp_canonical_path` middleware rewrites it to `/mcp/` before routing). The
 route serves real files when they exist and falls back to `index.html` so
 React Router handles client-side navigation. Files are loaded into memory and
 returned via `Response` (not `FileResponse`) — kept as a small defensive
 choice; SPA bundles are <1MB so the cost is negligible.
+
+**Base path (ASM-86).** `BASE_PATH` (or s3manager `ROOT_URL` while compat is active) has
+one syntax rule (`utils.normalize_base_path`, with `RESERVED_BASE_SEGMENTS`: a base may not
+start with a first segment ASM serves itself; `tests/test_reserved_base_segments.py` keeps
+the list complete) and one resolver (`config.resolve_base_path`, env read on every call).
+`web_base.BasePathMiddleware` is added last in `main.py` (outermost): it strips the base
+when present (unstripping proxies) and leaves other paths alone (stripping proxies), so
+every route and `request.url.path` guard sees the internal path; it prefixes
+root-relative `Location` headers, so app code never adds the base to a redirect. FastAPI
+`root_path` is not used: it would keep the base in `request.url.path` and bypass the MCP
+kill switch and body guards. The SPA is built with Vite `base: "./"`; `serve_spa` always
+injects `<base href="{base}/">` and `<meta name="asm-base-path">`, and the frontend reads it
+in one place (`frontend/src/app/basePath.ts`: router basename, `withBase` for every server
+URL, `storageKey` for local/session storage). `import.meta.env.BASE_URL` stays unused.
 
 ## Versioning
 
@@ -416,6 +435,7 @@ Version is derived from git tag via `APP_VERSION` env var. In local development 
 | `ACCESS_LOG_EXCLUDE_PATHS`        | No       | `/,/health,/metrics`                    | Comma-separated paths whose successful (status < 400) `uvicorn.access` lines are dropped — silences health-check / uptime-monitor / Prometheus-scrape noise. Errors always logged; empty value logs all |
 | `METRICS_PASSWORD`                | No       | —                                       | Optional basic-auth password for `/metrics` (username `metrics`). If unset, endpoint is open                                                                                                            |
 | `S3MANAGER_COMPAT`                | No       | `auto`                                  | `auto` reads cloudlena/s3manager variables as read-only roles when an s3manager-specific one is set; `off` ignores them. Any other value stops startup                                                  |
+| `BASE_PATH`                       | No       | unset (root)                            | Serve under this path prefix, stripped or not by the proxy (`/teamx`). s3manager `ROOT_URL` is an alias while compat is active; both set and different, or an invalid value, stops startup              |
 
 ## Features
 

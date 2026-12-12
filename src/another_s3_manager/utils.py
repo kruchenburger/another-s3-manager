@@ -44,6 +44,66 @@ def is_valid_new_role_name(name: object) -> bool:
     return isinstance(name, str) and bool(name) and name == name.strip() and "," not in name
 
 
+# First path segments ASM serves at its root. A base path may not start with one: ASM accepts
+# requests both with and without the base (spec ASM-86), and only a non-colliding first
+# segment keeps the two unambiguous. tests/test_reserved_base_segments.py keeps this list
+# complete against the FastAPI routes, the SPA router and frontend/public/.
+RESERVED_BASE_SEGMENTS = frozenset(
+    {
+        "api",
+        "mcp",
+        "health",
+        "metrics",
+        "assets",
+        "favicon.ico",
+        "docs",
+        "redoc",
+        "openapi.json",
+        "login",
+        "r",
+        "admin",
+        "change-password",
+        "api-tokens",
+    }
+)
+_BASE_PATH_SEGMENT = re.compile(r"[A-Za-z0-9._~-]+")
+_BASE_PATH_MAX_LENGTH = 256
+
+
+def normalize_base_path(value: str) -> str:
+    """The one syntax rule for a sub-path ASM is served under (BASE_PATH, s3manager ROOT_URL).
+
+    Returns "" (served at the root) or "/seg[/seg...]" without a trailing slash: whitespace
+    stripped, "" or "/" means the root, one trailing "/" trimmed and a leading "/" added
+    (s3manager turns "teamx" into "/teamx"). Raises ValueError with the reason (never
+    naming the variable: the caller does) for a URL, a query or fragment, an empty, "." or
+    ".." segment, a character outside [A-Za-z0-9._~-] (no percent-encoding), more than 256
+    characters, or a first segment ASM serves at its root (RESERVED_BASE_SEGMENTS).
+    """
+    path = (value or "").strip()
+    if path in ("", "/"):
+        return ""
+    if "://" in path or path.startswith("//"):
+        raise ValueError("must be a path such as /teamx, not a URL")
+    if "?" in path or "#" in path:
+        raise ValueError("must be a path without a query or fragment")
+    if path.endswith("/"):
+        path = path[:-1]
+    if not path.startswith("/"):
+        path = "/" + path
+    if len(path) > _BASE_PATH_MAX_LENGTH:
+        raise ValueError(f"must be at most {_BASE_PATH_MAX_LENGTH} characters")
+    segments = path[1:].split("/")
+    for segment in segments:
+        if segment in ("", ".", ".."):
+            raise ValueError("must not contain an empty, '.' or '..' segment")
+        if not _BASE_PATH_SEGMENT.fullmatch(segment):
+            raise ValueError("may contain only letters, digits and . _ ~ - in each segment")
+    if segments[0].lower() in RESERVED_BASE_SEGMENTS:
+        raise ValueError(f"must not start with /{segments[0]}: ASM serves that path itself")
+    return path
+
+
 def validate_role_name(role_name: Optional[str]) -> Optional[str]:
     """
     Validate role name.

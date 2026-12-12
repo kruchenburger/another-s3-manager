@@ -160,6 +160,7 @@ supported up to `max_file_size` (S3's per-object maximum is 5 TB). The MCP
 | `ACCESS_LOG_EXCLUDE_PATHS`        | Comma-separated paths whose successful (status < 400) access logs are dropped — silences health-check / uptime-monitor / Prometheus-scrape noise. Empty logs all | `/,/health,/metrics` |
 | `METRICS_PASSWORD`                | Basic-auth password for `/metrics` (endpoint is open if unset)                                                                                                   | —                    |
 | `S3MANAGER_COMPAT`                | `auto`: cloudlena/s3manager variables (`S3_1_NAME`, `ACCESS_KEY_ID`, …) become read-only roles when present; `off` ignores them                                  | `auto`               |
+| `BASE_PATH`                       | Path prefix to serve under behind a reverse proxy (`/s3`); see [below](#behind-a-reverse-proxy-under-a-path). s3manager's `ROOT_URL` is an alias                 | unset (root)         |
 
 ### Optional OpenID Connect configuration
 
@@ -167,7 +168,8 @@ See [SSO setup and smoke stand](docs/sso.md) for Keycloak-first setup,
 Authentik, recovery and the isolated no-build release smoke profile.
 
 OIDC is opt-in: set `OIDC_ISSUER`, `OIDC_CLIENT_ID` and the canonical origin
-`PUBLIC_URL` (no path, query or fragment). The callback is
+`PUBLIC_URL` (no query or fragment; with `BASE_PATH` it must end with that path,
+e.g. `https://host/s3`). The callback is
 `PUBLIC_URL/api/auth/oidc/callback`; request Host/forwarded headers are never used.
 `OIDC_CLIENT_SECRET_FILE` takes precedence over `OIDC_CLIENT_SECRET`, and an
 unreadable secret file fails validation. Secrets belong only in environment/files.
@@ -291,6 +293,20 @@ This app is an admin tool, not a public SaaS. The recommended deployment is
 
 For self-hosting on a single machine without external traffic, bind to
 `127.0.0.1` and use SSH tunnels or a local-only reverse proxy.
+
+### Behind a reverse proxy under a path
+
+Set `BASE_PATH=/s3` to serve ASM at `https://host/s3/`. The proxy may strip the
+prefix (nginx `location /s3/ { proxy_pass http://asm:8080/; }`, Traefik StripPrefix,
+Caddy `handle_path`) or keep it (`proxy_pass http://asm:8080;`, Caddy `handle`,
+an ingress without rewrite); ASM accepts both. MCP clients use `https://host/s3/mcp/`;
+`/s3/health` and `/s3/metrics` answer too. With SSO, set `PUBLIC_URL=https://host/s3`.
+s3manager's `ROOT_URL` works the same way while its variables are in use. The prefix may
+not start with a path ASM serves itself (`api`, `mcp`, `health`, `login`, `admin`, …).
+Open ASM through the proxy: on its own port the page loads assets from the prefix.
+Instances on one host name keep separate sessions (cookie names carry a suffix), but
+a path is not a security boundary: use separate host names across trust domains.
+FastAPI's `/docs` page does not load its schema under a prefix.
 
 ## Storage
 

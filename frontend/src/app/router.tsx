@@ -1,4 +1,5 @@
 import { createBrowserRouter, Navigate } from "react-router-dom";
+import { BASE_PATH } from "@/app/basePath";
 import { AdminGuard } from "@/components/AdminLayout/AdminGuard";
 import { AdminLayout } from "@/components/AdminLayout/AdminLayout";
 import { AppShellLayout } from "@/components/AppShell/AppShellLayout";
@@ -75,4 +76,6 @@ export const router = createBrowserRouter(
       element: <NotFoundPage />,
     },
   ],
+  // Served under a sub-path (ASM-86): routes, navigate() and <Link> stay base-free.
+  { basename: BASE_PATH || "/" },
 );

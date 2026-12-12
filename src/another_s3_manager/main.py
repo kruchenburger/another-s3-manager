@@ -49,7 +49,7 @@ from pydantic import BaseModel, Field, ValidationError, field_validator
 from starlette.concurrency import run_in_threadpool
 
 import another_s3_manager.config as config_module
-from another_s3_manager import move_jobs, storage
+from another_s3_manager import move_jobs, storage, web_base
 from another_s3_manager import users as users_module
 from another_s3_manager.api_tokens import count_active_tokens
 from another_s3_manager.auth import (
@@ -169,6 +169,55 @@ def refuse_invalid_s3manager_env() -> None:
 refuse_invalid_s3manager_env()
 
 
+def refuse_invalid_base_path() -> str:
+    """Stop with one CRITICAL line naming BASE_PATH or ROOT_URL when the base path is invalid.
+
+    Returns the validated base path ("" at the root). Runs at import, like the s3manager
+    check above, and again from run_startup_tasks for a changed environment.
+    """
+    try:
+        return config_module.resolve_base_path()[0]
+    except ValueError as exc:
+        logger.critical("%s", exc)
+        sys.exit(1)
+
+
+def _served_base_path() -> str:
+    """The base path for request handling; an invalid one has already stopped startup."""
+    try:
+        return config_module.resolve_base_path()[0]
+    except ValueError:
+        return ""
+
+
+def _refuse_public_url_outside_base(base: str) -> None:
+    """With SSO on, PUBLIC_URL must carry exactly the base path (the IdP redirects back there).
+
+    OIDC_ISSUER and PUBLIC_URL are environment-only, so the stored auth settings do not
+    matter here; any other OIDC setting error is reported by the lifespan's oidc_startup.
+    """
+    if not os.environ.get("OIDC_ISSUER"):
+        return
+    try:
+        settings = access_service.oidc_settings({})
+    except ValueError:
+        return
+    if settings.enabled and settings.public_path != base:
+        origin = settings.public_url[: len(settings.public_url) - len(settings.public_path)]
+        logger.critical(
+            "PUBLIC_URL must be %s%s when ASM is served under %s; register %s%s/api/auth/oidc/callback at the IdP",
+            origin,
+            base,
+            base or "/",
+            origin,
+            base,
+        )
+        sys.exit(1)
+
+
+refuse_invalid_base_path()
+
+
 def _run_alembic_upgrade() -> None:
     """Run `alembic upgrade head` programmatically.
 
@@ -279,7 +328,7 @@ def run_startup_tasks() -> None:
     # 0. Quiet uvicorn access-log noise (health / uptime-monitor / scrape paths).
     #    Installed here, inside startup, so uvicorn has already configured its
     #    `uvicorn.access` logger by the time we attach the filter.
-    install_access_log_filter()
+    install_access_log_filter(_served_base_path())
 
     _warn_legacy_config_location()
 
@@ -295,6 +344,13 @@ def run_startup_tasks() -> None:
             len(compat.roles),
             ", ".join(role["name"] for role in compat.roles),
         )
+
+    # Sub-path hosting (ASM-86): an invalid BASE_PATH/ROOT_URL, or PUBLIC_URL outside the
+    # base with SSO on, stops startup naming the variable.
+    base_path = refuse_invalid_base_path()
+    if base_path:
+        logger.info("serving under base path %s (from %s)", base_path, config_module.resolve_base_path()[1])
+    _refuse_public_url_outside_base(base_path)
 
     # 1. DB migrations — must complete before any request hits a model
     try:
@@ -394,7 +450,7 @@ async def lifespan(app_: FastAPI):
     why it is a separate, directly-callable function.
     """
     if _startup_done:
-        install_access_log_filter()  # uvicorn configured its access logger after startup ran
+        install_access_log_filter(_served_base_path())  # uvicorn configured its access logger after startup ran
     else:
         # Hosts other than serve() (an ASGI server CLI, tests): a refusal propagates as usual.
         run_startup_tasks()
@@ -932,7 +988,8 @@ async def oidc_callback(request: Request):
     elif result.session:
         from html import escape
 
-        target = escape(result.redirect, quote=True)
+        # HTML, not a Location header: BasePathMiddleware does not see it, so add the base here.
+        target = escape(web_base.external_path(result.redirect, _served_base_path()), quote=True)
         response = HTMLResponse(
             '<!doctype html><meta http-equiv="refresh" content="0;url='
             + target
@@ -3159,12 +3216,20 @@ async def serve_spa(full_path: str):
     if not index_file.exists():
         raise HTTPException(status_code=404, detail="React SPA not built yet")
     with open(index_file, "r", encoding="utf-8") as f:
-        return HTMLResponse(content=f.read(), headers=_OIDC_HEADERS if full_path == "login" else None)
+        html = web_base.inject_base(f.read(), _served_base_path())
+    return HTMLResponse(content=html, headers=_OIDC_HEADERS if full_path == "login" else None)
 
 
 def _account_error(error):
     status_code, detail, _ = map_web_auth_error("account", error)
     return HTTPException(status_code=status_code, detail=detail)
+
+
+# Sub-path hosting (ASM-86). Added LAST, so it is the outermost user middleware and wraps
+# every @app.middleware above, the routes, the /mcp mount and the SPA catch-all: they all
+# see the internal path whether or not the proxy stripped the base. No FastAPI root_path:
+# it would keep the base in request.url.path and bypass the path-based guards.
+app.add_middleware(web_base.BasePathMiddleware, base_path=_served_base_path)
 
 
 def serve() -> None:

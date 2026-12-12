@@ -20,6 +20,7 @@ from another_s3_manager.constants import (
     DEFAULT_PRESIGNED_URL_DEFAULT_TTL,
     DEFAULT_PRESIGNED_URL_MAX_TTL,
 )
+from another_s3_manager.utils import normalize_base_path
 
 logger = logging.getLogger(__name__)
 
@@ -763,3 +764,35 @@ def merge_and_validate_update(new, old):
     access.oidc_settings(result)
     result.removed_mapping_rules = tuple(diagnostics)
     return result
+
+
+def resolve_base_path() -> tuple[str, str | None]:
+    """The sub-path ASM is served under and the variable it comes from: ("", None) at the root.
+
+    `BASE_PATH` is always read; s3manager's `ROOT_URL` only while s3manager compatibility is
+    active (it is a generic name other software uses for a full URL). Both set and different
+    after normalization is refused naming both. Reads the environment on every call (no
+    cache: the environment cannot change at runtime). Raises ValueError whose text starts
+    with the variable name; startup turns it into a CRITICAL line and exit 1.
+    """
+    candidates = []
+    base_path = os.environ.get("BASE_PATH", "")
+    if base_path.strip():
+        candidates.append(("BASE_PATH", base_path))
+    root_url = env_bootstrap().root_url
+    if root_url.strip():
+        candidates.append(("ROOT_URL", root_url))
+    resolved = []
+    for name, raw in candidates:
+        try:
+            resolved.append((normalize_base_path(raw), name))
+        except ValueError as exc:
+            raise ValueError(f"{name}: {exc}") from None
+    if len(resolved) == 2 and resolved[0][0] != resolved[1][0]:
+        raise ValueError(
+            f"BASE_PATH ({resolved[0][0] or '/'}) and ROOT_URL ({resolved[1][0] or '/'}) disagree; set only one of them"
+        )
+    for value, name in resolved:
+        if value:
+            return value, name
+    return "", None

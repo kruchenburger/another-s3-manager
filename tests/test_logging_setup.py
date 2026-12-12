@@ -316,6 +316,24 @@ def test_access_filter_keeps_real_paths_and_errors():
     assert f.filter(_access_record("/metrics?foo=bar", 200)) is False
 
 
+@pytest.mark.parametrize("path", ["/teamx", "/teamx/", "/teamx/health", "/teamx/metrics?x=1"])
+def test_access_filter_strips_the_base_path(path):
+    # Under BASE_PATH the access log keeps the path as received (ASM-86).
+    f = _AccessLogPathFilter({"/", "/health", "/metrics"}, "/teamx")
+    assert f.filter(_access_record(path, 200)) is False
+    assert f.filter(_access_record("/health", 200)) is False
+    assert f.filter(_access_record(path, 503)) is True
+    assert f.filter(_access_record("/teamx/api/me", 200)) is True
+    assert f.filter(_access_record("/teamxy/health", 200)) is True
+
+
+def test_install_access_filter_passes_the_base_path(monkeypatch, _clean_access_logger):
+    monkeypatch.delenv("ACCESS_LOG_EXCLUDE_PATHS", raising=False)
+    install_access_log_filter("/teamx")
+    f = [f for f in _clean_access_logger.filters if isinstance(f, _AccessLogPathFilter)][0]
+    assert f.filter(_access_record("/teamx/health", 200)) is False
+
+
 def test_access_filter_ignores_non_uvicorn_records():
     f = _AccessLogPathFilter({"/"})
     rec = logging.LogRecord("uvicorn.access", logging.INFO, "", 0, "plain message", None, None)

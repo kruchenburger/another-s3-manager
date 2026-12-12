@@ -156,7 +156,8 @@ def spa_dir(tmp_path, monkeypatch):
 def test_web_spa_deep_link_with_dot_pair_in_name(app_client, spa_dir):
     response = app_client.get("/r/x/b/y/p/report..dir")
     assert response.status_code == 200
-    assert response.text == "<html>spa</html>"
+    # serve_spa always injects <base href> and the base-path meta (ASM-86).
+    assert response.text == '<base href="/"><meta name="asm-base-path" content=""><html>spa</html>'
 
 
 @pytest.mark.parametrize("full_path", ["r/x/b/y/p/../etc", "../etc", "r/..", "r\\..\\etc"])

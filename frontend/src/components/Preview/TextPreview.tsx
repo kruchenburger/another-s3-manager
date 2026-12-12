@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Alert, Anchor, Center, Loader, ScrollArea, Stack } from "@mantine/core";
 import { AlertTriangle } from "lucide-react";
+import { withBase } from "@/app/basePath";
 import { ApiError, getErrorMessage } from "@/utils/apiError";
 
 interface TextPreviewProps {
@@ -28,7 +29,7 @@ export function TextPreview({ url, size }: TextPreviewProps) {
       return;
     }
     setState({ status: "loading" });
-    fetch(url, { credentials: "include" })
+    fetch(withBase(url), { credentials: "include" })
       .then(async (r) => {
         if (cancelled) return;
         if (!r.ok) {

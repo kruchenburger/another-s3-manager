@@ -1,3 +1,4 @@
+import { withBase } from "@/app/basePath";
 import { apiRequest } from "@/hooks/useApiClient";
 import { ApiError } from "@/utils/apiError";
 import type {
@@ -135,7 +136,7 @@ export async function saveConfig(config: AppConfig): Promise<void> {
  * Backed by GET /api/config/export (admin-gated in main.py).
  */
 export async function exportConfig(): Promise<Blob> {
-  const response = await fetch("/api/config/export", {
+  const response = await fetch(withBase("/api/config/export"), {
     method: "GET",
     credentials: "include",
     headers: { Accept: "application/json" },

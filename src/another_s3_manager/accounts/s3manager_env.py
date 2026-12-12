@@ -79,10 +79,6 @@ _TEMPLATES = {
         "SSE_TYPE={value}: ASM does not apply server-side encryption to uploads; enable default encryption "
         "on the bucket and remove SSE_TYPE and SSE_KEY"
     ),
-    "root_url_refused": (
-        "ROOT_URL: ASM must be served at the root of its host name; use a separate host name instead of a "
-        "path prefix and remove ROOT_URL"
-    ),
     "public_url_collision": (
         "PUBLIC_URL is an s3manager object-link template; ASM uses PUBLIC_URL as its own address for single "
         "sign-on. Remove the template"
@@ -131,6 +127,8 @@ class EnvBootstrap:
     errors: tuple[str, ...] = ()
     # Parallel to `roles`: the variable group each role comes from ("S3_1_*", ...).
     sources: tuple[str, ...] = ()
+    # ROOT_URL as given (never a diagnostic): config.resolve_base_path validates and maps it.
+    root_url: str = ""
 
     def source_of(self, name: str) -> str:
         """The variable group that defines role `name` (for "change it and restart" messages)."""
@@ -353,8 +351,6 @@ def _app_options(environ: Mapping[str, str], report: _Report) -> dict:
             report.warn("sse_key_ignored")
     if _get(environ, "TIMEOUT"):
         report.warn("timeout_ignored")
-    if _get(environ, "ROOT_URL"):
-        report.refuse("root_url_refused")
     # PORT is read by ASM itself (same default); TZ is a general process variable: both silent.
     return extra
 
@@ -404,10 +400,16 @@ def parse_s3manager_env(environ: Mapping[str, str]) -> EnvBootstrap:
             role["allowed_buckets"] = list(role["allowed_buckets"])
 
     if report.errors:
-        return EnvBootstrap(active=True, warnings=tuple(report.warnings), errors=tuple(report.errors))
+        return EnvBootstrap(
+            active=True,
+            warnings=tuple(report.warnings),
+            errors=tuple(report.errors),
+            root_url=_get(environ, "ROOT_URL"),
+        )
     return EnvBootstrap(
         active=True,
         roles=tuple(roles),
         warnings=tuple(report.warnings),
         sources=tuple(sources),
+        root_url=_get(environ, "ROOT_URL"),
     )

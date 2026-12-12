@@ -4,8 +4,9 @@ import { useDisclosure } from "@mantine/hooks";
 import { Outlet, useLocation } from "react-router-dom";
 import { AppHeader } from "@/components/AppShell/AppHeader";
 import { Sidebar } from "@/components/Sidebar/Sidebar";
+import { storageKey } from "@/app/basePath";
 
-const COLLAPSED_KEY = "sidebar:collapsed";
+const COLLAPSED_KEY = storageKey("sidebar:collapsed");
 
 interface AppShellLayoutProps {
   /** Render slot for the main area. Falls back to React Router's <Outlet /> when omitted. */

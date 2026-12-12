@@ -35,6 +35,7 @@ services:
       # DISABLE_DELETION: "false"
       # ENABLE_LAZY_LOADING: "true"
       # LOG_LEVEL: info
+      # BASE_PATH: /s3   # serve under https://host/s3 behind a reverse proxy (stripped or not)
 
       # Optional: AWS credentials baked in. Prefer ~/.aws mount or IAM role for prod.
       # AWS_ACCESS_KEY_ID: ...

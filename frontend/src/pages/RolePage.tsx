@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams } from "react-router-dom";
 import { Button, Group, Stack, Table, Text, Title } from "@mantine/core";
 import { Database, Settings } from "lucide-react";
 import { useBuckets } from "@/features/files/hooks/useBuckets";
@@ -75,8 +75,8 @@ export function RolePage() {
           cta={
             isAdmin ? (
               <Button
-                component="a"
-                href="/admin"
+                component={Link}
+                to="/admin"
                 leftSection={<Settings size={16} />}
                 variant="filled"
               >
@@ -100,8 +100,8 @@ export function RolePage() {
         cta={
           isAdmin ? (
             <Button
-              component="a"
-              href="/admin"
+              component={Link}
+              to="/admin"
               leftSection={<Settings size={16} />}
               variant="filled"
             >
