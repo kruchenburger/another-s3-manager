@@ -74,21 +74,26 @@ Ignored variables log a warning unless noted.
 | `SHOW_METADATA` | `false` has no effect. | Ignored |
 | `TZ` | Times use the browser's time zone. No warning. | Ignored |
 | `BUCKET_NAME` | Limits every s3manager role to the listed buckets, in the web UI and MCP. A real restriction, not a list filter. Global only: `S3_<n>_BUCKET_NAME` is ignored. | Works differently |
-| `SSE_TYPE` | `SSE`, `KMS` or `SSE-C` stops startup: ASM does not encrypt uploads itself. Turn on default encryption on the bucket and remove `SSE_TYPE`. Other values are ignored with a warning. | Stops startup |
-| `SSE_KEY` | Stops startup together with `SSE_TYPE`. Alone it is ignored with a warning; its value is never logged. | Stops startup |
+| `SSE_TYPE` | `SSE` is SSE-S3, `KMS` is SSE-KMS, `SSE-C` is SSE-C. Every s3manager role [encrypts](encryption.md) uploads, copies, moves and new folders. Other values are ignored with a warning. | Works |
+| `SSE_KEY` | With `KMS`: the key ID; unset means the bucket's default key. With `SSE-C`: the key, exactly 32 bytes. With `SSE` or alone: ignored with a warning. Never logged or shown. | Works differently |
 | `TIMEOUT` | Fixed: 10 s connect, 30 s read. | Ignored |
-| `ROOT_URL` | Stops startup. ASM must be served at the root of a host name; use a separate host name instead of a path prefix. | Stops startup |
+| `ROOT_URL` | [Path prefix](path-prefix.md) ASM is served under, whether or not the proxy strips it. Open ASM through the proxy. | Works differently |
 
 - Booleans accept only `1, t, T, TRUE, true, True, 0, f, F, FALSE, false, False`.
   Anything else (`yes`, `on`) stops startup.
 - Other `S3_<n>_…` variables are ignored with a warning: a typo, or an
   instance after a gap in the numbering.
+- `SSE_TYPE=SSE-C` stops startup when `SSE_KEY` is not exactly 32 bytes, an
+  instance uses plain HTTP, or `SKIP_SSL_VERIFICATION` is true. For a self-signed
+  endpoint, mount its CA and set `AWS_CA_BUNDLE`. Without `SSE_KEY`, ASM starts
+  and the roles refuse requests. SSE-C roles have no temporary links.
 - s3manager variables apply only when `S3_1_NAME`, `ACCESS_KEY_ID` or `SECRET_ACCESS_KEY`
   is set, or `USE_IAM` is true. `S3MANAGER_COMPAT: "off"` ignores them all.
 
 ## 3. What's different
 
 - No bucket creation, deletion or policies. No ZIP download or object versions.
+  An SSE-C role reads only objects encrypted with its key.
   See the [comparison](comparisons/s3manager.md).
 - s3manager's `/<NAME>/buckets` bookmarks don't exist in ASM.
 - Roles from the environment are read-only in **Admin Console → Roles**. Change

@@ -49,4 +49,4 @@ the user work through that connection, within the storage policy.
 | Remove a role grant     | Ends access through that role. Download links already issued work until they expire.     |
 | Delete the account      | An [OIDC](sso.md) login can create it again. Disable it to prevent that.                |
 
-See also [MCP tokens](mcp.md).
+See also [MCP tokens](mcp.md) and [encryption per role](encryption.md).
