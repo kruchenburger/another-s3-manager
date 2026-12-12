@@ -7,13 +7,14 @@ in both modes) and prefixes root-relative `Location` headers. FastAPI's `root_pa
 used on purpose: it would leave the base inside `request.url.path` for unstripped requests
 and let them bypass those path checks.
 
-Stdlib and ASGI types only; the base path itself is resolved by `config.resolve_base_path`
-and passed in by `main`.
+Stdlib and ASGI types only; the base path itself is resolved by `config.base_path` and
+passed in by `main` (and by `logging_setup`, which reuses `internal_path`).
 """
 
 from collections.abc import Callable
 from html import escape
 from typing import Any
+from urllib.parse import unquote
 
 Scope = dict[str, Any]
 Message = dict[str, Any]
@@ -28,6 +29,23 @@ def internal_path(path: str, base: str) -> str | None:
     if path.startswith(base + "/"):
         return path[len(base) :]
     return None
+
+
+def _internal_raw_path(raw_path: bytes, base: str) -> bytes | None:
+    """`raw_path` without the base, keeping its own percent-encoding (a `%2F` stays `%2F`).
+
+    The base may arrive percent-encoded (`/team%78` for `/teamx`), so the raw prefix is
+    matched segment by segment against the base: real "/" separators are never encoded,
+    and every base character is unreserved. None when the raw path does not carry the base.
+    """
+    raw = raw_path.decode("latin-1")
+    base_segments = base[1:].split("/")
+    parts = raw[1:].split("/") if raw.startswith("/") else []
+    count = len(base_segments)
+    if len(parts) < count or [unquote(part) for part in parts[:count]] != base_segments:
+        return None
+    rest = parts[count:]
+    return ("/" + "/".join(rest)).encode("latin-1") if rest else b"/"
 
 
 def external_path(path: str, base: str) -> str:
@@ -74,8 +92,11 @@ class BasePathMiddleware:
             scope["path"] = stripped
             raw_path = scope.get("raw_path")
             if isinstance(raw_path, bytes):
-                raw = internal_path(raw_path.decode("latin-1"), base)
-                scope["raw_path"] = (raw if raw is not None else stripped).encode("latin-1")
+                # Never re-encode the decoded path: it may hold non-latin-1 characters and
+                # has already turned %2F into "/". An unmatched raw path is left as received.
+                raw = _internal_raw_path(raw_path, base)
+                if raw is not None:
+                    scope["raw_path"] = raw
         prefix = base.encode("latin-1")
 
         async def send_with_prefixed_location(message: Message) -> None:

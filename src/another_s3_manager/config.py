@@ -796,3 +796,25 @@ def resolve_base_path() -> tuple[str, str | None]:
         if value:
             return value, name
     return "", None
+
+
+# The validated base path, resolved once (startup refuses an invalid one before serving).
+# Request handling, cookie names and the SPA index read it through base_path().
+_base_path_cache: str | None = None
+
+
+def base_path() -> str:
+    """The base path for request handling ("" at the root), resolved on first use and cached.
+
+    Startup (`main.refuse_invalid_base_path`) validates the environment and resets this
+    cache; tests that change BASE_PATH/ROOT_URL call `reset_base_path_cache()`.
+    """
+    global _base_path_cache
+    if _base_path_cache is None:
+        _base_path_cache = resolve_base_path()[0]
+    return _base_path_cache
+
+
+def reset_base_path_cache() -> None:
+    global _base_path_cache
+    _base_path_cache = None

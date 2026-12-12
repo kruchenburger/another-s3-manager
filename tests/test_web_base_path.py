@@ -11,7 +11,7 @@ import logging
 
 import pytest
 
-from another_s3_manager import access, auth, web_base
+from another_s3_manager import access, auth, config, web_base
 
 BASE = "/teamx"
 SUFFIX = "-" + hashlib.sha256(BASE.encode()).hexdigest()[:12]
@@ -20,7 +20,16 @@ INDEX = "<!doctype html><html><head><title>ASM</title></head><body><div id='root
 
 @pytest.fixture
 def based(monkeypatch):
-    monkeypatch.setenv("BASE_PATH", BASE)
+    set_base(monkeypatch, BASE)
+
+
+def set_base(monkeypatch, value):
+    """Change the base path mid-process; startup does the same reset (config.base_path is cached)."""
+    if value is None:
+        monkeypatch.delenv("BASE_PATH", raising=False)
+    else:
+        monkeypatch.setenv("BASE_PATH", value)
+    config.reset_base_path_cache()
 
 
 @pytest.fixture
@@ -267,9 +276,9 @@ def test_cookie_names_unchanged_without_base(secure_client):
 
 def test_another_instances_session_is_not_ours(secure_client, based, monkeypatch):
     _login(secure_client, BASE + "/api/login")
-    monkeypatch.setenv("BASE_PATH", "/teamy")
+    set_base(monkeypatch, "/teamy")
     assert secure_client.get("/teamy/api/me").status_code == 401
-    monkeypatch.delenv("BASE_PATH")
+    set_base(monkeypatch, None)
     assert secure_client.get("/api/me").status_code == 401
 
 
@@ -304,8 +313,77 @@ def test_tx_cookies_of_other_instances_are_ignored(monkeypatch):
         "access_token": "x",
     }
     assert auth.oidc_transaction_cookies(_Request(cookies)) == {"oidc_tx_abcd1234": "root"}
-    monkeypatch.setenv("BASE_PATH", BASE)
+    set_base(monkeypatch, BASE)
     assert auth.oidc_transaction_cookies(_Request(cookies)) == {"oidc_tx_abcd1234": "teamx"}
+
+
+@pytest.mark.parametrize(
+    ("raw_path", "path", "expected_raw"),
+    [
+        # The base arrives percent-encoded and the rest holds a non-latin-1 character.
+        (b"/team%78/r/%D0%BF", "/teamx/r/\u043f", b"/r/%D0%BF"),
+        # An encoded slash stays encoded: it is part of a name, not a separator.
+        (b"/teamx/r/a%2Fb", "/teamx/r/a/b", b"/r/a%2Fb"),
+        (b"/team%78", "/teamx", b"/"),
+        (b"/teamx/", "/teamx/", b"/"),
+    ],
+)
+async def test_raw_path_keeps_its_own_encoding(raw_path, path, expected_raw):
+    seen: dict = {}
+    middleware = web_base.BasePathMiddleware(_redirecting_app(b"/x", seen), lambda: BASE)
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        return None
+
+    await middleware({"type": "http", "path": path, "raw_path": raw_path, "headers": []}, receive, send)
+    assert seen["raw_path"] == expected_raw
+    assert seen["path"] == path[len(BASE) :] or (seen["path"] == "/" and path.rstrip("/") == BASE)
+
+
+async def test_unmatched_raw_path_is_left_as_received():
+    seen: dict = {}
+    middleware = web_base.BasePathMiddleware(_redirecting_app(b"/x", seen), lambda: BASE)
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        return None
+
+    # A proxy that decoded the path but forwarded a different raw form: never re-encode.
+    scope = {"type": "http", "path": "/teamx/r/\u043f", "raw_path": b"/other/r", "headers": []}
+    await middleware(scope, receive, send)
+    assert seen["path"] == "/r/\u043f" and seen["raw_path"] == b"/other/r"
+
+
+def test_encoded_base_and_unicode_reach_the_spa(app_client, based, spa_dir):
+    # Through the real stack: no 500, the SPA index answers the deep link.
+    response = app_client.get("/team%78/r/x/b/y/p/%D0%BF%2Fq")
+    assert response.status_code == 200
+    assert '<base href="/teamx/">' in response.text
+
+
+@pytest.mark.parametrize("path", [BASE + "/index.html", "/index.html"])
+def test_index_html_by_name_is_injected_too(app_client, based, spa_dir, path):
+    response = app_client.get(path)
+    assert response.status_code == 200
+    assert '<head><base href="/teamx/"><meta name="asm-base-path" content="/teamx">' in response.text
+
+
+def test_base_path_is_resolved_once(monkeypatch, based):
+    calls = []
+    original = config.resolve_base_path
+    monkeypatch.setattr(config, "resolve_base_path", lambda: calls.append(1) or original())
+    config.reset_base_path_cache()
+    assert [config.base_path() for _ in range(3)] == [BASE] * 3
+    assert len(calls) == 1
+    monkeypatch.setenv("BASE_PATH", "/teamy")
+    assert config.base_path() == BASE  # cached until startup (or a test) resets it
+    config.reset_base_path_cache()
+    assert config.base_path() == "/teamy"
 
 
 # --- Security regressions: path guards hold in both forms --------------------------------
@@ -334,6 +412,25 @@ def test_upload_body_guard_under_base(app_client, based, prefix):
 def test_mcp_body_guard_under_base(app_client, based, path):
     response = app_client.post(path, content=iter([b"{}"]), headers={"Content-Type": "application/json"})
     assert response.status_code == 411
+
+
+@pytest.mark.parametrize("prefix", [BASE, ""])
+@pytest.mark.parametrize("suffix", ["folders", "move", "move/preflight"])
+def test_move_body_guard_under_base(app_client, based, prefix, suffix):
+    from tests.test_main import login
+
+    url = prefix + "/api/buckets/guard-bucket/" + suffix + "?role=Default"
+    # No session: 401 before the body is read.
+    assert app_client.post(url, content=b"{}").status_code == 401
+    _, headers = login(app_client)
+    response = app_client.post(url, content=b"x" * (256 * 1024 + 1), headers=headers)
+    assert response.status_code == 413
+    assert response.json()["detail"]["code"] == "BODY_TOO_LARGE"
+
+
+@pytest.mark.parametrize("prefix", [BASE, ""])
+def test_move_cleanup_guard_under_base(app_client, based, prefix):
+    assert app_client.post(prefix + "/api/jobs/some-job/cleanup", content=b"{}").status_code == 401
 
 
 def test_metrics_labels_base_free(app_client, based):

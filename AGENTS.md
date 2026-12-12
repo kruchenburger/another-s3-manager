@@ -394,7 +394,10 @@ choice; SPA bundles are <1MB so the cost is negligible.
 **Base path (ASM-86).** `BASE_PATH` (or s3manager `ROOT_URL` while compat is active) has
 one syntax rule (`utils.normalize_base_path`, with `RESERVED_BASE_SEGMENTS`: a base may not
 start with a first segment ASM serves itself; `tests/test_reserved_base_segments.py` keeps
-the list complete) and one resolver (`config.resolve_base_path`, env read on every call).
+the list complete) and one resolver (`config.resolve_base_path`, reads env; startup validates
+it and request handling reads the cached `config.base_path()`, reset by startup and tests).
+The strip rule has one home, `web_base.internal_path` (also used by the access-log filter);
+`raw_path` is stripped segment by segment and keeps its own percent-encoding.
 `web_base.BasePathMiddleware` is added last in `main.py` (outermost): it strips the base
 when present (unstripping proxies) and leaves other paths alone (stripping proxies), so
 every route and `request.url.path` guard sees the internal path; it prefixes

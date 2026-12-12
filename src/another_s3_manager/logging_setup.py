@@ -14,6 +14,8 @@ from urllib.parse import unquote
 
 from pythonjsonlogger.json import JsonFormatter
 
+from another_s3_manager.web_base import internal_path
+
 _VALID_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 
 _QUIET_LOGGERS = ("boto3", "botocore", "urllib3", "s3transfer")
@@ -217,12 +219,8 @@ class _AccessLogPathFilter(logging.Filter):
             return False
         # Under a base path the access log keeps the path as received: /teamx/health is
         # the same noise as /health (the proxy may or may not have stripped the base).
-        base = self._base
-        if base and path == base:
-            return "/" not in self._exclude
-        if base and path.startswith(base + "/"):
-            return path[len(base) :] not in self._exclude
-        return True
+        stripped = internal_path(path, self._base)
+        return stripped is None or stripped not in self._exclude
 
 
 def install_access_log_filter(base_path: str = "") -> None:

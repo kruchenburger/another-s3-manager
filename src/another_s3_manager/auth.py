@@ -132,7 +132,7 @@ def cookies_secure() -> bool:
 
 
 def _cookie_suffix() -> str:
-    base = config.resolve_base_path()[0]
+    base = config.base_path()
     return "-" + hashlib.sha256(base.encode("utf-8")).hexdigest()[:12] if base else ""
 
 
@@ -143,7 +143,7 @@ def cookie_name(base_name: str) -> str:
 
 def _oidc_tx_path() -> str:
     """The COOKIE_SECURE=false transaction cookie path as the browser sees it (base included)."""
-    return config.resolve_base_path()[0] + _OIDC_TX_LEGACY_PATH
+    return config.base_path() + _OIDC_TX_LEGACY_PATH
 
 
 def session_cookie_name() -> str:
