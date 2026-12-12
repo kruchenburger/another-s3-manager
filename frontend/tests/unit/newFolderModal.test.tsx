@@ -60,15 +60,29 @@ describe("New folder", () => {
   });
 });
 
-it("rejects dot pairs before creating a folder", async () => {
+it("rejects a dot-dot folder name before creating a folder", async () => {
   const create = vi.spyOn(api, "createFolder");
   setup();
   fireEvent.change(screen.getByLabelText("Folder name"), {
-    target: { value: "report..csv" },
+    target: { value: ".." },
   });
   fireEvent.click(screen.getByRole("button", { name: "Create folder" }));
   expect(
     await screen.findByText("Names cannot contain '..'."),
   ).toBeInTheDocument();
   expect(create).not.toHaveBeenCalled();
+});
+
+it("accepts dot pairs inside a folder name", async () => {
+  const create = vi
+    .spyOn(api, "createFolder")
+    .mockResolvedValue({ path: "a/report..csv/" });
+  setup();
+  fireEvent.change(screen.getByLabelText("Folder name"), {
+    target: { value: "report..csv" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Create folder" }));
+  await waitFor(() =>
+    expect(create).toHaveBeenCalledWith("b", "r", "a/report..csv"),
+  );
 });

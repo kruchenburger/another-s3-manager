@@ -45,7 +45,7 @@ def _stop_s3(monkeypatch, name, captured):
         ),
     ],
 )
-async def test_mcp_tools_call_storage_object_key_lenient(
+async def test_mcp_tools_call_storage_object_key_strict(
     alice_user,  # noqa: F811
     tool_registry,  # noqa: F811
     monkeypatch,
@@ -54,13 +54,16 @@ async def test_mcp_tools_call_storage_object_key_lenient(
     kwargs,
     expected,
 ):
-    rule = Mock(side_effect=lambda raw, *, mode: f"ruled/{raw}")
+    rule = Mock(side_effect=lambda raw, *, mode, allow_folder_key: f"ruled/{raw}")
     monkeypatch.setattr(storage, "object_key", rule)
     captured = []
     _stop_s3(monkeypatch, helper, captured)
     with pytest.raises(McpError):
         await _call(tool_registry, tool, _fake_request(alice_user[1]), role="Default", **kwargs)
-    assert {call.kwargs["mode"] for call in rule.call_args_list} == {"lenient"}
+    # Object tools never strip a folder slash (L4): the rule is asked to refuse it.
+    assert {(call.kwargs["mode"], call.kwargs["allow_folder_key"]) for call in rule.call_args_list} == {
+        ("strict", False)
+    }
     assert {i: captured[0][i] for i in expected} == expected
 
 
@@ -72,7 +75,7 @@ async def test_mcp_delete_calls_storage_delete_target(alice_user, tool_registry,
     _stop_s3(monkeypatch, "delete_object_for_role", captured)
     with pytest.raises(McpError):
         await _call(tool_registry, "delete_file", _fake_request(alice_user[1]), role="Default", bucket="b", path="dir/")
-    rule.assert_called_once_with("dir/", mode="lenient")
+    rule.assert_called_once_with("dir/", mode="strict")
     assert captured[0][2] == "ruled/dir/"
 
 
@@ -103,7 +106,7 @@ async def test_mcp_listing_calls_storage_folder_rules(
         await _call(
             tool_registry, tool, _fake_request(alice_user[1]), role="Default", bucket="b", path="docs/", **kwargs
         )
-    folder.assert_called_once_with("docs/", mode="lenient")
+    folder.assert_called_once_with("docs/", mode="strict")
     assert captured[0][2] == expected
 
 
@@ -150,7 +153,7 @@ async def test_mcp_presigned_uses_clamp_grant(alice_user, tool_registry, monkeyp
         path="k",
         expires_in=99,
     )
-    rule.assert_called_once_with(99, max_ttl=604800, out_of_range="clamp")
+    rule.assert_called_once_with(99, default_ttl=3600, max_ttl=604800, out_of_range="clamp")
     assert presign.call_args.kwargs["expires_in"] == 1234
     assert result["expires_in"] == 1234
 
@@ -168,3 +171,166 @@ async def test_mcp_read_file_calls_access_read_cap(alice_user, tool_registry, mo
     cap.assert_called_once_with(10_485_760, 10_485_760)
     assert caught.value.code == "FILE_TOO_LARGE"
     assert caught.value.details["max_read_bytes"] == 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "storage_code,message,mcp_code",
+    [
+        ("PATH_TRAVERSAL", "Invalid path: path traversal not allowed", "INVALID_PATH"),
+        ("PATH_INVALID_CHARS", "Invalid path: contains invalid characters", "INVALID_PATH"),
+        ("KEY_TOO_LONG", "Invalid path: key is longer than 1024 bytes", "KEY_TOO_LONG"),
+    ],
+)
+async def test_mcp_maps_invalid_path_codes(alice_user, tool_registry, monkeypatch, storage_code, message, mcp_code):  # noqa: F811
+    monkeypatch.setattr(storage, "object_key", Mock(side_effect=storage.InvalidPath(storage_code, message)))
+    get_meta = Mock()
+    monkeypatch.setattr("another_s3_manager.s3_client.get_object_metadata_for_role", get_meta)
+    with pytest.raises(McpError) as caught:
+        await _call(
+            tool_registry, "get_object_metadata", _fake_request(alice_user[1]), role="Default", bucket="b", path="k"
+        )
+    assert (caught.value.code, caught.value.message) == (mcp_code, message)
+    assert caught.value.details == {"tool": "get_object_metadata"}
+    get_meta.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_mcp_delete_maps_root_path(alice_user, tool_registry, monkeypatch):  # noqa: F811
+    delete = Mock()
+    monkeypatch.setattr("another_s3_manager.s3_client.delete_object_for_role", delete)
+    with pytest.raises(McpError) as caught:
+        await _call(tool_registry, "delete_file", _fake_request(alice_user[1]), role="Default", bucket="b", path="  ")
+    assert (caught.value.code, caught.value.message) == ("ROOT_PATH", "Cannot delete root path")
+    delete.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_mcp_presigned_default_and_ceiling_come_from_web_resolver(alice_user, tool_registry, monkeypatch):  # noqa: F811
+    import another_s3_manager.config as config_mod
+
+    original_load = config_mod.load_config
+
+    def _hand_edited(force_reload=False):
+        return {
+            **original_load(force_reload=force_reload),
+            "presigned_url_default_ttl": 900,
+            "presigned_url_max_ttl": 9_999_999,
+        }
+
+    monkeypatch.setattr("another_s3_manager.mcp_server._config_module.load_config", _hand_edited)
+    presign = Mock(return_value="https://example.com/x")
+    monkeypatch.setattr("another_s3_manager.s3_client.generate_presigned_url_for_role", presign)
+    omitted = await _call(
+        tool_registry, "presigned_url", _fake_request(alice_user[1]), role="Default", bucket="b", path="k"
+    )
+    assert omitted["expires_in"] == 900
+    huge = await _call(
+        tool_registry,
+        "presigned_url",
+        _fake_request(alice_user[1]),
+        role="Default",
+        bucket="b",
+        path="k",
+        expires_in=9_999_999,
+    )
+    # The 7-day SigV4 ceiling applies to MCP too; out-of-range values are still clamped, not rejected.
+    assert huge["expires_in"] == 604800
+    assert [call.kwargs["expires_in"] for call in presign.call_args_list] == [900, 604800]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/abs.txt", "a/../b.txt", "a\x01.txt"])
+async def test_mcp_upload_refuses_web_invalid_keys(alice_user, tool_registry, monkeypatch, path):  # noqa: F811
+    put = Mock()
+    monkeypatch.setattr("another_s3_manager.s3_client.put_object_for_role", put)
+    with pytest.raises(McpError) as caught:
+        await _call(
+            tool_registry,
+            "upload_file",
+            _fake_request(alice_user[1]),
+            role="Default",
+            bucket="b",
+            path=path,
+            content_base64="eA==",
+        )
+    assert caught.value.code == "INVALID_PATH"
+    put.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_mcp_maps_unknown_invalid_path_code_to_invalid_path(alice_user, tool_registry, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(storage, "object_key", Mock(side_effect=storage.InvalidPath("NEW_RULE", "Invalid path: new")))
+    with pytest.raises(McpError) as caught:
+        await _call(
+            tool_registry, "get_object_metadata", _fake_request(alice_user[1]), role="Default", bucket="b", path="k"
+        )
+    assert (caught.value.code, caught.value.message) == ("INVALID_PATH", "Invalid path: new")
+
+
+_FOLDER_KEY_MESSAGE = (
+    'Invalid path: folder keys (ending in "/") are not supported here; '
+    "use list_files to browse a folder or delete_file to delete one"
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool,kwargs",
+    [
+        ("read_file", {"bucket": "b", "path": "folder/"}),
+        ("get_object_metadata", {"bucket": "b", "path": "folder/"}),
+        ("presigned_url", {"bucket": "b", "path": "folder/ "}),
+        ("upload_file", {"bucket": "b", "path": "folder/", "content_base64": "eA=="}),
+        (
+            "copy_object",
+            {
+                "source_bucket": "b",
+                "source_path": "folder/",
+                "dest_bucket": "b",
+                "dest_path": "x",
+                "delete_source": True,
+            },
+        ),
+        ("copy_object", {"source_bucket": "b", "source_path": "x", "dest_bucket": "b", "dest_path": "folder/"}),
+    ],
+)
+async def test_mcp_object_tools_refuse_folder_keys(alice_user, tool_registry, monkeypatch, tool, kwargs):  # noqa: F811
+    s3_calls = []
+    for helper in (
+        "head_object_for_role",
+        "get_object_metadata_for_role",
+        "generate_presigned_url_for_role",
+        "put_object_for_role",
+        "copy_object_for_role",
+        "delete_object_for_role",
+    ):
+        _stop_s3(monkeypatch, helper, s3_calls)
+    with pytest.raises(McpError) as caught:
+        await _call(tool_registry, tool, _fake_request(alice_user[1]), role="Default", **kwargs)
+    assert (caught.value.code, caught.value.message) == ("INVALID_PATH", _FOLDER_KEY_MESSAGE)
+    assert s3_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["list_files", "bucket_summary"])
+@pytest.mark.parametrize("path", ["/", "/logs/"])
+async def test_mcp_folder_tools_point_a_leading_slash_at_the_root(alice_user, tool_registry, monkeypatch, tool, path):  # noqa: F811
+    s3_calls = []
+    for helper in ("list_objects_for_role", "list_objects_recursive_for_role", "summarize_bucket_for_role"):
+        _stop_s3(monkeypatch, helper, s3_calls)
+    with pytest.raises(McpError) as caught:
+        await _call(tool_registry, tool, _fake_request(alice_user[1]), role="Default", bucket="b", path=path)
+    assert caught.value.code == "INVALID_PATH"
+    assert 'use "" for the root itself' in caught.value.message
+    assert s3_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path,expected", [("a/ ", "a"), ("logs/\n", "logs"), ("dir/", "dir/")])
+async def test_mcp_delete_folder_signal_is_the_last_character(alice_user, tool_registry, monkeypatch, path, expected):  # noqa: F811
+    captured = []
+    _stop_s3(monkeypatch, "delete_object_for_role", captured)
+    with pytest.raises(McpError):
+        await _call(tool_registry, "delete_file", _fake_request(alice_user[1]), role="Default", bucket="b", path=path)
+    assert captured[0][2] == expected

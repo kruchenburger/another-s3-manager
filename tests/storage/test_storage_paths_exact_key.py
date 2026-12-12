@@ -5,12 +5,12 @@ import pytest
 from another_s3_manager import storage
 
 
-@pytest.mark.parametrize("name", ["новая 📁", "#+%"])
+@pytest.mark.parametrize("name", ["новая 📁", "#+%", "a..b", "report..csv", "..hidden", "trailing.."])
 def test_storage_new_name_valid(name):
     assert storage.new_name(name) == name
 
 
-@pytest.mark.parametrize("name", ["", ".", "..", "a..b", "a/b", " x", "x ", "x\n", "a" * 256])
+@pytest.mark.parametrize("name", ["", ".", "..", "a/b", " x", "x ", "x\n", "a" * 256])
 def test_storage_new_name_invalid(name):
     with pytest.raises(ValueError):
         storage.new_name(name)
@@ -38,12 +38,26 @@ def test_storage_exact_key_utf8_boundary():
 
 
 def test_storage_new_folder_path_dot_dot_first():
-    # ".." anywhere is refused with its own code before the exact-key checks run.
-    for path in ("a..b", "a/../b", "../x"):
+    # A ".." segment is refused with its own code before the exact-key checks run.
+    for path in ("..", "a/../b", "../x", "x/.."):
         with pytest.raises(storage.InvalidPath) as caught:
             storage.new_folder_path(path)
         assert str(caught.value) == "NAME_DOT_DOT"
     assert storage.new_folder_path("docs/new") == "docs/new"
+    # ".." inside a name is ordinary (owner decision D3, 1.3.4).
+    assert storage.new_folder_path("a..b/report..csv") == "a..b/report..csv"
+
+
+def test_storage_destination_dot_dot_is_a_segment_rule():
+    assert storage.destination_key("dot..parent", "src/f.txt", "file") == "dot..parent/f.txt"
+    assert storage.destination_key("dest", "src/f.txt", "file", "report..csv") == "dest/report..csv"
+    for destination in ("..", "a/../b", "a/.."):
+        with pytest.raises(storage.InvalidPath) as caught:
+            storage.destination_key(destination, "src/f.txt", "file")
+        assert str(caught.value) == "NAME_DOT_DOT"
+    with pytest.raises(storage.InvalidPath) as caught:
+        storage.destination_key("dest", "src/f.txt", "file", "..")
+    assert str(caught.value) == "NAME_DOT_DOT"
 
 
 def test_storage_check_folder_path_without_dot_dot_precheck():

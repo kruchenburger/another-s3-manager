@@ -2,9 +2,10 @@
 
 Two families live here:
 
-- legacy web rules (``object_key``/``folder_path``/``delete_target`` with ``mode``): ``strict`` is
-  the web rule, ``lenient`` is today's MCP behaviour (keys byte-exact, folders strip ``/`` only).
-  The two modes are a recorded divergence (spec D1/D2/D4), kept until the owner unifies them;
+- object keys and folder paths supplied by callers (``object_key``/``folder_path``/``delete_target``):
+  surrounding whitespace and trailing ``/`` are stripped; a leading ``/``, a ``..`` path segment,
+  control characters and keys over 1024 UTF-8 bytes are refused. Web routes and MCP tools both use
+  ``mode="strict"``; ``lenient`` (byte-exact) remains only as an explicit opt-out;
 - exact rules (``exact_key``, ``new_name``, ``destination_key`` ...) used by moves and folders:
   keys stay byte-exact and are only rejected, never normalized.
 """
@@ -21,8 +22,18 @@ _MAX_KEY_BYTES = 1024
 _MAX_NAME_LENGTH = 255
 
 
-def object_key(raw: str, *, mode: PathMode) -> str:
-    """Validate and normalize an exact object key supplied by a caller."""
+def _has_dot_dot_segment(value: str) -> bool:
+    """The one ``..`` rule: only a whole path segment is traversal; ``a..b.txt`` is an ordinary name."""
+    return ".." in value.split("/")
+
+
+def object_key(raw: str, *, mode: PathMode, allow_folder_key: bool = True) -> str:
+    """Validate and normalize an exact object key supplied by a caller.
+
+    ``allow_folder_key=False`` (MCP object tools) refuses a key ending in ``/`` with
+    ``FOLDER_KEY`` instead of stripping it, so ``"folder/"`` can never address an
+    object named ``folder``. Web routes keep the default (the slash is stripped).
+    """
     if mode == "lenient":
         return raw
     if not raw:
@@ -33,9 +44,12 @@ def object_key(raw: str, *, mode: PathMode) -> str:
     path = raw.strip()
 
     # Check for traversal BEFORE stripping slashes so a leading "/" is caught
-    # rather than silently removed.
-    if ".." in path or path.startswith("/"):
+    # rather than silently removed. ".." is refused only as a whole path segment:
+    # "a..b.txt" is an ordinary key name.
+    if path.startswith("/") or _has_dot_dot_segment(path):
         raise InvalidPath("PATH_TRAVERSAL", "Invalid path: path traversal not allowed")
+    if not allow_folder_key and path.endswith("/"):
+        raise InvalidPath("FOLDER_KEY", 'Invalid path: a key ending in "/" is a folder, not an object')
 
     # Strip trailing slashes (a leading "/" was already rejected above).
     path = path.strip("/")
@@ -44,6 +58,12 @@ def object_key(raw: str, *, mode: PathMode) -> str:
     # S3 keys legitimately contain ":", "#", "?", "&", "=", "+", "%", spaces, unicode, emoji.
     if _CONTROL_CHARS.search(path):
         raise InvalidPath("PATH_INVALID_CHARS", "Invalid path: contains invalid characters")
+    try:
+        length = len(path.encode("utf-8"))
+    except UnicodeError:
+        raise InvalidPath("PATH_INVALID_CHARS", "Invalid path: contains invalid characters") from None
+    if length > _MAX_KEY_BYTES:
+        raise InvalidPath("KEY_TOO_LONG", f"Invalid path: key is longer than {_MAX_KEY_BYTES} bytes")
 
     return path
 
@@ -66,8 +86,9 @@ def delete_target(raw: str, *, mode: PathMode) -> str:
         return raw
     # Capture the directory signal from the RAW value: object_key strips every
     # trailing "/" (and surrounding whitespace), so "folder/" would otherwise
-    # degrade to a single-object delete of "folder".
-    wants_dir = isinstance(raw, str) and raw.rstrip().endswith("/")
+    # degrade to a single-object delete of "folder". The "/" must be the very last
+    # character: "a/ " or "logs/\n" is never a recursive folder delete.
+    wants_dir = isinstance(raw, str) and raw.endswith("/")
     path = object_key(raw, mode="strict")
     if not path:
         raise InvalidPath("ROOT_PATH", "Cannot delete root path")
@@ -97,7 +118,7 @@ def exact_key(key: str, *, allow_root: bool = False) -> str:
     """Keep keys byte-exact; only reject unsupported keys, never normalize."""
     if not key and allow_root:
         return key
-    if not key or key.startswith("/") or ".." in key.split("/") or _CONTROL_CHARS.search(key):
+    if not key or key.startswith("/") or _has_dot_dot_segment(key) or _CONTROL_CHARS.search(key):
         raise InvalidPath("INVALID_KEY")
     try:
         length = len(key.encode("utf-8"))
@@ -124,8 +145,11 @@ def new_name(name: str) -> str:
 
 
 def reject_dot_dot(value: str) -> None:
-    """``..`` anywhere in a new name or destination is refused with its own code."""
-    if ".." in value:
+    """A ``..`` segment in a new name, folder path or destination is refused with its own code.
+
+    A name equal to ``..`` is such a segment; ``..`` inside a name (``report..csv``) is allowed.
+    """
+    if _has_dot_dot_segment(value):
         raise InvalidPath("NAME_DOT_DOT")
 
 
@@ -156,6 +180,6 @@ def check_folder_path(path: str) -> str:
 
 
 def new_folder_path(path: str) -> str:
-    """A folder path requested by a user: ``..`` is refused first, then ``check_folder_path``."""
+    """A folder path requested by a user: a ``..`` segment is refused first, then ``check_folder_path``."""
     reject_dot_dot(path)
     return check_folder_path(path)

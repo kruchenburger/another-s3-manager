@@ -384,14 +384,14 @@ def test_confirmed_plan_change_never_writes(session, monkeypatch, change):
 @pytest.mark.parametrize(
     "route,body",
     [
-        ("folders", {"path": "report..csv"}),
         ("folders", {"path": ".."}),
-        ("folders", {"path": "bad..parent/new"}),
+        ("folders", {"path": "bad/../new"}),
+        ("folders", {"path": "new/.."}),
         (
             "move/preflight",
-            {"items": [{"path": "source", "kind": "file", "new_name": "report..csv"}], "destination": "dest"},
+            {"items": [{"path": "source", "kind": "file", "new_name": ".."}], "destination": "dest"},
         ),
-        ("move/preflight", {"items": [{"path": "source", "kind": "file"}], "destination": "bad..parent"}),
+        ("move/preflight", {"items": [{"path": "source", "kind": "file"}], "destination": "bad/../parent"}),
     ],
 )
 def test_new_dot_names_have_clear_error(session, route, body):
@@ -399,6 +399,27 @@ def test_new_dot_names_have_clear_error(session, route, body):
     response = client.post(f"/api/buckets/folder-routes/{route}?role=Default", json=body, headers=headers)
     assert response.status_code == 400
     assert response.json()["detail"]["message"] == "Names cannot contain '..'."
+
+
+# ".." inside a name is ordinary on every route (owner decision D3, 1.3.4); only a whole segment is refused.
+def test_dot_pairs_inside_names_are_accepted(session):
+    client, s3, headers = session
+    s3.put_object(Bucket="folder-routes", Key="source", Body=b"x")
+    created = client.post(
+        "/api/buckets/folder-routes/folders?role=Default", json={"path": "report..dir"}, headers=headers
+    )
+    assert created.status_code == 201
+    assert s3.get_object(Bucket="folder-routes", Key="report..dir/")
+    nested = client.post(
+        "/api/buckets/folder-routes/folders?role=Default", json={"path": "report..dir/v1..v2"}, headers=headers
+    )
+    assert nested.status_code == 201
+    preflight = client.post(
+        "/api/buckets/folder-routes/move/preflight?role=Default",
+        json={"items": [{"path": "source", "kind": "file", "new_name": "copy..txt"}], "destination": "report..dir"},
+        headers=headers,
+    )
+    assert preflight.status_code == 200, preflight.text
 
 
 @pytest.mark.parametrize("fingerprint", [None, "", "invalid", "a" * 63, "a" * 65])

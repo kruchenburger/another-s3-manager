@@ -7,7 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- MCP tools now apply the same key and folder rules as the web API. `upload_file`,
+  `read_file`, `get_object_metadata`, `presigned_url`, `copy_object`, `delete_file`,
+  `list_files` and `bucket_summary` refuse a leading `/`, a `..` path segment and
+  control characters (`INVALID_PATH`) and keys over 1024 UTF-8 bytes (`KEY_TOO_LONG`);
+  surrounding whitespace is trimmed. `list_files("/")` and `bucket_summary("/")` are
+  refused with a message pointing at `""` for the bucket root.
+  `delete_file` with an empty path now fails with `ROOT_PATH` instead of reaching
+  storage, and `delete_file("/")` is refused instead of deleting keys under `/`.
+- MCP object tools (`read_file`, `get_object_metadata`, `presigned_url`,
+  `upload_file`, `copy_object` source and destination) refuse a key ending in `/`
+  with `INVALID_PATH` instead of stripping it, so
+  `copy_object(source_path="folder/", delete_source=True)` can no longer move and
+  delete an object named `folder`.
+- A delete path is a recursive folder delete only when its very last character is
+  `/` (web and MCP): `"a/ "` or `"logs/\n"` now deletes the single key `a` / `logs`
+  instead of the whole folder.
+- MCP `presigned_url` uses the web's lifetime settings: the `PRESIGNED_URL_*`
+  environment fallback, the 7-day ceiling (a hand-edited larger max no longer
+  produces longer links) and the configured default when `expires_in` is omitted
+  (was always 3600). Out-of-range values are still clamped. A configured default
+  below the 60-second floor is raised to 60 s on the web and in MCP.
+
 ### Changed
+
+- `..` is refused only as a whole path segment on every route, so names such as
+  `a..b.txt` can be uploaded, listed, downloaded, linked, deleted, chosen as a new
+  name when moving, used as a move destination and created as folders (the web UI
+  accepts them too). Web keys over 1024 UTF-8 bytes are refused with
+  "Invalid path: key is longer than 1024 bytes". Reloading or deep-linking a folder
+  such as `report..dir` in the web UI no longer fails with 400.
+- MCP tool descriptions for every path parameter state the path rules: trimming,
+  refused leading `/` and `..` segments, the 1024-byte limit, the trailing-slash
+  rule of each tool and `""` as the bucket root.
+- The MCP `upload_file` description now names the `max_file_size` limit it enforces
+  (`FILE_TOO_LARGE`); `presigned_url.expires_in` is optional (server default).
 
 - Internal: S3 key, folder-prefix and search-prefix rules and the upload-size and
   presigned-link lifetime checks now live in one Storage package used by the web API,

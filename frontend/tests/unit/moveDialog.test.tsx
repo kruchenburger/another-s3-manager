@@ -157,7 +157,7 @@ describe("Move picker", () => {
   });
 });
 
-it("rejects a new dot-pair name while preserving an existing source name", async () => {
+it("rejects a dot-dot name, accepts dot pairs inside names, preserves the source name", async () => {
   vi.spyOn(api, "listFiles").mockResolvedValue({
     directories: [],
     files: [],
@@ -167,13 +167,19 @@ it("rejects a new dot-pair name while preserving an existing source name", async
   const choose = setup([{ path: "a/a..b", kind: "file" }]);
   fireEvent.click(screen.getByRole("button", { name: "b" }));
   fireEvent.change(screen.getByLabelText("New name"), {
-    target: { value: "report..csv" },
+    target: { value: ".." },
   });
   expect(
     (await screen.findAllByText("Names cannot contain '..'."))[0],
   ).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Move here" })).toBeDisabled();
   expect(choose).not.toHaveBeenCalled();
+  fireEvent.change(screen.getByLabelText("New name"), {
+    target: { value: "report..csv" },
+  });
+  await waitFor(() =>
+    expect(screen.queryByText("Names cannot contain '..'.")).toBeNull(),
+  );
   fireEvent.change(screen.getByLabelText("New name"), {
     target: { value: "a..b" },
   });

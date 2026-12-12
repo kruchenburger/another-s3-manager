@@ -637,17 +637,12 @@ async def test_delete_file_no_auth(tool_registry):
 
 @pytest.mark.asyncio
 async def test_delete_file_empty_path_does_not_wipe_bucket(alice_user, tool_registry, moto_s3):
-    """Regression for the bucket-wipe bug: delete_file never called
-    sanitize_path, so path="" reached delete_object_for_role verbatim. Before
-    the exact-match fix, listing with Prefix="" matches every key in the
-    bucket, and the (then-missing) existence check meant that whole listing
-    was handed to the batch-delete branch — an agent could wipe an entire
-    bucket with an empty path. This runs the REAL helper against a moto
-    bucket (no mocking delete_object_for_role) and asserts every object
-    survives. Post-fix, list_objects_v2(Prefix="", MaxKeys=1) returns the
-    lexicographically-first key in the bucket, which is never equal to "",
-    so the single-key branch raises FileNotFoundError — mapped here to
-    McpError(FILE_NOT_FOUND) — instead of deleting anything."""
+    """Regression for the bucket-wipe bug: path="" once reached
+    delete_object_for_role verbatim, and listing with Prefix="" matches every
+    key in the bucket. This runs the REAL helper against a moto bucket and
+    asserts every object survives. Since 1.3.4 delete_file applies the web
+    delete rule, so the bucket root is refused up front with ROOT_PATH (the
+    web route's "Cannot delete root path")."""
     uid, plaintext = alice_user
     moto_s3.create_bucket(Bucket="wipe-guard-bucket")
     moto_s3.put_object(Bucket="wipe-guard-bucket", Key="alpha.txt", Body=b"a")
@@ -663,7 +658,7 @@ async def test_delete_file_empty_path_does_not_wipe_bucket(alice_user, tool_regi
             bucket="wipe-guard-bucket",
             path="",
         )
-    assert exc_info.value.code == "FILE_NOT_FOUND"
+    assert exc_info.value.code == "ROOT_PATH"
 
     remaining = {obj["Key"] for obj in moto_s3.list_objects_v2(Bucket="wipe-guard-bucket").get("Contents", [])}
     assert remaining == {"alpha.txt", "beta.txt", "nested/gamma.txt"}
@@ -1383,24 +1378,27 @@ async def test_delete_file_reports_partial_count(alice_user, tool_registry, code
 
 @pytest.mark.asyncio
 async def test_copy_marker_deletes_only_copied_key(alice_user, tool_registry, moto_s3):
+    # Since 1.3.4 copy_object refuses a folder key (trailing "/") with INVALID_PATH instead of
+    # stripping it, so a move can never address (and delete) an object named "folder".
     _, plaintext = alice_user
     moto_s3.create_bucket(Bucket="mcp-marker")
     for key in ["folder/", "folder/a", "folder/deep/b"]:
         moto_s3.put_object(Bucket="mcp-marker", Key=key, Body=b"keep")
-    result = await _call(
-        tool_registry,
-        "copy_object",
-        _fake_request(plaintext),
-        role="Default",
-        source_bucket="mcp-marker",
-        source_path="folder/",
-        dest_bucket="mcp-marker",
-        dest_path="copied/",
-        delete_source=True,
-    )
-    assert result["moved"] is True
+    with pytest.raises(McpError) as caught:
+        await _call(
+            tool_registry,
+            "copy_object",
+            _fake_request(plaintext),
+            role="Default",
+            source_bucket="mcp-marker",
+            source_path="folder/",
+            dest_bucket="mcp-marker",
+            dest_path="copied/",
+            delete_source=True,
+        )
+    assert caught.value.code == "INVALID_PATH"
     assert {o["Key"] for o in moto_s3.list_objects_v2(Bucket="mcp-marker")["Contents"]} == {
-        "copied/",
+        "folder/",
         "folder/a",
         "folder/deep/b",
     }

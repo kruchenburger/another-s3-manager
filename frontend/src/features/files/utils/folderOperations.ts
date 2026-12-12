@@ -29,8 +29,14 @@ export const itemName = (item: MoveItem) =>
   item.path.slice(item.path.lastIndexOf("/") + 1);
 export const itemParent = (item: MoveItem) =>
   item.path.slice(0, Math.max(0, item.path.lastIndexOf("/")));
+// Mirrors storage/paths.py: only a whole ".." path segment is refused; "report..csv" is a normal name.
+export const hasDotDotSegment = (value: string) =>
+  value.split("/").includes("..");
 export function validateName(name: string, parent?: string): string | null {
-  if (name.includes("..") || parent?.includes(".."))
+  if (
+    hasDotDotSegment(name) ||
+    (parent !== undefined && hasDotDotSegment(parent))
+  )
     return "Names cannot contain '..'.";
   // Python str.strip() includes NEL and excludes the JavaScript-only BOM.
   const stripped = name.replace(
@@ -58,7 +64,7 @@ export function targetError(
   items: MoveItem[],
   destination: string,
 ): string | null {
-  if (destination.includes("..")) return "Names cannot contain '..'.";
+  if (hasDotDotSegment(destination)) return "Names cannot contain '..'.";
   if (
     items.some(
       (item) =>

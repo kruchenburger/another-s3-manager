@@ -44,7 +44,10 @@ def test_storage_folder_prefix_root_and_nested():
     [
         ("file.txt", "file.txt"),
         ("folder/", "folder/"),
-        ("folder/ ", "folder/"),
+        # The folder signal is the raw value's LAST character (L1): "a/ " or "logs/\n" is a key.
+        ("folder/ ", "folder"),
+        ("logs/\n", "logs"),
+        ("a/\t", "a"),
         ("folder//", "folder/"),
         (" a/b.txt ", "a/b.txt"),
     ],
@@ -67,3 +70,10 @@ def test_storage_delete_target_strict_rejects_root(raw):
 @pytest.mark.parametrize("raw", ["", "/", " a ", "a/../b", "dir/"])
 def test_storage_delete_target_lenient_is_byte_exact(raw):
     assert storage.delete_target(raw, mode="lenient") == raw
+
+
+def test_storage_folder_path_strict_allows_dot_pairs_inside_names():
+    assert storage.folder_path("a..b/", mode="strict") == "a..b"
+    assert storage.delete_target("a..b/", mode="strict") == "a..b/"
+    with pytest.raises(storage.InvalidPath, match="path traversal not allowed"):
+        storage.delete_target("a/../", mode="strict")

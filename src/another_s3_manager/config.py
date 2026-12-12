@@ -189,14 +189,6 @@ def resolve_max_client_load(config: Dict[str, Any], *, env_fallback: bool = True
     return int(value)
 
 
-def presigned_max_ttl_unclamped(config: Dict[str, Any]) -> int:
-    """MCP presigned_url's max TTL: the raw config value, no env fallback and no ceiling clamp.
-
-    Diverges from resolve_presigned_ttls (spec D5); kept until the owner unifies them.
-    """
-    return int(config.get("presigned_url_max_ttl", DEFAULT_PRESIGNED_URL_MAX_TTL))
-
-
 def resolve_global_read_cap(config: Dict[str, Any]):
     """The instance-wide MCP read cap (`mcp_global_max_read_bytes`), default the Access ceiling."""
     return config.get("mcp_global_max_read_bytes", access.MAX_READ_BYTES_CEILING)
