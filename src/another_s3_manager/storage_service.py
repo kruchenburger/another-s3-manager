@@ -1,0 +1,166 @@
+"""Storage application service: the one entry point web routes and MCP tools use for S3 work.
+
+Adapters (``main``, ``mcp_server``, ``reset_admin_password``) never import ``s3_client``
+directly (import-linter contract ``adapters-use-storage-service``); they call the
+operations listed in ``__all__``. Each operation is, for now, a thin facade over the
+``s3_client`` function of the same name: same arguments, same return value, same
+exceptions, and still synchronous, so the adapters keep their own thread offload
+(``run_in_threadpool``).
+
+Two details keep the facade behaviour-free:
+
+- every call forwards ``*args``/``**kwargs`` untouched, so the callee sees exactly the
+  call shape the adapter made (defaults are applied by ``s3_client``, never here);
+- the ``s3_client`` function is looked up at call time, so patching
+  ``another_s3_manager.s3_client.<name>`` still reaches every adapter.
+
+The pure rules live in the ``storage`` package, which must stay free of boto3 and
+``s3_client`` (``storage-package-pure``), so this service is a top-level module next to
+the S3 client rather than a module inside ``storage/``. Rules move here, or into
+``storage/``, in later PRs; this module only draws the boundary.
+"""
+
+from typing import Any
+
+from another_s3_manager import s3_client
+
+__all__ = [
+    "clear_s3_clients_cache",
+    "copy_object_for_role",
+    "create_folder_for_role",
+    "delete_object_for_role",
+    "generate_presigned_url_for_role",
+    "get_object_metadata_for_role",
+    "head_object_for_role",
+    "iter_object_for_role",
+    "list_buckets_for_role",
+    "list_objects_client_load_for_role",
+    "list_objects_for_role",
+    "list_objects_paginated_for_role",
+    "list_objects_recursive_for_role",
+    "move_object_for_role",
+    "put_object_for_role",
+    "read_object_for_role",
+    "read_object_range_for_role",
+    "role_uses_temporary_credentials",
+    "summarize_bucket_for_role",
+    "upload_fileobj_for_role",
+    "validate_bucket_access",
+]
+
+
+# --- Clients and roles ---
+
+
+def clear_s3_clients_cache(*args: Any, **kwargs: Any) -> None:
+    """Drop every cached S3 client and boto3 credential (``s3_client.clear_s3_clients_cache``)."""
+    return s3_client.clear_s3_clients_cache(*args, **kwargs)
+
+
+def role_uses_temporary_credentials(*args: Any, **kwargs: Any) -> bool:
+    """Whether a role signs with temporary STS credentials (``s3_client.role_uses_temporary_credentials``)."""
+    return s3_client.role_uses_temporary_credentials(*args, **kwargs)
+
+
+def validate_bucket_access(*args: Any, **kwargs: Any) -> None:
+    """Check the role grant and the bucket allow-list (``s3_client._validate_bucket_access``)."""
+    return s3_client._validate_bucket_access(*args, **kwargs)
+
+
+# --- Listing ---
+
+
+def list_buckets_for_role(*args: Any, **kwargs: Any) -> list:
+    """Bucket names a role exposes to the user (``s3_client.list_buckets_for_role``)."""
+    return s3_client.list_buckets_for_role(*args, **kwargs)
+
+
+def list_objects_for_role(*args: Any, **kwargs: Any) -> list:
+    """One folder level, unpaged (``s3_client.list_objects_for_role``)."""
+    return s3_client.list_objects_for_role(*args, **kwargs)
+
+
+def list_objects_paginated_for_role(*args: Any, **kwargs: Any) -> dict:
+    """One folder level, one page (``s3_client.list_objects_paginated_for_role``)."""
+    return s3_client.list_objects_paginated_for_role(*args, **kwargs)
+
+
+def list_objects_client_load_for_role(*args: Any, **kwargs: Any) -> dict:
+    """One folder level up to the client-load cap (``s3_client.list_objects_client_load_for_role``)."""
+    return s3_client.list_objects_client_load_for_role(*args, **kwargs)
+
+
+def list_objects_recursive_for_role(*args: Any, **kwargs: Any) -> dict:
+    """Every key under a prefix, one page (``s3_client.list_objects_recursive_for_role``)."""
+    return s3_client.list_objects_recursive_for_role(*args, **kwargs)
+
+
+def summarize_bucket_for_role(*args: Any, **kwargs: Any) -> dict:
+    """Bounded bucket or prefix summary (``s3_client.summarize_bucket_for_role``)."""
+    return s3_client.summarize_bucket_for_role(*args, **kwargs)
+
+
+# --- Objects ---
+
+
+def head_object_for_role(*args: Any, **kwargs: Any) -> int:
+    """Object size in bytes (``s3_client.head_object_for_role``)."""
+    return s3_client.head_object_for_role(*args, **kwargs)
+
+
+def get_object_metadata_for_role(*args: Any, **kwargs: Any) -> dict:
+    """Object metadata via HEAD (``s3_client.get_object_metadata_for_role``)."""
+    return s3_client.get_object_metadata_for_role(*args, **kwargs)
+
+
+def read_object_for_role(*args: Any, **kwargs: Any) -> bytes:
+    """Whole object body (``s3_client.read_object_for_role``)."""
+    return s3_client.read_object_for_role(*args, **kwargs)
+
+
+def read_object_range_for_role(*args: Any, **kwargs: Any) -> bytes:
+    """A byte range of an object (``s3_client.read_object_range_for_role``)."""
+    return s3_client.read_object_range_for_role(*args, **kwargs)
+
+
+def iter_object_for_role(*args: Any, **kwargs: Any) -> tuple:
+    """Object metadata plus a streaming body iterator (``s3_client.iter_object_for_role``)."""
+    return s3_client.iter_object_for_role(*args, **kwargs)
+
+
+def put_object_for_role(*args: Any, **kwargs: Any) -> None:
+    """Upload a bytes body (``s3_client.put_object_for_role``)."""
+    return s3_client.put_object_for_role(*args, **kwargs)
+
+
+def upload_fileobj_for_role(*args: Any, **kwargs: Any) -> None:
+    """Upload a file object with managed multipart (``s3_client.upload_fileobj_for_role``)."""
+    return s3_client.upload_fileobj_for_role(*args, **kwargs)
+
+
+def copy_object_for_role(*args: Any, **kwargs: Any) -> None:
+    """Copy one object (``s3_client.copy_object_for_role``)."""
+    return s3_client.copy_object_for_role(*args, **kwargs)
+
+
+def move_object_for_role(*args: Any, **kwargs: Any) -> dict:
+    """Move one object: copy, then delete the source (``s3_client.move_object_for_role``)."""
+    return s3_client.move_object_for_role(*args, **kwargs)
+
+
+def delete_object_for_role(*args: Any, **kwargs: Any) -> dict:
+    """Delete one object or a folder recursively (``s3_client.delete_object_for_role``)."""
+    return s3_client.delete_object_for_role(*args, **kwargs)
+
+
+def generate_presigned_url_for_role(*args: Any, **kwargs: Any) -> str:
+    """Presigned GET URL for one object (``s3_client.generate_presigned_url_for_role``)."""
+    return s3_client.generate_presigned_url_for_role(*args, **kwargs)
+
+
+# --- Folders ---
+
+
+def create_folder_for_role(*args: Any, **kwargs: Any) -> dict:
+    """Create a folder marker when neither the file nor the folder exists (``s3_client.create_folder_for_role``)."""
+    return s3_client.create_folder_for_role(*args, **kwargs)
