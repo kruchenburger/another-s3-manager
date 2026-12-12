@@ -36,6 +36,7 @@ def test_storage_package_stays_pure_and_access_never_imports_it():
     assert {
         "another_s3_manager.access",
         "another_s3_manager.config",
+        "another_s3_manager.constants",
         "another_s3_manager.s3_client",
         "another_s3_manager.main",
         "another_s3_manager.mcp_server",

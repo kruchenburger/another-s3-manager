@@ -1134,7 +1134,9 @@ async def upload_file(
         # docstring for why this used to be a hand-copy and isn't anymore.
         max_file_size = _config_module.resolve_max_file_size(config)
         estimated_size = _estimate_base64_decoded_size(content_base64)
-        if estimated_size > max_file_size:
+        try:
+            _storage.check_upload_size(estimated_size, max_file_size)
+        except _storage.UploadTooLarge:
             upload_rejected_total.labels(reason="size_limit").inc()
             raise McpError(
                 "FILE_TOO_LARGE",
@@ -1325,9 +1327,8 @@ async def read_file(
     try:
         token, user = await authenticate_mcp_request(_get_current_request())
         config = _config_module.load_config(force_reload=False)
-        effective_max = min(
-            token.max_read_bytes,
-            config.get("mcp_global_max_read_bytes", 10_485_760),
+        effective_max = access_service.effective_read_cap(
+            token.max_read_bytes, _config_module.resolve_global_read_cap(config)
         )
         path = _storage.object_key(path, mode="lenient")  # spec D1: MCP keys stay byte-exact
 
@@ -1754,8 +1755,9 @@ async def presigned_url(
     try:
         token, user = await authenticate_mcp_request(_get_current_request())
         config = _config_module.load_config(force_reload=False)
-        max_ttl = int(config.get("presigned_url_max_ttl", 604800))
-        clamped = max(60, min(int(expires_in), max_ttl))
+        # MCP clamps out-of-range lifetimes (documented above) and reads the raw max (spec D5).
+        max_ttl = _config_module.presigned_max_ttl_unclamped(config)
+        clamped = _storage.grant_presigned_ttl(expires_in, max_ttl=max_ttl, out_of_range="clamp")
         path = _storage.object_key(path, mode="lenient")  # spec D1: MCP keys stay byte-exact
         try:
             # generate_presigned_url_for_role is local crypto, but get_s3_client()

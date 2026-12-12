@@ -6,6 +6,9 @@ from typing import Optional, Tuple
 
 from sqlalchemy import and_, func, or_, select, update
 
+# Re-exported by the api_tokens compatibility shim under its historical private name.
+from another_s3_manager.access.policies import MAX_READ_BYTES_CEILING as _MAX_READ_BYTES_CEILING  # noqa: F401
+from another_s3_manager.access.policies import read_cap_in_range
 from another_s3_manager.database import session_scope
 from another_s3_manager.models import ApiToken, User
 
@@ -13,8 +16,6 @@ logger = logging.getLogger(__name__)
 
 PER_USER_TOKEN_LIMIT = 10
 TOKEN_PREFIX = "as3m_"
-# Mirrors the CHECK constraint on api_tokens.max_read_bytes (1..10MB).
-_MAX_READ_BYTES_CEILING = 10 * 1024 * 1024
 
 
 def _utcnow() -> datetime:
@@ -163,7 +164,7 @@ def update_token(
     if name is None and is_read_only is None and max_read_bytes is None:
         raise ValueError("no fields to update")
 
-    if max_read_bytes is not None and not (1 <= max_read_bytes <= _MAX_READ_BYTES_CEILING):
+    if max_read_bytes is not None and not read_cap_in_range(max_read_bytes):
         raise ValueError("max_read_bytes out of range")
 
     with session_scope() as session:

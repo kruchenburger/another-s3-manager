@@ -13,7 +13,13 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from another_s3_manager import access
-from another_s3_manager.constants import CONFIG_FILE
+from another_s3_manager.constants import (
+    CONFIG_FILE,
+    DEFAULT_MAX_CLIENT_LOAD,
+    DEFAULT_MAX_FILE_SIZE,
+    DEFAULT_PRESIGNED_URL_DEFAULT_TTL,
+    DEFAULT_PRESIGNED_URL_MAX_TTL,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -164,8 +170,36 @@ def resolve_max_file_size(config: Optional[Dict[str, Any]] = None) -> int:
         config = load_config(force_reload=False)
     max_file_size = config.get("max_file_size")
     if max_file_size is None:
-        return int(os.getenv("MAX_FILE_SIZE", str(100 * 1024 * 1024)))
+        return int(os.getenv("MAX_FILE_SIZE", str(DEFAULT_MAX_FILE_SIZE)))
     return int(max_file_size)
+
+
+def resolve_max_client_load(config: Dict[str, Any], *, env_fallback: bool = True) -> int:
+    """Resolve the client-load listing cap: config `max_client_load` -> env -> default.
+
+    `env_fallback=False` is the client-load listing's variant, which never read
+    `MAX_CLIENT_LOAD` (spec D6; only reachable when the key is missing, because
+    the config migration always writes it).
+    """
+    value = config.get("max_client_load")
+    if value is None:
+        if env_fallback:
+            return int(os.getenv("MAX_CLIENT_LOAD", str(DEFAULT_MAX_CLIENT_LOAD)))
+        return DEFAULT_MAX_CLIENT_LOAD
+    return int(value)
+
+
+def presigned_max_ttl_unclamped(config: Dict[str, Any]) -> int:
+    """MCP presigned_url's max TTL: the raw config value, no env fallback and no ceiling clamp.
+
+    Diverges from resolve_presigned_ttls (spec D5); kept until the owner unifies them.
+    """
+    return int(config.get("presigned_url_max_ttl", DEFAULT_PRESIGNED_URL_MAX_TTL))
+
+
+def resolve_global_read_cap(config: Dict[str, Any]):
+    """The instance-wide MCP read cap (`mcp_global_max_read_bytes`), default the Access ceiling."""
+    return config.get("mcp_global_max_read_bytes", access.MAX_READ_BYTES_CEILING)
 
 
 def merge_role_security_fields(new_roles: list[dict], old_roles: list[dict]) -> None:
@@ -227,10 +261,10 @@ def _migrate_config(config: Dict[str, Any]) -> bool:
         config["enable_lazy_loading"] = os.getenv("ENABLE_LAZY_LOADING", "true").lower() == "true"
         config_modified = True
     if "max_file_size" not in config:
-        config["max_file_size"] = int(os.getenv("MAX_FILE_SIZE", str(100 * 1024 * 1024)))
+        config["max_file_size"] = resolve_max_file_size({})
         config_modified = True
     if "max_client_load" not in config:
-        config["max_client_load"] = int(os.getenv("MAX_CLIENT_LOAD", "10000"))
+        config["max_client_load"] = resolve_max_client_load({})
         config_modified = True
     # Split the legacy `auto_inline_extensions` key (which conflated two unrelated
     # features) into two:
@@ -296,7 +330,7 @@ def _migrate_config(config: Dict[str, Any]) -> bool:
         config["mcp_text_extensions"] = []
         config_modified = True
     if "mcp_global_max_read_bytes" not in config:
-        config["mcp_global_max_read_bytes"] = 10_485_760
+        config["mcp_global_max_read_bytes"] = access.MAX_READ_BYTES_CEILING
         config_modified = True
     # MCP big-bucket ergonomics — added 2026-07-12.
     if "mcp_summary_max_keys" not in config:
@@ -312,8 +346,6 @@ def _migrate_config(config: Dict[str, Any]) -> bool:
         config["mcp_list_max_page_size"] = 10_000
         config_modified = True
     if "presigned_url_default_ttl" not in config or "presigned_url_max_ttl" not in config:
-        from another_s3_manager.constants import DEFAULT_PRESIGNED_URL_DEFAULT_TTL, DEFAULT_PRESIGNED_URL_MAX_TTL
-
         if "presigned_url_default_ttl" not in config:
             config["presigned_url_default_ttl"] = int(
                 os.getenv("PRESIGNED_URL_DEFAULT_TTL", str(DEFAULT_PRESIGNED_URL_DEFAULT_TTL))
@@ -333,10 +365,6 @@ def _migrate_config(config: Dict[str, Any]) -> bool:
 def _get_default_config() -> Dict[str, Any]:
     """Get default configuration."""
     from another_s3_manager.constants import (
-        DEFAULT_MAX_CLIENT_LOAD,
-        DEFAULT_MAX_FILE_SIZE,
-        DEFAULT_PRESIGNED_URL_DEFAULT_TTL,
-        DEFAULT_PRESIGNED_URL_MAX_TTL,
         DEFAULT_PREVIEW_TEXT_EXTENSIONS,
         DEFAULT_UPLOAD_INLINE_EXTENSIONS,
     )
@@ -344,8 +372,8 @@ def _get_default_config() -> Dict[str, Any]:
     return {
         "roles": [{"name": "Default", "type": "default", "description": "Use default AWS credentials"}],
         "enable_lazy_loading": os.getenv("ENABLE_LAZY_LOADING", "true").lower() == "true",
-        "max_file_size": int(os.getenv("MAX_FILE_SIZE", str(DEFAULT_MAX_FILE_SIZE))),
-        "max_client_load": int(os.getenv("MAX_CLIENT_LOAD", str(DEFAULT_MAX_CLIENT_LOAD))),
+        "max_file_size": resolve_max_file_size({}),
+        "max_client_load": resolve_max_client_load({}),
         "disable_deletion": False,
         "move_max_objects": resolve_move_max_objects({}),
         # Two independent lists (see migration): text-preview vs upload-inline.
@@ -359,7 +387,7 @@ def _get_default_config() -> Dict[str, Any]:
         "mcp_enabled": True,
         "mcp_disable_writes": False,
         "mcp_text_extensions": [],
-        "mcp_global_max_read_bytes": 10_485_760,
+        "mcp_global_max_read_bytes": access.MAX_READ_BYTES_CEILING,
         "mcp_summary_max_keys": 50_000,
         "mcp_summary_prefix_scan_pages": 20,
         "mcp_list_page_size": 1000,
@@ -379,11 +407,7 @@ def resolve_presigned_ttls(config: Dict[str, Any]) -> tuple[int, int]:
     has default > max, the effective default is min(default, max) (logged).
     Garbage values fall back to the hardcoded defaults.
     """
-    from another_s3_manager.constants import (
-        DEFAULT_PRESIGNED_URL_DEFAULT_TTL,
-        DEFAULT_PRESIGNED_URL_MAX_TTL,
-        PRESIGNED_URL_HARD_CEILING,
-    )
+    from another_s3_manager.constants import PRESIGNED_URL_HARD_CEILING
 
     def _coerce(value: Any, env_name: str, fallback: int) -> int:
         if value is None:
