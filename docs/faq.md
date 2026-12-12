@@ -7,53 +7,44 @@ description: "Troubleshoot missing buckets, failed sign-ins and broken download 
 
 ## Why can I sign in but see no buckets?
 
-Check whether the user has a role that still exists. For a restricted
-role, check the bucket names and storage permissions. Without an explicit
-bucket list, AWS bucket discovery needs `s3:ListAllMyBuckets`.
+- The user's role no longer exists, or
+- the bucket names or storage permissions are wrong, or
+- the role has no bucket list and the credentials lack `s3:ListAllMyBuckets`.
+
 See [provider setup](providers.md).
 
 ## Why does login fail on local HTTP?
 
-For a local HTTP test, set `COOKIE_SECURE=false` and recreate the container.
-For HTTPS, leave secure cookies enabled. See the [Docker examples](quick-start.md)
-or [recover the admin password](quick-start.md#the-admin-password).
+Set `COOKIE_SECURE=false` and recreate the container. Keep it `true` on HTTPS.
+See also [the admin password](quick-start.md#the-admin-password).
 
 ## Why does a shared link fail when the file opens in ASM?
 
-Check whether the recipient can reach the storage endpoint. A browser
-download through ASM and a signed GET directly from storage use different
-network paths. A temporary AWS session can expire before the requested
-link lifetime ends.
+A link goes straight to storage, not through ASM. The recipient must reach the
+storage endpoint. A temporary AWS session can also expire before the link does.
 
 ## Can I restrict access to a folder or prevent overwrites?
 
-ASM grants access by role and bucket. It has no prefix restriction.
-Blocking deletion still allows uploads to existing keys when storage permits.
-Use [read-only storage permissions](providers.md#aws-iam-policy-for-browsing-and-downloading)
-where files must remain unchanged.
+No. Access is by role and bucket, and blocking deletion still allows
+overwrites. Use [read-only storage credentials](providers.md#aws-iam-policy-for-browsing-and-downloading).
 
 ## Can a read-only agent share files?
 
-Yes. Review [signed links and other MCP risks](mcp.md#threat-model)
-before approving tool calls.
+Yes, through signed links. See the [MCP threat model](mcp.md#threat-model).
 
 ## Can I run multiple replicas on Kubernetes?
 
-Plan for a single instance. ASM uses SQLite and keeps [move jobs](folders-and-move.md)
-in process memory. Persist `DATA_DIR` on a volume and protect any separately
-mounted configuration containing credentials. No Helm chart is published.
+No. ASM uses SQLite and keeps [move jobs](folders-and-move.md) in memory. Put
+`DATA_DIR` on a volume. No Helm chart is published.
 
 ## How do I back up ASM?
 
-Wait for moves to finish. Stop ASM and back up `DATA_DIR` together with
-any separately configured `S3_FILE_MANAGER_CONFIG` file. For a live database,
-use SQLite's online backup facility, such as `sqlite3 .backup`. Copying
-only the running database file can miss changes in the WAL.
-
-Protect backups like credentials. Back up the objects separately through
-your storage provider.
+- Wait for moves to finish, stop ASM, and copy `DATA_DIR` and any separate
+  `S3_FILE_MANAGER_CONFIG` file.
+- Live: use `sqlite3 .backup`. Copying the running database file can miss
+  changes in the WAL.
+- Backups contain credentials. Objects are backed up through your provider.
 
 ## Where can I check service health?
 
-See [health checks](observability.md#health-check), [Prometheus metrics](observability.md)
-and the [accessibility checks](accessibility.md) for the web interface.
+[Health check](observability.md#health-check) and [Prometheus metrics](observability.md).

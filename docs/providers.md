@@ -5,9 +5,8 @@ description: "Choose one of five role types, configure the endpoint and bucket l
 
 # Connect a storage provider
 
-Open **Admin Console → Roles**. Each role connects ASM to storage using
-one set of credentials. Choose the connection type first, then set the
-buckets this role should expose.
+Open **Admin Console → Roles**. A role is one set of storage credentials
+plus the buckets it exposes.
 
 ## Choose a role type
 
@@ -20,18 +19,15 @@ buckets this role should expose.
 | Other S3-compatible service | `s3_compatible` | Both keys and a required `endpoint_url`                            |
 
 Only **Other S3-compatible service** shows the endpoint, SSL and addressing
-controls. The backend also accepts `endpoint_url` on the other role types
-in `config.json`. To enter the endpoint through the UI, use `s3_compatible`.
+fields. The other types accept `endpoint_url` in `config.json` only.
 
 ## Connect MinIO
 
-Enter the S3 API URL reachable from ASM. Use the API port, rather than the
-console port. For presigned links, the recipient must also be able to reach
-the signed host. A container-only hostname can work for browsing while
-downloads through shared links fail.
+Use the S3 API port, not the console port. Recipients of temporary links must
+reach the same host: a container-only hostname works for browsing but breaks
+shared links.
 
-Example role inside the `roles` array of `config.json`. Replace the sample
-host, bucket and both key placeholders before use.
+A role in the `roles` array of `config.json`:
 
 ```json
 {
@@ -47,20 +43,16 @@ host, bucket and both key placeholders before use.
 }
 ```
 
-- **Use SSL** (`use_ssl`) and **Verify SSL** (`verify_ssl`) should stay
-  enabled with an HTTPS endpoint and a trusted certificate.
-- **Addressing style** selects `host/bucket` (`path`), `bucket.host`
-  (`virtual`) or SDK selection (`auto`). In a file, `path_style: true`
-  selects path addressing when `addressing_style` is unset.
-- Set `allowed_buckets` explicitly. An empty or omitted list allows every
-  bucket the credentials can access. Protect the config file and its backups
-  as secrets.
+- `addressing_style`: `path` (`host/bucket`), `virtual` (`bucket.host`) or
+  `auto`. `path_style: true` means `path` when `addressing_style` is unset.
+- An empty or omitted `allowed_buckets` allows every bucket the credentials
+  can access.
+- The config file holds secrets. Protect it and its backups.
 
 ## AWS IAM policy for browsing and downloading
 
-Set `allowed_buckets` to `["example-photos"]` and replace the bucket name
-in both resource ARNs. This example grants list and read access to current
-objects. Check the effect of any other policies on the same identity.
+List and read access to one bucket. Set `allowed_buckets` to
+`["example-photos"]`.
 
 ```json
 {
@@ -80,18 +72,20 @@ objects. Check the effect of any other policies on the same identity.
 }
 ```
 
-Without a bucket list, ASM calls `ListBuckets`, which requires
-`s3:ListAllMyBuckets` on `*`. Uploads and copies need `s3:PutObject` on
-the destination. Moves also need `s3:DeleteObject` on the source. MCP moves
-on versioned buckets use the optional `s3:GetObjectVersion` to copy the exact
-source version, and fall back to an unpinned copy without it. Check the
-[AWS action reference](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html)
-for additional requirements such as encryption keys.
+| To do this                    | Also allow                                                        |
+| ----------------------------- | ----------------------------------------------------------------- |
+| List buckets without a bucket list | `s3:ListAllMyBuckets` on `*`                                 |
+| Upload or copy                | `s3:PutObject` on the destination                                 |
+| Move                          | `s3:DeleteObject` on the source                                   |
+| MCP move on a versioned bucket | `s3:GetObjectVersion` (optional: pins the exact source version)  |
+
+See the [AWS action reference](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html)
+for encryption keys and other cases.
 
 ## What is tested
 
-CI exercises MinIO with `s3_compatible` and the four AWS paths with the
-ministack emulator. Cloudflare R2, Wasabi and DigitalOcean Spaces appear
-only on a manual real-endpoint checklist. Verify your endpoint before rollout.
+CI covers MinIO (`s3_compatible`) and the four AWS types on the ministack
+emulator. Cloudflare R2, Wasabi and DigitalOcean Spaces are on a manual
+checklist only.
 
 [Testing storage backends](testing-backends.md) · [Grant a role](users-roles-permissions.md)
