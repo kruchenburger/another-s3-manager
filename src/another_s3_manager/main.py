@@ -47,6 +47,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel, Field, ValidationError, field_validator
 from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import Headers
 
 import another_s3_manager.config as config_module
 from another_s3_manager import move_jobs, storage, web_base
@@ -529,9 +530,10 @@ async def oidc_document_policy(request: Request, call_next):
 # layer for IP-level rate limiting and DoS protection.
 #
 # Distinct from rate limiting: SINGLE-REQUEST resource exhaustion (one
-# unauthenticated request streaming an unbounded body to the temp dir) is
-# handled in-app by _upload_body_guard below, because no reverse-proxy body
-# cap is guaranteed to exist on a bare `docker compose` deployment.
+# unauthenticated request streaming an unbounded body into RAM or the temp dir)
+# is handled in-app by the body limits below (the three dedicated guards plus
+# _RequestBodyLimit for every other route), because no reverse-proxy body cap
+# is guaranteed to exist on a bare `docker compose` deployment.
 
 
 # resolve_max_file_size() itself now lives in config.py (imported above) — it
@@ -574,13 +576,49 @@ def resolve_mcp_body_max_bytes() -> int:
     return base64_len + MCP_JSON_ENVELOPE_OVERHEAD_BYTES
 
 
+# Body limits, one table. Every request body is bounded before any route parses it:
+# the three dedicated guards below own their routes (upload: Content-Length against
+# max_file_size; /mcp POST: Content-Length against resolve_mcp_body_max_bytes(); move,
+# folder and cleanup: 256 KiB counted on the wire), and _RequestBodyLimit caps every
+# other route at REQUEST_BODY_MAX_BYTES. The largest legitimate body there is a
+# POST /api/config with the full role list, far below 1 MiB.
+REQUEST_BODY_MAX_BYTES = 1024 * 1024
+MOVE_BODY_MAX_BYTES = 256 * 1024
+_MOVE_BODY_ROUTE = re.compile(r"/api/buckets/[^/]+/(folders|move(?:/preflight)?)")
+_MOVE_CLEANUP_ROUTE = re.compile(r"/api/jobs/[^/]+/cleanup")
+
+
+def _is_upload_route(method: str, path: str) -> bool:
+    return method == "POST" and path.startswith("/api/buckets/") and path.endswith("/upload")
+
+
+def _is_mcp_post(method: str, path: str) -> bool:
+    return method == "POST" and (path == "/mcp" or path.startswith("/mcp/"))
+
+
+def _move_body_template(method: str, path: str) -> Optional[str]:
+    """The bounded metric template of a move-guarded route, or None for any other request."""
+    if method != "POST":
+        return None
+    bucket_match = _MOVE_BODY_ROUTE.fullmatch(path)
+    if bucket_match:
+        return "/api/buckets/{bucket_name}/" + bucket_match[1]
+    if _MOVE_CLEANUP_ROUTE.fullmatch(path):
+        return "/api/jobs/{job_id}/cleanup"
+    return None
+
+
+def _has_dedicated_body_guard(method: str, path: str) -> bool:
+    return _is_upload_route(method, path) or _is_mcp_post(method, path) or _move_body_template(method, path) is not None
+
+
 # Upload body-guard — MUST stay registered BEFORE _http_metrics in module
 # order. Starlette's add_middleware() prepends, so the LAST-registered
 # middleware is outermost; registering the guard first keeps _http_metrics
 # wrapped AROUND it, and a guard-rejected request (401/411/413) is still
 # counted in as3m_http_requests_total. Routing never runs for guard-rejected
-# requests, so _http_metrics' path_template label falls back to the concrete
-# path (same posture as its existing no-route-404 fallback).
+# requests, so _http_metrics labels them by the guard-stamped template below
+# (see _metric_path_template).
 @app.middleware("http")
 async def _upload_body_guard(request: Request, call_next):
     """Reject unauth / length-less / oversize uploads BEFORE the body is read.
@@ -604,16 +642,10 @@ async def _upload_body_guard(request: Request, call_next):
     already-valid session (not an unauthenticated-DoS vector), and such a
     client's body is already bounded by the Content-Length check below.
     """
-    path = request.url.path
-    if request.method == "POST" and path.startswith("/api/buckets/") and path.endswith("/upload"):
-        # Stamp a BOUNDED path template into scope so _http_metrics' route-less
-        # fallback (routing never runs for a guard-rejected request) doesn't key
-        # on the concrete, attacker-controlled bucket-name path. Without this, an
-        # unauthenticated client varying the bucket name mints one unbounded
-        # label series per bucket in as3m_http_requests_total (and ~15 per
-        # series in the duration histogram), held forever in the registry --
-        # the same unauth resource-exhaustion class this middleware closes,
-        # relocated from disk to metrics-registry RAM. Set once, before any of
+    if _is_upload_route(request.method, request.url.path):
+        # Stamp the route's path template into scope so _http_metrics labels a
+        # guard-rejected request (routing never runs for it) by the upload route
+        # rather than the generic "<unmatched>" fallback. Set once, before any of
         # the three reject responses below, so all of them benefit. Must match
         # the route decorator's path exactly: @app.post("/api/buckets/{bucket_name}/upload").
         # Generic key name (`guard_path_template`, not `upload_*`) because
@@ -702,13 +734,10 @@ async def _mcp_body_guard(request: Request, call_next):
     changed to apply to GET, a 411 on the SSE stream breaks EVERY MCP
     session, for every agent — do not widen this beyond POST.
     """
-    path = request.url.path
-    if request.method == "POST" and (path == "/mcp" or path.startswith("/mcp/")):
-        # Stamp a BOUNDED path template into scope, same reasoning and same
-        # scope key as _upload_body_guard above: routing never runs for a
-        # guard-rejected request, so _http_metrics' route-less fallback would
-        # otherwise key on the concrete /mcp/<junk> path, minting one unbounded
-        # label series per distinct suffix an unauthenticated caller sends.
+    if _is_mcp_post(request.method, request.url.path):
+        # Stamp the path template into scope, same scope key as
+        # _upload_body_guard above (_metric_path_template would also map any
+        # /mcp path to "/mcp"; the stamp keeps the label explicit).
         request.scope["guard_path_template"] = "/mcp"
 
         content_length = request.headers.get("content-length")
@@ -757,48 +786,134 @@ class _MoveBodyGuard:
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        import re
-
-        if scope["type"] != "http" or scope["method"] != "POST":
+        if scope["type"] != "http":
             return await self.app(scope, receive, send)
-        path = scope["path"]
-        bucket_match = re.fullmatch(r"/api/buckets/[^/]+/(folders|move(?:/preflight)?)", path)
-        cleanup_match = re.fullmatch(r"/api/jobs/[^/]+/cleanup", path)
-        if not bucket_match and not cleanup_match:
+        template = _move_body_template(scope["method"], scope["path"])
+        if template is None:
             return await self.app(scope, receive, send)
-        scope["guard_path_template"] = (
-            "/api/buckets/{bucket_name}/" + bucket_match[1] if bucket_match else "/api/jobs/{job_id}/cleanup"
-        )
+        scope["guard_path_template"] = template
         if not has_valid_session(Request(scope)):
             return await JSONResponse({"detail": "Not authenticated"}, status_code=401)(scope, receive, send)
-        chunks = []
-        length = 0
-        while True:
-            message = await receive()
-            if message["type"] == "http.disconnect":
-                return
-            length += len(message.get("body", b""))
-            if length > 256 * 1024:
-                return await JSONResponse({"detail": MoveError("BODY_TOO_LARGE", 413).detail()}, status_code=413)(
-                    scope, receive, send
-                )
-            chunks.append(message.get("body", b""))
-            if not message.get("more_body", False):
-                break
-        body = b"".join(chunks)
-        delivered = False
+        body = await _read_bounded_body(receive, MOVE_BODY_MAX_BYTES)
+        if body is _BODY_DISCONNECTED:
+            return
+        if body is _BODY_TOO_LARGE:
+            return await JSONResponse({"detail": MoveError("BODY_TOO_LARGE", 413).detail()}, status_code=413)(
+                scope, receive, send
+            )
+        await self.app(scope, _replay_body(body, receive), send)
 
-        async def bounded_receive():
-            nonlocal delivered
-            if not delivered:
-                delivered = True
-                return {"type": "http.request", "body": body, "more_body": False}
-            return await receive()
 
-        await self.app(scope, bounded_receive, send)
+_BODY_TOO_LARGE = object()
+_BODY_DISCONNECTED = object()
+
+
+async def _read_bounded_body(receive, limit: int):
+    """Read the whole ASGI body, counting real bytes (chunked included); stop above limit.
+
+    Returns the body, _BODY_TOO_LARGE as soon as more than `limit` bytes arrived (the
+    rest is never read), or _BODY_DISCONNECTED if the client went away.
+    """
+    chunks = []
+    length = 0
+    while True:
+        message = await receive()
+        if message["type"] == "http.disconnect":
+            return _BODY_DISCONNECTED
+        chunk = message.get("body", b"")
+        length += len(chunk)
+        if length > limit:
+            return _BODY_TOO_LARGE
+        chunks.append(chunk)
+        if not message.get("more_body", False):
+            return b"".join(chunks)
+
+
+def _replay_body(body: bytes, receive):
+    """An ASGI receive that delivers the buffered body once, then the original stream (disconnects)."""
+    delivered = False
+
+    async def replay():
+        nonlocal delivered
+        if not delivered:
+            delivered = True
+            return {"type": "http.request", "body": body, "more_body": False}
+        return await receive()
+
+    return replay
+
+
+class _RequestBodyLimit:
+    """Cap every request body that no dedicated guard owns, before any route parses it (C-02).
+
+    FastAPI reads and parses JSON and form bodies before route dependencies such as
+    get_current_user or verify_csrf_token run, so without this an anonymous client could
+    push an unbounded body into RAM (JSON, urlencoded) or the temp dir (multipart) on
+    any body route, login included. A declared Content-Length above the cap is refused
+    without reading a byte; otherwise the real bytes are counted, chunked bodies
+    included, and the request is refused as soon as the count passes the cap. Requests
+    without Content-Length and Transfer-Encoding carry no body and pass untouched, so
+    GET streams (the MCP SSE stream) keep their original receive.
+    """
+
+    def __init__(self, app, max_bytes: int = REQUEST_BODY_MAX_BYTES):
+        self.app = app
+        self.max_bytes = max_bytes
+
+    def _too_large(self):
+        return JSONResponse(
+            status_code=413,
+            content={"detail": f"Request body exceeds maximum allowed size of {self.max_bytes} bytes"},
+        )
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or _has_dedicated_body_guard(scope["method"], scope["path"]):
+            return await self.app(scope, receive, send)
+        headers = Headers(scope=scope)
+        content_length = headers.get("content-length")
+        if content_length is None and "transfer-encoding" not in headers:
+            return await self.app(scope, receive, send)
+        try:
+            declared_size = int(content_length) if content_length is not None else 0
+        except ValueError:
+            declared_size = 0
+        if declared_size > self.max_bytes:
+            return await self._too_large()(scope, receive, send)
+        body = await _read_bounded_body(receive, self.max_bytes)
+        if body is _BODY_DISCONNECTED:
+            return
+        if body is _BODY_TOO_LARGE:
+            return await self._too_large()(scope, receive, send)
+        await self.app(scope, _replay_body(body, receive), send)
 
 
 app.add_middleware(_MoveBodyGuard)
+# Registered after _MoveBodyGuard and before _http_metrics, so a 413 from it is counted.
+app.add_middleware(_RequestBodyLimit)
+
+
+UNMATCHED_PATH_TEMPLATE = "<unmatched>"
+
+
+def _metric_path_template(request: Request) -> str:
+    """The bounded path_template label: never the concrete, client-controlled path (C-05).
+
+    Routed requests use the route pattern. When routing never set a route (a request a
+    guard refused before call_next, anything under the /mcp mount, which sets no route,
+    or the MCP kill switch), a guard-stamped template wins, then everything under /mcp
+    is "/mcp" and anything else is "<unmatched>". An anonymous client varying the URL
+    therefore can't mint new label series.
+    """
+    route = request.scope.get("route")
+    if route is not None:
+        return route.path
+    stamped = request.scope.get("guard_path_template")
+    if stamped:
+        return stamped
+    path = request.url.path
+    if path == "/mcp" or path.startswith("/mcp/"):
+        return "/mcp"
+    return UNMATCHED_PATH_TEMPLATE
 
 
 # HTTP metrics middleware - registered late so it sees the final response status
@@ -814,19 +929,7 @@ async def _http_metrics(request: Request, call_next):
         # never leaks the gauge upward.
         http_requests_in_flight.dec()
     duration = time.perf_counter() - start
-    # path_template — bounded cardinality. Routed requests always use the route
-    # pattern. When routing never ran (no-route 404, or a request rejected by
-    # _upload_body_guard / _mcp_body_guard before call_next), prefer a
-    # guard-stamped template over the concrete path — both guards stamp
-    # request.scope["guard_path_template"] (bucket-upload and /mcp
-    # respectively) so an attacker varying the bucket name or the /mcp
-    # suffix can't mint unbounded label series. Falls back to the actual
-    # path for a genuine no-route 404 (not guard-stamped).
-    route = request.scope.get("route")
-    if route is not None:
-        path_template = route.path
-    else:
-        path_template = request.scope.get("guard_path_template") or request.url.path
+    path_template = _metric_path_template(request)
     method = request.method
     status_code = str(response.status_code)
     http_requests_total.labels(method=method, path_template=path_template, status_code=status_code).inc()
