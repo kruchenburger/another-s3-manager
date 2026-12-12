@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- MCP `list_files` with `recursive=true` no longer skips keys when a listing spans
+  several pages: each S3 request now asks only for what is left of `max_keys`, so
+  following `next_continuation_token` returns every key exactly once (before, 2 200
+  keys at `max_keys=1500` came back as 1 700). A last page that is exactly full now
+  reports `is_truncated: false` instead of `true` without a token.
+
 ## [1.4.1] - 2026-12-13
 
 ### Added
@@ -62,14 +70,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (register `https://host/teamx/api/auth/oidc/callback` at the IdP).
 - With a path prefix, cookie names gain a suffix so two instances on one host name keep
   separate sessions; without one, cookie names are unchanged.
-
-### Fixed
-
-- MCP `list_files` with `recursive=true` no longer skips keys when a listing spans
-  several pages: each S3 request now asks only for what is left of `max_keys`, so
-  following `next_continuation_token` returns every key exactly once (before, 2 200
-  keys at `max_keys=1500` came back as 1 700). A last page that is exactly full now
-  reports `is_truncated: false` instead of `true` without a token.
 
 ## [1.4.0] - 2026-12-12
 
