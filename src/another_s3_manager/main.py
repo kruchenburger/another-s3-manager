@@ -2099,7 +2099,6 @@ async def update_config(
 
             # Validate roles and preserve existing secret_access_key if not provided
             current_config = old_config
-            current_roles = {r.get("name"): r for r in current_config.get("roles", [])}
             try:
                 config_module.merge_role_security_fields(config.get("roles", []), current_config.get("roles", []))
             except ValueError as error:
@@ -2132,32 +2131,6 @@ async def update_config(
 
                     role["access_key_id"] = access_key_id  # Save trimmed value
 
-                    # Handle secret_access_key: if not provided or is REDACTED, preserve existing from config
-                    secret_access_key = (
-                        role.get("secret_access_key", "").strip() if role.get("secret_access_key") else ""
-                    )
-                    role_name = role.get("name")
-
-                    if not secret_access_key or secret_access_key == "***REDACTED***":
-                        # Preserve existing secret_access_key from current config (for editing existing role)
-                        if role_name in current_roles:
-                            existing_secret = current_roles[role_name].get("secret_access_key", "")
-                            if existing_secret and existing_secret != "***REDACTED***":
-                                role["secret_access_key"] = existing_secret
-                            else:
-                                raise HTTPException(
-                                    status_code=400,
-                                    detail=f"secret_access_key is required for role '{role_name}'. Please provide it.",
-                                )
-                        else:
-                            # New role - secret_access_key is required
-                            raise HTTPException(
-                                status_code=400, detail="secret_access_key is required for new credentials role"
-                            )
-                    else:
-                        # New secret_access_key provided, use it
-                        role["secret_access_key"] = secret_access_key
-
                 elif role_type == "s3_compatible":
                     if "access_key_id" not in role:
                         raise HTTPException(status_code=400, detail="s3_compatible type requires 'access_key_id'")
@@ -2176,35 +2149,15 @@ async def update_config(
                     role["access_key_id"] = access_key_id  # Save trimmed value
                     role["endpoint_url"] = endpoint_url  # Save trimmed value
 
-                    # Handle secret_access_key: if not provided or is REDACTED, preserve existing from config
-                    secret_access_key = (
-                        role.get("secret_access_key", "").strip() if role.get("secret_access_key") else ""
-                    )
-                    role_name = role.get("name")
-
-                    if not secret_access_key or secret_access_key == "***REDACTED***":
-                        # Preserve existing secret_access_key from current config (for editing existing role)
-                        if role_name in current_roles:
-                            existing_secret = current_roles[role_name].get("secret_access_key", "")
-                            if existing_secret and existing_secret != "***REDACTED***":
-                                role["secret_access_key"] = existing_secret
-                            else:
-                                raise HTTPException(
-                                    status_code=400,
-                                    detail=f"secret_access_key is required for role '{role_name}'. Please provide it.",
-                                )
-                        else:
-                            # New role - secret_access_key is required
-                            raise HTTPException(
-                                status_code=400, detail="secret_access_key is required for new s3_compatible role"
-                            )
-                    else:
-                        # New secret_access_key provided, use it
-                        role["secret_access_key"] = secret_access_key
-
                 elif role_type == "profile":
                     if "profile_name" not in role:
                         raise HTTPException(status_code=400, detail="profile type requires 'profile_name'")
+
+            # A blank or redacted secret keeps the stored one; a new role must send one.
+            try:
+                config_module.preserve_role_secrets(config.get("roles", []), current_config.get("roles", []))
+            except ValueError as error:
+                raise HTTPException(status_code=400, detail=str(error)) from None
 
             if added:
                 try:
