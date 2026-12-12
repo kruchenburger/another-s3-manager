@@ -140,9 +140,10 @@ def _register_encryption_handlers(client, enc: storage.Encryption) -> None:
                 if isinstance(value, str):
                     error[key] = storage.redact_kms_key_ids(value, kms_key_id)
 
-    client.meta.events.register("after-call.s3", redact_error, unique_id="asm-redact-kms-key-id")
     if enc.mode is None:
+        # A plain role configures no key ID; classify_boto_error still redacts KMS ARNs.
         return
+    client.meta.events.register("after-call.s3", redact_error, unique_id="asm-redact-kms-key-id")
     for operation in storage.SSE_OPERATIONS:
         extra = storage.sse_request_params(enc, operation)
         if not extra:

@@ -133,7 +133,7 @@ deadline; initial denial preserves manual privileges. Both bump epoch, refuse
 login and leave applied mode unchanged. A successful login is the only event
 that changes applied mode.
 
-Session lifetime is a strict integer 1 to 10080 minutes, effective default
+Session lifetime is a strict integer 1–10080 minutes, effective default
 180. `session_max_minutes: null` inherits `JWT_ACCESS_TOKEN_EXPIRE_MINUTES`,
 validated against the same range; invalid inheritance fails validation. Settings
 are validated at startup and on reload/save. Invalid runtime reload retains
