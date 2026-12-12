@@ -61,6 +61,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - With a path prefix, cookie names gain a suffix so two instances on one host name keep
   separate sessions; without one, cookie names are unchanged.
 
+### Security
+
+- The console password recovery (`reset-admin-password`, legacy and `--local` modes) now
+  enforces a password policy even when `config.json` can't be read: it falls back to the
+  default policy (8 characters, upper, lower, digit) instead of skipping the check.
+
 ## [1.4.0] - 2026-12-12
 
 ### Added
