@@ -46,3 +46,13 @@ one role. With `delete_source=true`, inspect the result before retrying.
 A successful copy can leave the source in place. See the
 [tool reference](mcp-setup.md#tools) for failure cases and race conditions.
 For a folder, use a [web move](folders-and-move.md).
+
+## Paths follow the web rules
+
+MCP tools validate paths the same way the web UI does. A leading `/` or a
+`..` segment is refused, object tools refuse a path ending in `/`, and
+`delete_file` refuses the bucket root. Only `delete_file` treats a trailing
+`/` as a folder, and then it deletes that folder recursively. Signed links
+last for the server's default lifetime unless the agent asks for another one,
+and never longer than 7 days. The exact rules are in the
+[tool reference](mcp-setup.md#path-rules).
