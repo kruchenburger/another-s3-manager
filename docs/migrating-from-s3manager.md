@@ -56,10 +56,13 @@ volumes:
 
 - `ADMIN_PASSWORD` is required. While s3manager variables are in use, ASM refuses to
   start with the built-in default admin password, and the log names the line to add:
-  `ADMIN_PASSWORD: "<a strong password>"`.
+  `ADMIN_PASSWORD: "<a strong password>"`. If the data volume already holds an admin
+  password that was set in the web UI or with the reset CLI, `ADMIN_PASSWORD` alone is
+  not applied; the log then asks for `ADMIN_PASSWORD_FORCE: "1"` for one restart.
 - `JWT_SECRET_KEY` is optional. If it is not set, ASM generates a signing key once into
   `/app/data/jwt_secret` and logs a warning. Keep `/app/data` on a volume, or every
-  sign-in ends when the container is recreated. An explicit `JWT_SECRET_KEY` always wins.
+  sign-in ends when the container is recreated. An explicit `JWT_SECRET_KEY` always
+  wins, but a placeholder copied from an example file is refused: use a random value.
 - `COOKIE_SECURE: "false"` is needed only for plain `http://` on a host other than
   `localhost`. Without it the browser drops the sign-in cookie; the sign-in page shows a
   hint when this happens.
@@ -103,7 +106,7 @@ define the first instance, named `Default`, and numbering continues from `S3_2_N
 | `SHOW_VERSIONS` | Ignored, with a warning. ASM shows current versions only. | Ignored |
 | `SHOW_METADATA` | `false` is ignored, with a warning. | Ignored |
 | `TZ` | Ignored silently. ASM shows times in your browser's time zone. | Ignored |
-| `BUCKET_NAME` | A comma-separated list that limits every s3manager role to those buckets. In ASM this is a real restriction, for the web UI and MCP alike: other buckets can't be opened by URL. | Works differently |
+| `BUCKET_NAME` | A comma-separated list that limits every s3manager role to those buckets. It is global only: there is no per-instance form, and `S3_<n>_BUCKET_NAME` is ignored with a warning. In ASM this is a real restriction, for the web UI and MCP alike: other buckets can't be opened by URL. | Works differently |
 | `SSE_TYPE` | `SSE`, `KMS` or `SSE-C` stops startup: ASM does not encrypt uploads itself. Turn on default encryption on the bucket and remove `SSE_TYPE`. Other values are ignored with a warning. | Stops startup |
 | `SSE_KEY` | Stops startup together with `SSE_TYPE`. Alone it is ignored with a warning; its value is never logged. | Stops startup |
 | `TIMEOUT` | Ignored, with a warning. S3 calls use a 10 s connect and 30 s read timeout. | Ignored |
@@ -112,6 +115,10 @@ define the first instance, named `Default`, and numbering continues from `S3_2_N
 Booleans accept exactly `1, t, T, TRUE, true, True, 0, f, F, FALSE, false, False`; an
 empty value means the default. Anything else (`yes`, `on`) stops startup and names the
 variable. s3manager silently reads such values as `false`, which could turn TLS off.
+
+Any other `S3_<n>_…` variable is ignored with a warning that names it. That covers a
+misspelled setting and the variables of an instance that is not read because its
+`S3_<n>_NAME` is unset or an earlier number in the sequence is missing.
 
 ASM activates this only when `S3_1_NAME`, `ACCESS_KEY_ID` or `SECRET_ACCESS_KEY` is set,
 or `USE_IAM` is true. Common names such as `ENDPOINT`, `REGION`, `PORT` or `TZ` alone
@@ -160,7 +167,8 @@ default) and `off` stops startup.
 1. Run ASM on a separate port and keep s3manager available.
 2. Read the startup log. Expect one `WARNING` per ignored option and an `INFO` line
    `s3manager environment: N role(s) from environment: <names>`. A refusal is logged as
-   `CRITICAL` and the container exits. No secret value appears in any of these lines.
+   `CRITICAL`, one line per problem, and ASM stops with an error before it serves
+   anything. No secret value appears in any of these lines.
 3. Sign in as `admin` and open a known object in each role.
 4. Create a non-admin user, grant one role, and check that only the intended buckets
    appear.
