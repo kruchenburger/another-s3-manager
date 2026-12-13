@@ -11,33 +11,31 @@ vi.mock("@/features/auth/api/authApi", async (importOriginal) => {
   return { ...actual, changeMyPassword: vi.fn(async () => undefined) };
 });
 
-vi.mock("@/features/admin/api/adminApi", () => ({
-  getConfig: vi.fn(async () => ({
-    roles: [],
-    enable_lazy_loading: true,
-    max_file_size: 100 * 1024 * 1024,
-    disable_deletion: false,
-    password_min_length: 8,
-    password_min_uppercase: 1,
-    password_min_lowercase: 1,
-    password_min_digits: 1,
-    password_min_special: 0,
-    mcp_enabled: true,
-    mcp_disable_writes: false,
-    mcp_text_extensions: [],
-    mcp_global_max_read_bytes: 10 * 1024 * 1024,
-    mcp_summary_max_keys: 50000,
-    mcp_summary_prefix_scan_pages: 20,
-    mcp_list_page_size: 1000,
-    mcp_list_max_page_size: 10000,
-  })),
+const POLICY = {
+  password_min_length: 8,
+  password_min_uppercase: 1,
+  password_min_lowercase: 1,
+  password_min_digits: 1,
+  password_min_special: 0,
+};
+
+// The policy now comes from /api/me (the only endpoint a must-change session may read).
+const useMeMock = vi.fn();
+vi.mock("@/features/auth/hooks/useMe", () => ({
+  useMe: () => useMeMock(),
 }));
 
 import { changeMyPassword } from "@/features/auth/api/authApi";
-import { getConfig } from "@/features/admin/api/adminApi";
 
 beforeEach(() => {
   vi.mocked(changeMyPassword).mockClear();
+  useMeMock.mockReset();
+  useMeMock.mockReturnValue({
+    data: { must_change_password: false, password_policy: POLICY },
+    isLoading: false,
+    isError: false,
+    isSuccess: true,
+  });
 });
 
 function LocationProbe() { return <div data-testid="location">{useLocation().pathname}</div>; }
@@ -114,7 +112,7 @@ describe("ChangePasswordPage", () => {
   });
 
   it("unblocks submit when policy fetch fails (server is final source of truth)", async () => {
-    vi.mocked(getConfig).mockRejectedValueOnce(new Error("network down"));
+    useMeMock.mockReturnValue({ data: undefined, isLoading: false, isError: true, isSuccess: false });
     renderPage();
     // Even without a policy, the user can submit and rely on backend 422 validation.
     await waitFor(() =>
