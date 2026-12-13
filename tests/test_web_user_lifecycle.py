@@ -110,3 +110,25 @@ def test_stale_admin_grant_save_does_not_reenable_or_restore_pat(app_client):
         access.authenticate_bearer(authorization, lambda: {})
     assert error.value.code == "ACCOUNT_DISABLED"
     assert len(api_tokens.list_tokens_for_user(target["id"])) == 1
+
+
+def test_create_username_boundaries_and_duplicate(app_client):
+    actor = users.create_user("operator", "hash", is_admin=True, must_change_password=False)
+    headers = authenticate(app_client, actor)
+
+    def create(name):
+        return app_client.post(
+            "/api/admin/users", data={"username": name, "password": "NewPassword1!"}, headers=headers
+        )
+
+    name = "界" * 255
+    assert create(name).status_code == 200
+    for invalid, message in (
+        (name, "User already exists"),
+        (name + "x", "Username must be at most 255 characters."),
+        ("bad\0name", "Username must not contain a NUL character."),
+    ):
+        response = create(invalid)
+        assert response.status_code == 400
+        assert response.json()["detail"] == message
+    assert users.count_users() == 2

@@ -264,6 +264,20 @@ call it and translate its error.
 
 ## Database
 
+- SQLite is still the only runtime engine. The Alembic chain stays at
+  `c131a001`. Model DDL also targets PostgreSQL and MySQL. Keep bounded
+  strings, double-precision ban times, microsecond timestamps, and one
+  dialect-specific unique index on active token names. The SQLite parity
+  test compares the models with the revision chain. PR CI checks rollback
+  to 1.4.2 on the same volume.
+- Access returns stored grants in Unicode code-point order. With no valid
+  explicit default the first available grant wins. Admins keep config order.
+  New usernames and new file role names saved through the web API are limited
+  to 255 characters. These names and new or renamed token names reject NUL.
+  Existing SQLite names, including environment roles, remain valid.
+  `access.stored_name_problem` owns database-specific compatibility checks
+  for role names and the OIDC issuer at startup and for file roles on reload.
+
 - SQLAlchemy 2.0 (sync) + Alembic for migrations
 - SQLite at `<DATA_DIR>/another_s3_manager.db`
 - Tables: `users`, `user_roles` (junction), `bans` (FK → users with CASCADE), `api_tokens` (FK CASCADE → users; stores SHA-256 hash of plaintext token, `is_read_only`, `max_read_bytes`, `revoked_at`), `user_identities`, `oidc_login_transactions`

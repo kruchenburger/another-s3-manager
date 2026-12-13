@@ -43,6 +43,10 @@ class ConfigInvalid(Exception):
         return f"config.json is invalid and was not applied; fix the file: {self}"
 
 
+class StoredNameInvalid(ConfigInvalid):
+    """The configured database cannot store a role name or issuer. Also fatal at startup."""
+
+
 def reraise_config_invalid(error: BaseException) -> None:
     """First line of every adapter catch-all: an invalid config is never folded into a generic error."""
     if isinstance(error, ConfigInvalid):
@@ -122,6 +126,10 @@ def load_config(force_reload: bool = False) -> Dict[str, Any]:
                 raise ValueError("Configuration must be an object")
             access.oidc_settings(new_config)
             _check_env_role_conflicts(new_config)
+            for role in new_config.get("roles", []):
+                name = role.get("name")
+                if isinstance(name, str) and (problem := access.stored_name_problem(name)):
+                    raise StoredNameInvalid(f"Role name {problem}")
             _normalize_allowed_buckets(new_config.get("roles", []))
             check_roles_encryption(new_config.get("roles", []))
         except ValueError as error:

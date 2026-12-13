@@ -777,3 +777,15 @@ def test_put_admin_tokens_missing_returns_404(client_with_admin):
         headers={"X-CSRF-Token": csrf},
     )
     assert resp.status_code == 404
+
+
+def test_token_name_nul_is_refused_on_create_and_rename(client_with_admin):
+    client, csrf = client_with_admin
+    token = _create_token_via_api(client, csrf, name="original")
+    headers = {"X-CSRF-Token": csrf}
+    payload = {"name": "bad\0name"}
+    assert client.post("/api/me/tokens", json=payload, headers=headers).status_code == 422
+    assert client.put(f"/api/me/tokens/{token['id']}", json=payload, headers=headers).status_code == 422
+    assert client.post("/api/admin/tokens", json={**payload, "user_id": 1}, headers=headers).status_code == 422
+    assert client.put(f"/api/admin/tokens/{token['id']}", json=payload, headers=headers).status_code == 422
+    assert [t["name"] for t in client.get("/api/me/tokens").json()["tokens"]] == ["original"]

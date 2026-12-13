@@ -627,3 +627,38 @@ def test_migration_save_can_reenter_config_lock(monkeypatch, tmp_path):
     assert not failures
     assert results and "mcp_enabled" in results[0]
     assert json.loads(path.read_text()) == results[0]
+
+
+@pytest.mark.parametrize("dialect", ["postgresql", "mysql"])
+@pytest.mark.parametrize("name", ["x" * 256, "bad\0name"])
+def test_server_rejects_unstorable_file_roles_before_publication(monkeypatch, dialect, name):
+    from another_s3_manager import access, database
+
+    config = reload_config()
+    previous = config.load_config(force_reload=True)
+    raw = json.dumps({"roles": [{"name": name, "type": "default"}]})
+    config.CONFIG_FILE.write_text(raw, encoding="utf-8")
+    monkeypatch.setattr(database.get_engine().dialect, "name", dialect)
+    assert access.stored_name_problem("界" * 255) is None
+    with pytest.raises(config.ConfigInvalid) as caught:
+        config.load_config(force_reload=True)
+    if "\0" in name:
+        assert str(caught.value) == "Role name contains a NUL character, which the database cannot store."
+    else:
+        assert (
+            str(caught.value) == f"Role name '{'x' * 40}…' is 256 characters; on PostgreSQL and MySQL the limit is 255."
+        )
+    assert config._config_cache == previous
+    assert config.CONFIG_FILE.read_text(encoding="utf-8") == raw
+
+
+def test_sqlite_loads_long_file_role_without_resolving_data_dir_recursively(monkeypatch):
+    from another_s3_manager import database
+
+    config = reload_config()
+    database.reset_engine_for_tests()
+    monkeypatch.delenv("DATA_DIR")
+    name = "界" * 300
+    config.CONFIG_FILE.write_text(json.dumps({"roles": [{"name": name, "type": "default"}]}), encoding="utf-8")
+    assert config.load_config(force_reload=True)["roles"][0]["name"] == name
+    assert database._engine is None

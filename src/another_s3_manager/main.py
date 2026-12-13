@@ -19,7 +19,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Annotated, Any, Dict, Optional
 
 from alembic import command as command  # Preserve the main.command.upgrade patch point.
 
@@ -280,6 +280,14 @@ def run_startup_tasks() -> None:
     # served; names, booleans and enumerated settings only are logged, never a secret.
     refuse_invalid_s3manager_env()  # already passed at import; repeated for a changed environment
     compat = config_module.env_bootstrap()
+    try:
+        roles = access_service.startup_roles()
+    except config_module.StoredNameInvalid as error:
+        logger.critical("%s", str(error))
+        sys.exit(1)
+    except (config_module.ConfigInvalid, ValueError):
+        # Other invalid content retains the normal ConfigInvalid handling.
+        roles = []
     if compat.active:
         for line in compat.warnings:
             logger.warning("s3manager environment: %s", line)
@@ -288,7 +296,7 @@ def run_startup_tasks() -> None:
             len(compat.roles),
             ", ".join(role["name"] for role in compat.roles),
         )
-    _log_role_encryption()
+    _log_role_encryption(roles)
     refuse_invalid_role_encryption()
 
     # Sub-path hosting (ASM-86): an invalid BASE_PATH/ROOT_URL, or PUBLIC_URL outside the
@@ -358,12 +366,8 @@ def run_startup_tasks() -> None:
         )
 
 
-def _log_role_encryption() -> None:
+def _log_role_encryption(roles: list[dict]) -> None:
     """One INFO line per encrypted role (environment and file); never a key or a key ID."""
-    try:
-        roles = load_config(force_reload=True).get("roles", [])
-    except (config_module.ConfigInvalid, ValueError):
-        return  # every config read answers with the reason until the file is fixed
     for role in roles:
         summary = config_module.role_encryption_summary(role)
         if summary is not None:
@@ -1258,6 +1262,10 @@ async def create_user(
     csrf_verified: bool = Depends(verify_csrf_token),
 ):
     """Create a new user (admin only)"""
+    try:
+        access_service.validate_new_username(username)
+    except access_service.InvalidUsername as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if get_user_by_username(username):
         raise HTTPException(status_code=400, detail="User already exists")
     _enforce_password_policy(password)
@@ -1284,6 +1292,8 @@ async def create_user(
                 must_change_password=must_change_password,
                 password_set_via=PASSWORD_SET_VIA_UI,
             )
+        except access_service.InvalidUsername as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail="User already exists") from exc
 
@@ -1354,10 +1364,13 @@ class ChangePasswordRequest(BaseModel):
     new_password: str = Field(..., min_length=1, description="The new password to set")
 
 
+TokenName = Annotated[str, Field(min_length=1, max_length=100, pattern=r"^[^\x00]+$")]
+
+
 class CreateTokenRequest(BaseModel):
     """Body for POST /api/me/tokens — create an API token for the current user."""
 
-    name: str = Field(..., min_length=1, max_length=100)
+    name: TokenName
     is_read_only: bool = True
     max_read_bytes: int = Field(
         default=access_service.DEFAULT_TOKEN_READ_BYTES, ge=1, le=access_service.MAX_READ_BYTES_CEILING
@@ -1380,7 +1393,7 @@ class UpdateTokenRequest(BaseModel):
     not a 422 from validation.
     """
 
-    name: Optional[str] = Field(default=None, min_length=1, max_length=100)
+    name: TokenName | None = None
     is_read_only: Optional[bool] = None
     max_read_bytes: Optional[int] = None
 

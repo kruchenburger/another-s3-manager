@@ -119,3 +119,21 @@ def test_revoked_actor_session_cannot_finish_mutation(monkeypatch, action):
             future.result(timeout=10)
     assert error.value.code == "SESSION_EPOCH_MISMATCH"
     assert users.get_user_by_id(target["id"]) == target
+
+
+def test_username_limits_only_apply_at_creation():
+    name = "界" * 255
+    assert users.create_user(name, "hash")["username"] == name
+    with pytest.raises(access.InvalidUsername, match=r"^Username must be at most 255 characters\.$"):
+        users.create_user(name + "x", "hash")
+    with pytest.raises(access.InvalidUsername, match=r"^Username must not contain a NUL character\.$"):
+        users.create_user("bad\0name", "hash")
+
+
+def test_legacy_sqlite_username_still_loads_and_updates():
+    name = "x" * 300 + "\0"
+    with session_scope() as session:
+        session.add(User(username=name, password_hash="hash"))
+    assert users.get_user_by_username(name)["username"] == name
+    assert users.update_user(name, theme="dark")["theme"] == "dark"
+    assert access.stored_name_problem(name) is None

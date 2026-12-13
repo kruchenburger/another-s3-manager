@@ -202,3 +202,20 @@ def test_publication_order_and_mapping_diagnostics():
     assert events == ["load", {"new"}, "save", {"old"}, "clear"]
     assert removed == (0,)
     assert rule["roles"] == ["old"]
+
+
+def test_role_storage_limits_apply_only_to_new_names():
+    def payload(name):
+        return {"roles": [{"name": name, "type": "default"}]}
+
+    valid = payload("界" * 255)
+    assert config.prepare_config_update(valid, {})["roles"] == valid["roles"]
+    for name, message in (
+        ("界" * 256, f"Role name must be at most 255 characters: '{'界' * 40}…'"),
+        ("bad\0role", "Role name must not contain a NUL character."),
+    ):
+        with pytest.raises(config.ConfigUpdateError) as caught:
+            config.prepare_config_update(payload(name), {})
+        assert (caught.value.status_code, caught.value.detail) == (400, message)
+        kept = config.prepare_config_update(payload(name), payload(name))
+        assert kept["roles"][0]["name"] == name
