@@ -22,6 +22,7 @@ from another_s3_manager.access.oidc.transactions import (
 from another_s3_manager.access.passwords import (
     hash_password,
     pwd_context,
+    validate_policy_settings,
     verify_password,
 )
 from another_s3_manager.access.policies import (
@@ -117,6 +118,7 @@ __all__ = [
     "BearerAuthentication",
     "account_identity",
     "hash_password",
+    "validate_policy_settings",
     "verify_password",
     "pwd_context",
     "get_jwt_secret_key",

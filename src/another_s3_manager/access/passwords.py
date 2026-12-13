@@ -17,6 +17,28 @@ except Exception as e:
     pwd_context = CryptContext(schemes=["pbkdf2_sha256"], deprecated="auto")
 
 
+def validate_policy_settings(candidate: dict, old: dict) -> None:
+    """Normalize submitted requirements and preserve existing non-null omissions."""
+    for field in (
+        "password_min_length",
+        "password_min_uppercase",
+        "password_min_lowercase",
+        "password_min_digits",
+        "password_min_special",
+    ):
+        if field not in candidate:
+            if old.get(field) is not None:
+                candidate[field] = old[field]
+            continue
+        try:
+            value = int(candidate[field])
+        except (ValueError, TypeError):
+            raise ValueError(f"{field} must be an integer") from None
+        if not 0 <= value <= 50:
+            raise ValueError(f"{field} must be between 0 and 50")
+        candidate[field] = value
+
+
 def require_password_policy(password: str, policy: dict, *, report_failures: bool = True) -> None:
     """Enforce the given requirements without exposing the password in a denial."""
     failures = utils.validate_password(password, policy)

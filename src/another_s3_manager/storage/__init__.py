@@ -26,10 +26,17 @@ from another_s3_manager.storage.encryption import (
 from another_s3_manager.storage.errors import InvalidPath, PresignedTtlOutOfRange, ReadTooLarge, UploadTooLarge
 from another_s3_manager.storage.limits import (
     PRESIGNED_URL_MIN_TTL,
+    InvalidLimitSetting,
     check_read_size,
     check_upload_size,
     clamp_presigned_ttl,
     grant_presigned_ttl,
+    validate_lazy_loading,
+    validate_max_client_load,
+    validate_max_file_size,
+    validate_mcp_limits,
+    validate_move_max_objects,
+    validate_ttl_settings,
 )
 from another_s3_manager.storage.pagination import (
     S3_MAX_PAGE_SIZE,
@@ -87,6 +94,13 @@ __all__ = [
     "folder_path",
     "folder_prefix",
     "grant_presigned_ttl",
+    "InvalidLimitSetting",
+    "validate_lazy_loading",
+    "validate_max_client_load",
+    "validate_max_file_size",
+    "validate_mcp_limits",
+    "validate_move_max_objects",
+    "validate_ttl_settings",
     "is_same_or_descendant",
     "new_folder_path",
     "new_name",

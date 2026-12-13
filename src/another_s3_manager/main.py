@@ -81,7 +81,6 @@ from another_s3_manager.constants import (
     DEFAULT_ADMIN_PASSWORD,
     PASSWORD_SET_VIA_UI,
     PRESIGNED_STS_WARNING_THRESHOLD,
-    PRESIGNED_URL_HARD_CEILING,
     STATIC_DIR,
 )
 from another_s3_manager.errors import (
@@ -130,7 +129,6 @@ from another_s3_manager.users import (
 from another_s3_manager.utils import (
     format_boto_error,
     format_content_disposition,
-    is_valid_new_role_name,
     sanitize_bucket_name,
     validate_password,
 )
@@ -2119,315 +2117,37 @@ async def update_config(
             detail="The application does not have write access to the configuration file (e.g., mounted as read-only from Kubernetes ConfigMap). Configuration management must be handled externally.",
         )
 
-    with users_module.role_grants_lock:
-        try:
-            # Validate config structure
-            if "roles" not in config:
-                raise HTTPException(status_code=400, detail="Invalid config structure: 'roles' is required")
-
-            old_config = load_config(force_reload=True)
-            old_names = {r["name"] for r in old_config.get("roles", []) if r.get("name")}
-            new_names = []
-            for role in config["roles"]:
-                name = role.get("name")
-                if not isinstance(name, str):
-                    raise HTTPException(status_code=400, detail=f"Invalid role name: {name!r}")
-                if name not in old_names and not is_valid_new_role_name(name):
-                    raise HTTPException(status_code=400, detail=f"Invalid role name: {name!r}")
-                if name not in old_names and name in new_names:
-                    raise HTTPException(status_code=400, detail=f"Duplicate role name: {name!r}")
-                new_names.append(name)
-            try:
-                config = config_module.merge_and_validate_update(config, old_config)
-            except ValueError as error:
-                raise HTTPException(422, detail=str(error)) from None
-            added, removed = config_module.role_name_changes(new_names, old_config)
-
-            # Handle enable_lazy_loading - if provided, validate and use it; otherwise preserve existing or use env var/default
-            if "enable_lazy_loading" in config:
-                # Validate enable_lazy_loading (must be boolean)
-                if not isinstance(config["enable_lazy_loading"], bool):
-                    raise HTTPException(status_code=400, detail="enable_lazy_loading must be a boolean")
-            else:
-                # Preserve enable_lazy_loading from current config if exists, otherwise use env var or default
-                current_config = old_config
-                if "enable_lazy_loading" in current_config:
-                    config["enable_lazy_loading"] = current_config["enable_lazy_loading"]
-                else:
-                    # Use env var or default if not in config
-                    config["enable_lazy_loading"] = os.getenv("ENABLE_LAZY_LOADING", "true").lower() == "true"
-
-            # Handle max_file_size - if provided, validate and use it; otherwise preserve existing or use env var/default
-            if "max_file_size" in config:
-                # Validate max_file_size
-                try:
-                    max_file_size_val = int(config["max_file_size"])
-                    if max_file_size_val < 1024:  # At least 1KB
-                        raise HTTPException(status_code=400, detail="max_file_size must be at least 1024 bytes (1KB)")
-                except (ValueError, TypeError):
-                    raise HTTPException(status_code=400, detail="max_file_size must be a valid integer")
-            else:
-                # Preserve max_file_size from current config if exists, otherwise use env var or default
-                current_config = old_config
-                if "max_file_size" in current_config:
-                    config["max_file_size"] = current_config["max_file_size"]
-                else:
-                    # Use env var or default if not in config
-                    config["max_file_size"] = resolve_max_file_size({})
-
-            try:
-                if "move_max_objects" in config:
-                    config["move_max_objects"] = config_module.resolve_move_max_objects(config)
-                else:
-                    config["move_max_objects"] = config_module.resolve_move_max_objects(old_config)
-            except ValueError:
-                raise HTTPException(400, detail="move_max_objects must be a positive integer") from None
-
-            # Handle max_client_load - if provided, validate and use it; otherwise preserve existing or use env var/default
-            if "max_client_load" in config:
-                # Validate max_client_load (1..200000, matching the s3_client clamp)
-                try:
-                    max_client_load_val = int(config["max_client_load"])
-                    if max_client_load_val < 1 or max_client_load_val > 200000:
-                        raise HTTPException(
-                            status_code=400,
-                            detail="max_client_load must be between 1 and 200000",
-                        )
-                    config["max_client_load"] = max_client_load_val
-                except (ValueError, TypeError):
-                    raise HTTPException(status_code=400, detail="max_client_load must be a valid integer")
-            else:
-                # Preserve max_client_load from current config if exists, otherwise use env var or default
-                current_config = old_config
-                if "max_client_load" in current_config:
-                    config["max_client_load"] = current_config["max_client_load"]
-                else:
-                    # Use env var or default if not in config
-                    config["max_client_load"] = config_module.resolve_max_client_load({})
-
-            # Handle presigned URL TTLs — validate when provided, preserve when omitted.
-            _current_for_ttl = old_config
-
-            def _validate_ttl_field(field_name: str) -> None:
-                if field_name in config:
-                    try:
-                        val = int(config[field_name])
-                    except (ValueError, TypeError):
-                        raise HTTPException(status_code=400, detail=f"{field_name} must be a valid integer")
-                    if val < storage.PRESIGNED_URL_MIN_TTL or val > PRESIGNED_URL_HARD_CEILING:
-                        raise HTTPException(
-                            status_code=400,
-                            detail=(
-                                f"{field_name} must be between {storage.PRESIGNED_URL_MIN_TTL} "
-                                f"and {PRESIGNED_URL_HARD_CEILING} seconds"
-                            ),
-                        )
-                    config[field_name] = val
-                else:
-                    preserved = _current_for_ttl.get(field_name)
-                    if preserved is not None:
-                        config[field_name] = preserved
-
-            _validate_ttl_field("presigned_url_default_ttl")
-            _validate_ttl_field("presigned_url_max_ttl")
-
-            # Cross-field invariant: default cannot exceed max (when both are known).
-            _eff_default = config.get("presigned_url_default_ttl")
-            _eff_max = config.get("presigned_url_max_ttl")
-            if _eff_default is not None and _eff_max is not None and int(_eff_default) > int(_eff_max):
-                raise HTTPException(
-                    status_code=400,
-                    detail="presigned_url_default_ttl cannot exceed presigned_url_max_ttl",
-                )
-
-            # Extension lists — validate (list of strings) when provided, preserve
-            # when omitted. Two independent keys since the 1.0.3 split:
-            #   preview_text_extensions → text-preview in the UI
-            #   upload_inline_extensions → Content-Disposition: inline on upload
-            current_config = old_config
-            for ext_field in ("preview_text_extensions", "upload_inline_extensions"):
-                if ext_field in config:
-                    if not isinstance(config[ext_field], list):
-                        raise HTTPException(status_code=400, detail=f"{ext_field} must be a list")
-                    for ext in config[ext_field]:
-                        if not isinstance(ext, str):
-                            raise HTTPException(status_code=400, detail=f"{ext_field} must contain only strings")
-                    # Normalize: strip leading dots, lowercase, drop blanks.
-                    config[ext_field] = [ext.lstrip(".").lower() for ext in config[ext_field] if ext.strip()]
-                elif ext_field in current_config:
-                    config[ext_field] = current_config[ext_field]
-                else:
-                    config[ext_field] = []
-
-            # Password policy fields: validate range when provided, preserve when omitted.
-            for field in (
-                "password_min_length",
-                "password_min_uppercase",
-                "password_min_lowercase",
-                "password_min_digits",
-                "password_min_special",
-            ):
-                if field in config:
-                    try:
-                        val = int(config[field])
-                    except (ValueError, TypeError):
-                        raise HTTPException(status_code=400, detail=f"{field} must be an integer")
-                    if val < 0 or val > 50:
-                        raise HTTPException(status_code=400, detail=f"{field} must be between 0 and 50")
-                    config[field] = val
-                else:
-                    preserved = old_config.get(field)
-                    if preserved is not None:
-                        config[field] = preserved
-
-            # MCP server fields (Phase 5): validate types/ranges when provided, preserve when omitted.
-            if "mcp_enabled" in config and not isinstance(config["mcp_enabled"], bool):
-                raise HTTPException(status_code=422, detail="mcp_enabled must be boolean")
-            if "mcp_disable_writes" in config and not isinstance(config["mcp_disable_writes"], bool):
-                raise HTTPException(status_code=422, detail="mcp_disable_writes must be boolean")
-            if "mcp_text_extensions" in config:
-                ext = config["mcp_text_extensions"]
-                if not isinstance(ext, list) or not all(isinstance(e, str) for e in ext):
-                    raise HTTPException(status_code=422, detail="mcp_text_extensions must be list of strings")
-            if "mcp_global_max_read_bytes" in config:
-                v = config["mcp_global_max_read_bytes"]
-                # Explicitly reject booleans (bool is a subclass of int in Python)
-                if isinstance(v, bool) or not isinstance(v, int) or not access_service.read_cap_in_range(v):
-                    raise HTTPException(status_code=422, detail="mcp_global_max_read_bytes must be 1..10485760")
-            # MCP big-bucket ergonomics keys (2026-07-12): positive ints within UI
-            # bounds. POST rejects garbage; the READ path additionally clamps
-            # (floor 1 for the list keys, floor 1000 for the summary walk) so a
-            # hand-edited config file cannot brick the tools.
-            for int_field, lo, hi in (
-                # Lower bound 1_000 matches the runtime floor
-                # (s3_client._MIN_SUMMARY_MAX_KEYS) and the Settings NumberInput
-                # min — a value accepted here that the walk silently re-floors
-                # at call time would be a lie by the time it's echoed back.
-                ("mcp_summary_max_keys", 1_000, 1_000_000),
-                ("mcp_summary_prefix_scan_pages", 1, 200),
-                ("mcp_list_page_size", 1, 10_000),
-                ("mcp_list_max_page_size", 1, 10_000),
-            ):
-                if int_field in config:
-                    v = config[int_field]
-                    # Explicitly reject booleans (bool is a subclass of int in Python)
-                    if isinstance(v, bool) or not isinstance(v, int) or v < lo or v > hi:
-                        raise HTTPException(status_code=422, detail=f"{int_field} must be {lo}..{hi}")
-            # Preserve MCP fields from current config when omitted in request
-            _current_cfg = old_config
-            for k in (
-                "mcp_enabled",
-                "mcp_disable_writes",
-                "mcp_text_extensions",
-                "mcp_global_max_read_bytes",
-                "mcp_summary_max_keys",
-                "mcp_summary_prefix_scan_pages",
-                "mcp_list_page_size",
-                "mcp_list_max_page_size",
-            ):
-                if k not in config:
-                    config[k] = _current_cfg.get(k)
-
-            # Validate roles and preserve existing secret_access_key if not provided
-            current_config = old_config
-            try:
-                config_module.merge_role_security_fields(config.get("roles", []), current_config.get("roles", []))
-            except ValueError as error:
-                raise HTTPException(status_code=422, detail=str(error)) from None
-
-            for role in config.get("roles", []):
-                if "name" not in role or "type" not in role:
-                    raise HTTPException(status_code=400, detail="Role must have 'name' and 'type'")
-
-                role_type = role.get("type")
-                if role_type == "assume_role" and "role_arn" not in role:
-                    raise HTTPException(status_code=400, detail="assume_role type requires 'role_arn'")
-                elif role_type == "credentials":
-                    if "access_key_id" not in role:
-                        raise HTTPException(status_code=400, detail="credentials type requires 'access_key_id'")
-
-                    # Validate and clean access_key_id
-                    access_key_id = role.get("access_key_id", "").strip()
-                    if not access_key_id:
-                        raise HTTPException(status_code=400, detail="access_key_id cannot be empty")
-
-                    # Validate AWS format (should start with AKIA and be 20 characters)
-                    import re
-
-                    if not re.match(r"^AKIA[0-9A-Z]{16}$", access_key_id):
-                        raise HTTPException(
-                            status_code=400,
-                            detail="Invalid access_key_id format. AWS access keys should start with AKIA and be 20 characters long",
-                        )
-
-                    role["access_key_id"] = access_key_id  # Save trimmed value
-
-                elif role_type == "s3_compatible":
-                    if "access_key_id" not in role:
-                        raise HTTPException(status_code=400, detail="s3_compatible type requires 'access_key_id'")
-                    if "endpoint_url" not in role:
-                        raise HTTPException(status_code=400, detail="s3_compatible type requires 'endpoint_url'")
-
-                    # Validate and clean access_key_id (no format validation for S3-compatible services)
-                    access_key_id = role.get("access_key_id", "").strip()
-                    if not access_key_id:
-                        raise HTTPException(status_code=400, detail="access_key_id cannot be empty")
-
-                    endpoint_url = role.get("endpoint_url", "").strip()
-                    if not endpoint_url:
-                        raise HTTPException(status_code=400, detail="endpoint_url cannot be empty")
-
-                    role["access_key_id"] = access_key_id  # Save trimmed value
-                    role["endpoint_url"] = endpoint_url  # Save trimmed value
-
-                elif role_type == "profile":
-                    if "profile_name" not in role:
-                        raise HTTPException(status_code=400, detail="profile type requires 'profile_name'")
-
-            # A blank or redacted secret keeps the stored one; a new role must send one.
-            try:
-                config_module.preserve_role_secrets(config.get("roles", []), current_config.get("roles", []))
-            except ValueError as error:
-                raise HTTPException(status_code=400, detail=str(error)) from None
-            try:
-                # The managed-role rule first: its answer ("edit config.json") is the actionable one.
-                config_module.check_sse_managed_roles(config.get("roles", []), current_config.get("roles", []))
-                config_module.check_roles_encryption(config.get("roles", []))
-            except ValueError as error:
-                raise HTTPException(status_code=422, detail=str(error)) from None
-
-            if added:
-                try:
-                    users_module.prune_role_grants(added)
-                except Exception as exc:
-                    logger.exception("Failed to prune grants before role creation")
-                    raise HTTPException(
-                        status_code=500,
-                        detail={"code": "INTERNAL", "message": "Failed to update config - see server logs"},
-                    ) from exc
-            save_config(config)
-            if removed:
-                try:
-                    users_module.prune_role_grants(removed)
-                except Exception:
-                    logger.exception("Failed to prune grants after role removal")
-            clear_s3_clients_cache()
-            logger.info("S3 client cache cleared after config save")
-            return {
-                "message": "Configuration updated successfully",
-                "removed_mapping_rules": list(getattr(config, "removed_mapping_rules", ())),
-            }
-        except PermissionError as e:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
-        except HTTPException:
-            raise
-        except Exception as e:
-            config_module.reraise_config_invalid(e)
-            logger.exception("Unexpected error in update_config")
-            raise HTTPException(
-                status_code=500,
-                detail={"code": "INTERNAL", "message": "Failed to update config — see server logs"},
-            ) from e
+    try:
+        removed_rules = config_module.apply_config_update(
+            config,
+            load=load_config,
+            save=save_config,
+            prune=users_module.prune_role_grants,
+            clear_clients=clear_s3_clients_cache,
+            log=logger,
+        )
+        return {
+            "message": "Configuration updated successfully",
+            "removed_mapping_rules": list(removed_rules),
+        }
+    except config_module.ConfigUpdateError as error:
+        raise HTTPException(error.status_code, detail=error.detail) from None
+    except config_module.GrantPruningError as error:
+        raise HTTPException(
+            status_code=500,
+            detail={"code": "INTERNAL", "message": "Failed to update config - see server logs"},
+        ) from error
+    except PermissionError as e:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception as e:
+        config_module.reraise_config_invalid(e)
+        logger.exception("Unexpected error in update_config")
+        raise HTTPException(
+            status_code=500,
+            detail={"code": "INTERNAL", "message": "Failed to update config — see server logs"},
+        ) from e
 
 
 def _s3_error_to_http(error: S3OperationError) -> HTTPException:

@@ -8,6 +8,7 @@ import os
 import re
 import tempfile
 import threading
+from collections.abc import Callable
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
@@ -22,6 +23,7 @@ from another_s3_manager.constants import (
     DEFAULT_MAX_FILE_SIZE,
     DEFAULT_PRESIGNED_URL_DEFAULT_TTL,
     DEFAULT_PRESIGNED_URL_MAX_TTL,
+    PRESIGNED_URL_HARD_CEILING,
 )
 from another_s3_manager.utils import normalize_base_path
 
@@ -684,9 +686,11 @@ def resolve_move_max_objects(config: Optional[Dict[str, Any]] = None) -> int:
     value = config.get("move_max_objects")
     if value is None:
         value = os.getenv("MOVE_MAX_OBJECTS", "50000")
-    if isinstance(value, bool) or not str(value).isdigit() or int(value) < 1:
-        raise ValueError("move_max_objects must be a positive integer")
-    return int(value)
+    try:
+        return storage.validate_move_max_objects(value)
+    except storage.InvalidLimitSetting as error:
+        # Startup reports the exception type; keep the historical "ValueError: ..." text.
+        raise ValueError(str(error)) from None
 
 
 def _migrate_config(config: Dict[str, Any]) -> bool:
@@ -854,7 +858,6 @@ def resolve_presigned_ttls(config: Dict[str, Any]) -> tuple[int, int]:
     has default > max, the effective default is min(default, max) (logged).
     Garbage values fall back to the hardcoded defaults.
     """
-    from another_s3_manager.constants import PRESIGNED_URL_HARD_CEILING
 
     def _coerce(value: Any, env_name: str, fallback: int) -> int:
         if value is None:
@@ -1052,6 +1055,8 @@ def security_snapshot():
 
 class _ConfigUpdate(dict):
     removed_mapping_rules = ()
+    added_roles: set[str]
+    removed_roles: set[str]
 
 
 def _preserve_auth_fields(new, old):
@@ -1108,6 +1113,166 @@ def merge_and_validate_update(new, old):
     access.oidc_settings(result)
     result.removed_mapping_rules = tuple(diagnostics)
     return result
+
+
+class ConfigUpdateError(Exception):
+    """A rejected settings update with the original API status and public reason."""
+
+    def __init__(self, status_code: int, detail: str):
+        super().__init__(detail)
+        self.status_code = status_code
+        self.detail = detail
+
+
+class GrantPruningError(Exception):
+    """Publication stopped before a new role could inherit grants."""
+
+
+def _prepare_limits(candidate: dict, old: dict) -> None:
+    """Resolve missing settings only when reached, in the same order as submitted values."""
+    if "enable_lazy_loading" in candidate:
+        storage.validate_lazy_loading(candidate["enable_lazy_loading"])
+    elif "enable_lazy_loading" in old:
+        candidate["enable_lazy_loading"] = old["enable_lazy_loading"]
+    else:
+        candidate["enable_lazy_loading"] = os.getenv("ENABLE_LAZY_LOADING", "true").lower() == "true"
+
+    if "max_file_size" in candidate:
+        storage.validate_max_file_size(candidate["max_file_size"])
+    else:
+        candidate["max_file_size"] = old["max_file_size"] if "max_file_size" in old else resolve_max_file_size({})
+
+    try:
+        candidate["move_max_objects"] = resolve_move_max_objects(candidate if "move_max_objects" in candidate else old)
+    except ValueError:
+        raise ConfigUpdateError(400, "move_max_objects must be a positive integer") from None
+
+    if "max_client_load" in candidate:
+        candidate["max_client_load"] = storage.validate_max_client_load(candidate["max_client_load"])
+    else:
+        candidate["max_client_load"] = (
+            old["max_client_load"] if "max_client_load" in old else resolve_max_client_load({})
+        )
+
+    storage.validate_ttl_settings(candidate, old, ceiling=PRESIGNED_URL_HARD_CEILING)
+
+
+def _prepare_extensions(candidate: dict, old: dict) -> None:
+    for field in ("preview_text_extensions", "upload_inline_extensions"):
+        if field not in candidate:
+            candidate[field] = old.get(field, [])
+            continue
+        extensions = candidate[field]
+        if not isinstance(extensions, list):
+            raise ConfigUpdateError(400, f"{field} must be a list")
+        if not all(isinstance(ext, str) for ext in extensions):
+            raise ConfigUpdateError(400, f"{field} must contain only strings")
+        candidate[field] = [ext.lstrip(".").lower() for ext in extensions if ext.strip()]
+
+
+def _prepare_mcp_settings(candidate: dict, old: dict) -> None:
+    for field in ("mcp_enabled", "mcp_disable_writes"):
+        if field in candidate and not isinstance(candidate[field], bool):
+            raise ConfigUpdateError(422, f"{field} must be boolean")
+    if "mcp_text_extensions" in candidate:
+        extensions = candidate["mcp_text_extensions"]
+        if not isinstance(extensions, list) or not all(isinstance(ext, str) for ext in extensions):
+            raise ConfigUpdateError(422, "mcp_text_extensions must be list of strings")
+    storage.validate_mcp_limits(candidate, read_cap_in_range=access.read_cap_in_range)
+    for field in (
+        "mcp_enabled",
+        "mcp_disable_writes",
+        "mcp_text_extensions",
+        "mcp_global_max_read_bytes",
+        "mcp_summary_max_keys",
+        "mcp_summary_prefix_scan_pages",
+        "mcp_list_page_size",
+        "mcp_list_max_page_size",
+    ):
+        if field not in candidate:
+            candidate[field] = old.get(field)
+
+
+def _require_roles(new: dict) -> None:
+    if "roles" not in new:
+        raise ConfigUpdateError(400, "Invalid config structure: 'roles' is required")
+
+
+def prepare_config_update(new: dict, old: dict) -> _ConfigUpdate:
+    """Prepare a POST against one snapshot. File reload has separate omission semantics."""
+    _require_roles(new)
+    old_roles = old.get("roles", [])
+    old_names = {role["name"] for role in old_roles if role.get("name")}
+    try:
+        names = accounts.validate_role_names(new["roles"], old_names)
+    except ValueError as error:
+        raise ConfigUpdateError(400, str(error)) from None
+    try:
+        candidate = merge_and_validate_update(new, old)
+    except ValueError as error:
+        raise ConfigUpdateError(422, str(error)) from None
+    candidate.added_roles, candidate.removed_roles = role_name_changes(names, old)
+
+    try:
+        _prepare_limits(candidate, old)
+    except storage.InvalidLimitSetting as error:
+        raise ConfigUpdateError(400, str(error)) from None
+    _prepare_extensions(candidate, old)
+    try:
+        access.validate_policy_settings(candidate, old)
+    except ValueError as error:
+        raise ConfigUpdateError(400, str(error)) from None
+
+    roles = candidate["roles"]
+    try:
+        _prepare_mcp_settings(candidate, old)
+        # Keep the second pass: clearing a blank KMS ID while switching modes can fail only here.
+        merge_role_security_fields(roles, old_roles)
+    except ValueError as error:
+        raise ConfigUpdateError(422, str(error)) from None
+    try:
+        for role in roles:
+            accounts.validate_role_definition(role)
+        preserve_role_secrets(roles, old_roles)
+    except ValueError as error:
+        raise ConfigUpdateError(400, str(error)) from None
+    try:
+        # The operator-managed refusal takes precedence over general encryption errors.
+        check_sse_managed_roles(roles, old_roles)
+        check_roles_encryption(roles)
+    except ValueError as error:
+        raise ConfigUpdateError(422, str(error)) from None
+    return candidate
+
+
+def apply_config_update(
+    new: dict,
+    *,
+    load: Callable[..., dict],
+    save: Callable[[dict], None],
+    prune: Callable[[set[str]], object],
+    clear_clients: Callable[[], None],
+    log: logging.Logger,
+) -> tuple[int, ...]:
+    """Serialize snapshot, validation, grant changes, publication and client invalidation."""
+    with access.role_grants_lock:
+        _require_roles(new)
+        candidate = prepare_config_update(new, load(force_reload=True))
+        if candidate.added_roles:
+            try:
+                prune(candidate.added_roles)
+            except Exception as exc:
+                log.exception("Failed to prune grants before role creation")
+                raise GrantPruningError from exc
+        save(candidate)
+        if candidate.removed_roles:
+            try:
+                prune(candidate.removed_roles)
+            except Exception:
+                log.exception("Failed to prune grants after role removal")
+        clear_clients()
+        log.info("S3 client cache cleared after config save")
+        return candidate.removed_mapping_rules
 
 
 def resolve_base_path() -> tuple[str, str | None]:
