@@ -281,13 +281,13 @@ def run_startup_tasks() -> None:
     refuse_invalid_s3manager_env()  # already passed at import; repeated for a changed environment
     compat = config_module.env_bootstrap()
     try:
-        roles = access_service.startup_roles()
+        # Refuses stored names a server engine cannot hold; roles are re-read below.
+        access_service.startup_roles()
     except config_module.StoredNameInvalid as error:
         logger.critical("%s", str(error))
         sys.exit(1)
     except (config_module.ConfigInvalid, ValueError):
-        # Other invalid content retains the normal ConfigInvalid handling.
-        roles = []
+        pass  # Other invalid content retains the normal ConfigInvalid handling.
     if compat.active:
         for line in compat.warnings:
             logger.warning("s3manager environment: %s", line)
@@ -296,7 +296,7 @@ def run_startup_tasks() -> None:
             len(compat.roles),
             ", ".join(role["name"] for role in compat.roles),
         )
-    _log_role_encryption(roles)
+    _check_and_log_role_settings()
     refuse_invalid_role_encryption()
 
     # Sub-path hosting (ASM-86): an invalid BASE_PATH/ROOT_URL, or PUBLIC_URL outside the
@@ -366,8 +366,26 @@ def run_startup_tasks() -> None:
         )
 
 
-def _log_role_encryption(roles: list[dict]) -> None:
-    """One INFO line per encrypted role (environment and file); never a key or a key ID."""
+def _check_and_log_role_settings() -> None:
+    """Validate the operator policy independently of the current file contents."""
+    try:
+        policy = config_module.storage_endpoint_policy()
+    except ValueError as error:
+        logger.critical("%s", str(error))
+        sys.exit(1)
+
+    try:
+        roles = load_config(force_reload=True).get("roles", [])
+    except (config_module.ConfigInvalid, ValueError):
+        return  # every config read answers with the reason until the file is fixed
+    if not policy.strict and (origins := config_module.storage_endpoint_inventory(roles)):
+        logger.warning(
+            "Storage endpoint policy: compatible mode. A web admin can point a role at any private or loopback address. "
+            "Roles in config.json use these endpoints: %s. "
+            "Check each one. To allow private and loopback destinations only for origins you trust, "
+            "list those origins in ASM_ALLOWED_STORAGE_ORIGINS.",
+            ", ".join(origins),
+        )
     for role in roles:
         summary = config_module.role_encryption_summary(role)
         if summary is not None:
@@ -385,7 +403,7 @@ def _log_role_encryption(roles: list[dict]) -> None:
 def refuse_invalid_role_encryption() -> None:
     """Stop with one CRITICAL line when a config.json role's encryption is unsafe or malformed.
 
-    A missing key is only a warning (`_log_role_encryption`); that role refuses its requests.
+    A missing key is only a warning (`_check_and_log_role_settings`); that role refuses its requests.
 
     Runs in startup, before uvicorn, so the refusal is a plain exit 1 (no lifespan traceback).
     The text names the role and the variable or field, never a key or key ID; it is logged as

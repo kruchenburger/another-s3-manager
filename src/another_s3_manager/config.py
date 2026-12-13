@@ -8,7 +8,7 @@ import os
 import re
 import tempfile
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
@@ -224,6 +224,41 @@ def env_roles() -> tuple[dict, ...]:
 
 def env_role_names() -> frozenset[str]:
     return frozenset(role["name"] for role in env_roles())
+
+
+def storage_endpoint_policy() -> accounts.EndpointPolicy:
+    return accounts.parse_endpoint_policy(os.getenv("ASM_ALLOWED_STORAGE_ORIGINS"))
+
+
+def _file_endpoints(roles: list[dict]) -> Iterator[tuple[str, str]]:
+    """Only the operator's environment decides which roles are exempt."""
+    env = env_role_names()
+    for role in roles:
+        url = role.get("endpoint_url")
+        if url and role.get("name") not in env:
+            # Compare legacy file values as validate_role_definition trims them on save.
+            if role.get("type") == "s3_compatible" and isinstance(url, str):
+                url = url.strip()
+            yield role.get("name", ""), url
+
+
+def storage_endpoint_inventory(roles: list[dict]) -> list[str]:
+    """Report only origins, even if a legacy URL contains credentials or query data."""
+    origins = []
+    for _, url in _file_endpoints(roles):
+        try:
+            origins.append(str(accounts.endpoint_origin(url)))
+        except ValueError:
+            origins.append("<invalid endpoint>")
+    return list(dict.fromkeys(origins))
+
+
+def _check_changed_endpoints(roles: list[dict], old_roles: list[dict]) -> None:
+    policy = storage_endpoint_policy()
+    previous = dict(_file_endpoints(old_roles))
+    for name, url in _file_endpoints(roles):
+        if url != previous.get(name):
+            policy.validate_endpoint(name, url)
 
 
 def _check_env_role_conflicts(config: Dict[str, Any]) -> None:
@@ -1240,6 +1275,9 @@ def prepare_config_update(new: dict, old: dict) -> _ConfigUpdate:
         raise ConfigUpdateError(422, str(error)) from None
     try:
         for role in roles:
+            # The S3-compatible role validator trims the URL as a string.
+            if role.get("type") == "s3_compatible" and not isinstance(role.get("endpoint_url", ""), str):
+                raise ConfigUpdateError(422, accounts.invalid_endpoint_message(role["name"]))
             accounts.validate_role_definition(role)
         preserve_role_secrets(roles, old_roles)
     except ValueError as error:
@@ -1248,6 +1286,7 @@ def prepare_config_update(new: dict, old: dict) -> _ConfigUpdate:
         # The operator-managed refusal takes precedence over general encryption errors.
         check_sse_managed_roles(roles, old_roles)
         check_roles_encryption(roles)
+        _check_changed_endpoints(roles, old_roles)
     except ValueError as error:
         raise ConfigUpdateError(422, str(error)) from None
     return candidate
