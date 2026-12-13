@@ -12,10 +12,13 @@ from datetime import UTC, datetime
 from typing import Any, Dict
 from urllib.parse import urlsplit
 
+from sqlalchemy.exc import IntegrityError
+
 from another_s3_manager.access import passwords, policies, sessions, tokens, users
-from another_s3_manager.access.errors import AccessDenied, AuthenticationError
+from another_s3_manager.access.errors import AccessDenied, AuthenticationError, TokenError
 from another_s3_manager.access.principal import BearerAuthentication, Principal, account_identity
 from another_s3_manager.constants import BAN_DURATION_MINUTES, MAX_LOGIN_ATTEMPTS
+from another_s3_manager.models import ApiToken
 
 logger = logging.getLogger("another_s3_manager.auth")
 # Failed-attempt windows per username, least recently touched first. Bounded: an
@@ -37,6 +40,17 @@ _WRITE_MESSAGES = {
 
 def allowed_roles(user: dict, config: dict) -> list[str]:
     return policies.granted_roles(user, config)
+
+
+def validate_role_grants(roles: list[str], config: dict) -> None:
+    """Validate against the snapshot loaded under the caller's role_grants_lock."""
+    names = {role["name"] for role in config.get("roles", []) if role.get("name")}
+    unknown = list(dict.fromkeys(name for name in roles if name not in names))
+    if unknown:
+        raise AccessDenied(
+            "unknown_role_grants",
+            f"Unknown role(s): {', '.join(unknown)}. Create the role first or remove it from the list.",
+        )
 
 
 def require_role_name(role: str | None) -> str:
@@ -279,6 +293,90 @@ def authenticate_bearer(authorization: str, config_loader: Callable[[], dict]) -
     projected_roles = allowed_roles(principal.to_user_dict(), config)
     tokens.touch_last_used(token.id)
     return BearerAuthentication(token, principal, projected_roles)
+
+
+def _token_actor_id(actor: dict) -> int:
+    user_id = users.id_for_username(actor["username"])
+    if user_id is None:
+        raise TokenError("user_not_found", "User not found")
+    return user_id
+
+
+def _require_token_admin(actor: dict) -> None:
+    if not actor.get("is_admin", False):
+        raise TokenError("admin_required", "Admin access required")
+
+
+def list_account_tokens(actor: dict) -> tuple[list[ApiToken], int, int]:
+    user_id = _token_actor_id(actor)
+    rows = tokens.list_tokens_for_user(user_id, include_revoked=False)
+    return rows, tokens.count_active_tokens_for_user(user_id), tokens.PER_USER_TOKEN_LIMIT
+
+
+def list_all_account_tokens(actor: dict) -> list[tuple[ApiToken, str]]:
+    _require_token_admin(actor)
+    return [(token, owner.username) for token, owner in tokens.list_all_tokens(include_revoked=False)]
+
+
+def create_account_token(
+    actor: dict, *, name: str, is_read_only: bool, max_read_bytes: int, target_user_id: int | None = None
+) -> tuple[ApiToken, str]:
+    if target_user_id is None:
+        user_id = _token_actor_id(actor)
+    else:
+        _require_token_admin(actor)
+        # Check before INSERT so a missing owner is distinct from a name conflict.
+        if users.username_for_id(target_user_id) is None:
+            raise TokenError("user_not_found", f"User with id {target_user_id} not found")
+        user_id = target_user_id
+    try:
+        return tokens.create_token(user_id, name, is_read_only, max_read_bytes)
+    except IntegrityError:
+        raise TokenError("name_conflict", f"Token name '{name}' already exists") from None
+
+
+def revoke_account_token(actor: dict, token_id: int, *, as_admin: bool = False) -> None:
+    if as_admin:
+        _require_token_admin(actor)
+    user_id = 0 if as_admin else _token_actor_id(actor)
+    try:
+        tokens.revoke_token(token_id, by_user_id=user_id, by_is_admin=as_admin)
+    except PermissionError:
+        raise TokenError("revoke_forbidden", "You can only revoke your own tokens") from None
+
+
+def update_account_token(
+    actor: dict,
+    token_id: int,
+    *,
+    as_admin: bool = False,
+    name: str | None = None,
+    is_read_only: bool | None = None,
+    max_read_bytes: int | None = None,
+) -> tuple[ApiToken, str | None]:
+    if as_admin:
+        _require_token_admin(actor)
+    user_id = _token_actor_id(actor)
+    try:
+        updated = tokens.update_token(
+            token_id=token_id,
+            by_user_id=user_id,
+            by_is_admin=as_admin,
+            name=name,
+            is_read_only=is_read_only,
+            max_read_bytes=max_read_bytes,
+        )
+    except PermissionError:
+        raise TokenError("update_forbidden", "You can only update your own tokens") from None
+    except IntegrityError:
+        raise TokenError("name_conflict", f"Token name '{name}' already exists") from None
+    if not as_admin:
+        return updated, None
+    # Admin responses require the owner's name, read in a fresh session after commit.
+    owner_username = users.username_for_id(updated.user_id)
+    if owner_username is None:
+        raise TokenError("owner_not_found", f"Owner of token {token_id} no longer exists")
+    return updated, owner_username
 
 
 def authenticate_local(username: str, password: str, config: dict) -> Principal:

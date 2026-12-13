@@ -5,6 +5,7 @@ from another_s3_manager.access.errors import (
     CURRENT_ACCOUNT_DENIALS,
     AccessDenied,
     AuthenticationError,
+    TokenError,
 )
 from another_s3_manager.access.oidc import (
     consume_login_transaction,
@@ -48,7 +49,10 @@ from another_s3_manager.access.service import (
     change_own_password,
     check_ban,
     complete_oidc_login,
+    create_account_token,
     delete_account,
+    list_account_tokens,
+    list_all_account_tokens,
     local_login_allowed,
     managed_by_sso,
     oidc_runtime,
@@ -67,10 +71,13 @@ from another_s3_manager.access.service import (
     require_role_name,
     require_transfer,
     require_write,
+    revoke_account_token,
     session_identity,
     session_token_is_wellformed,
     start_oidc_login,
     update_account,
+    update_account_token,
+    validate_role_grants,
 )
 from another_s3_manager.access.sessions import (
     create_access_token,
@@ -80,6 +87,7 @@ from another_s3_manager.access.sessions import (
     issue_session,
     validate_lifetime_minutes,
 )
+from another_s3_manager.access.tokens import count_active_tokens
 from another_s3_manager.access.users import (
     admin_password_is_default,
     admin_password_set_via,
@@ -95,6 +103,14 @@ def require_delete(role_name: str | None, config: dict) -> None:
 
 
 __all__ = [
+    "TokenError",
+    "count_active_tokens",
+    "create_account_token",
+    "list_account_tokens",
+    "list_all_account_tokens",
+    "revoke_account_token",
+    "update_account_token",
+    "validate_role_grants",
     "update_account",
     "delete_account",
     "change_own_password",

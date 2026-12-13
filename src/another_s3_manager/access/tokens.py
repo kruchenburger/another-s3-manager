@@ -6,6 +6,8 @@ from typing import Optional, Tuple
 
 from sqlalchemy import and_, func, or_, select, update
 
+from another_s3_manager.access.errors import TokenError
+
 # Re-exported by the api_tokens compatibility shim under its historical private name.
 from another_s3_manager.access.policies import MAX_READ_BYTES_CEILING as _MAX_READ_BYTES_CEILING  # noqa: F401
 from another_s3_manager.access.policies import read_cap_in_range
@@ -39,9 +41,9 @@ def create_token(
     """Create a new token. Returns (orm row detached from session, plaintext).
 
     Plaintext is returned ONLY here. Caller must persist it (response to client) immediately.
-    Raises ValueError if the per-user active limit is reached.
-    Raises sqlalchemy.exc.IntegrityError on duplicate ACTIVE name (caught at
-    endpoint layer -> 409). Revoked tokens don't block their name — uniqueness
+    Raises TokenError if the per-user active limit is reached.
+    Raises sqlalchemy.exc.IntegrityError on duplicate ACTIVE name (translated
+    by the application service). Revoked tokens don't block their name — uniqueness
     is a partial index over revoked_at IS NULL.
 
     Concurrency note: the COUNT-then-INSERT pair is not strictly serializable —
@@ -61,7 +63,9 @@ def create_token(
             select(func.count(ApiToken.id)).where(and_(ApiToken.user_id == user_id, ApiToken.revoked_at.is_(None)))
         ).scalar_one()
         if active >= PER_USER_TOKEN_LIMIT:
-            raise ValueError(f"Token limit reached ({PER_USER_TOKEN_LIMIT}). Revoke unused tokens first.")
+            raise TokenError(
+                "token_limit", f"Token limit reached ({PER_USER_TOKEN_LIMIT}). Revoke unused tokens first."
+            )
         plaintext, digest = generate_token()
         token = ApiToken(
             user_id=user_id,
@@ -126,12 +130,12 @@ def revoke_token(token_id: int, by_user_id: int, by_is_admin: bool) -> None:
     """Set revoked_at = now() if authorized.
 
     Authorization: token owner OR admin. Raises PermissionError otherwise.
-    Raises ValueError if token not found.
+    Raises TokenError if token not found.
     """
     with session_scope() as session:
         token = session.get(ApiToken, token_id)
         if token is None:
-            raise ValueError(f"Token {token_id} not found")
+            raise TokenError("token_not_found", f"Token {token_id} not found")
         if not by_is_admin and token.user_id != by_user_id:
             raise PermissionError("Only the token owner or an admin can revoke")
         if token.revoked_at is None:
@@ -154,29 +158,26 @@ def update_token(
 
     Returns the updated detached ApiToken instance.
     Raises:
-        ValueError("no fields to update") when all editable fields are None.
-        ValueError("max_read_bytes out of range") when not in 1..10MB.
-        ValueError("Token {id} not found") when missing.
-        ValueError("Token {id} is revoked") when token is already revoked.
+        TokenError for invalid fields, a missing token or a revoked token.
         PermissionError when actor is neither owner nor admin.
         IntegrityError when name collides with another token of the same user.
     """
     if name is None and is_read_only is None and max_read_bytes is None:
-        raise ValueError("no fields to update")
+        raise TokenError("no_fields", "no fields to update")
 
     if max_read_bytes is not None and not read_cap_in_range(max_read_bytes):
-        raise ValueError("max_read_bytes out of range")
+        raise TokenError("read_cap_out_of_range", "max_read_bytes out of range")
 
     with session_scope() as session:
         token = session.get(ApiToken, token_id)
         if token is None:
-            raise ValueError(f"Token {token_id} not found")
+            raise TokenError("token_not_found", f"Token {token_id} not found")
 
         if not by_is_admin and token.user_id != by_user_id:
             raise PermissionError("Only the token owner or an admin can update")
 
         if token.revoked_at is not None:
-            raise ValueError(f"Token {token_id} is revoked")
+            raise TokenError("token_revoked", f"Token {token_id} is revoked")
 
         if name is not None:
             token.name = name
@@ -193,7 +194,7 @@ def update_token(
         # fixed in commit d844e2a (`list_all_tokens` shared-identity expunge).
         # Likewise: do NOT access `token.user` (the relationship) outside the
         # session — only column attributes survive expunge. Use `token.user_id`
-        # and look up the User in a fresh session, like `admin_update_token` does.
+        # and look up the User in a fresh session, like `update_account_token` does.
         session.refresh(token)
         session.expunge(token)
         return token

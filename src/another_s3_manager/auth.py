@@ -54,6 +54,7 @@ _WEB_AUTH_ERRORS = {
         "MANAGED_BY_SSO": (409, lambda error: {"code": error.code, "message": error.message}, None),
         "NO_LOCAL_PASSWORD": (409, lambda error: {"code": error.code, "message": error.message}, None),
         "LAST_LOCAL_ADMIN": (409, lambda error: {"code": error.code, "message": error.message}, None),
+        "unknown_role_grants": (400, None, None),
         "self_delete": (400, None, None),
         "self_demote": (400, None, None),
         "self_disable": (400, None, None),
@@ -64,6 +65,31 @@ _WEB_AUTH_ERRORS = {
         "user_not_found": (401, "User not found", None),
     },
 }
+
+_TOKEN_ERROR_STATUS = {
+    "no_fields": 400,
+    "read_cap_out_of_range": 400,
+    "admin_required": 403,
+    "revoke_forbidden": 403,
+    "update_forbidden": 403,
+    "user_not_found": 404,
+    "token_not_found": 404,
+    "token_revoked": 404,
+    "owner_not_found": 404,
+    "name_conflict": 409,
+    "token_limit": 422,
+}
+
+
+def map_web_token_error(error: access.TokenError, *, admin: bool = False, revoke: bool = False) -> HTTPException:
+    """Preserve the distinct admin conflict and revoke details."""
+    detail = error.message
+    if admin and error.code == "name_conflict":
+        detail += " for this user"
+    if revoke and error.code == "token_not_found":
+        detail = "Token not found"
+    return HTTPException(status_code=_TOKEN_ERROR_STATUS[error.code], detail=detail)
+
 
 _WEB_OIDC_ERRORS = {
     "start": {"OIDC_DISABLED": 404, "default": 503},

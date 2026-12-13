@@ -543,6 +543,17 @@ def save_users(users_data: Dict[str, Any]) -> None:
                 session.add(user)
 
 
+def id_for_username(username: str) -> int | None:
+    """PAT management reads the id without materializing a legacy auth generation."""
+    with session_scope() as session:
+        return session.execute(select(User.id).where(User.username == username)).scalar_one_or_none()
+
+
+def username_for_id(user_id: int) -> str | None:
+    with session_scope() as session:
+        return session.execute(select(User.username).where(User.id == user_id)).scalar_one_or_none()
+
+
 def get_user_by_username(username: str) -> Optional[Dict[str, Any]]:
     """Get user by username, or None if not found.
 

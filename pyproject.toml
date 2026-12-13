@@ -199,6 +199,19 @@ forbidden_modules = [
 # Not yet forbidden: fastapi (s3_client raises HTTPException; users -> auth -> fastapi).
 
 [[tool.importlinter.contracts]]
+id = "web-uses-access-for-tokens"
+name = "Web manages tokens through Access and does not query the database directly"
+type = "forbidden"
+source_modules = ["another_s3_manager.main"]
+forbidden_modules = [
+    "another_s3_manager.api_tokens",
+    "another_s3_manager.database",
+    "another_s3_manager.models",
+    "sqlalchemy",
+]
+allow_indirect_imports = true
+
+[[tool.importlinter.contracts]]
 id = "adapters-use-storage-service"
 name = "Adapters reach the S3 client only through the Storage application service"
 type = "forbidden"
