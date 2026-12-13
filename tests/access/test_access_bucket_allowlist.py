@@ -10,12 +10,18 @@ from another_s3_manager.access.policies import bucket_is_allowed
         ({}, True),
         ({"allowed_buckets": []}, True),
         ({"allowed_buckets": None}, True),
-        ({"allowed_buckets": ["b"]}, True),
+        ({"allowed_buckets": ["data"]}, True),
+        ({"allowed_buckets": ["team-data"]}, False),
         ({"allowed_buckets": ["other"]}, False),
     ],
 )
 def test_bucket_allowlist_is_unrestricted_only_when_empty(role_config, expected):
-    assert bucket_is_allowed(role_config, "b") is expected
+    assert bucket_is_allowed(role_config, "data") is expected
+
+
+@pytest.mark.parametrize("value", ["team-data", "data", "", 0, False, 1, {}, {"data": True}, ("data",)])
+def test_non_list_allowlist_denies_access(value):
+    assert bucket_is_allowed({"allowed_buckets": value}, "data") is False
 
 
 @pytest.mark.parametrize("user", [{"is_admin": True}, {"allowed_roles": ["role"]}])

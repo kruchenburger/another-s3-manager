@@ -64,10 +64,28 @@ def test_storage_routes_answer_503_with_the_reason(app_client, reader, method, u
     assert "line 1 column 2" in detail
 
 
-def test_mcp_request_answers_503_with_the_reason(app_client, alice_with_token):
+def test_invalid_allowlist_blocks_listing_and_object_access(app_client, reader):
+    _, headers = reader
+    config.CONFIG_FILE.write_text('{"roles":[{"name":"Default","type":"default","allowed_buckets":"team-data"}]}')
+    for url in ("/api/buckets?role=Default", "/api/buckets/data/files?role=Default"):
+        response = app_client.get(url, headers=headers)
+        assert response.status_code == 503, response.text
+        detail = response.json()["detail"]
+        assert detail.startswith(REASON_PREFIX)
+        assert "Default" in detail and "allowed_buckets" in detail
+
+
+@pytest.mark.parametrize(
+    "content,reason",
+    [
+        ("{broken", "line 1 column 2"),
+        ('{"roles":[{"name":"Default","type":"default","allowed_buckets":"team-data"}]}', "allowed_buckets"),
+    ],
+)
+def test_mcp_request_answers_503_with_the_reason(app_client, alice_with_token, content, reason):
     _, plaintext = alice_with_token
     config.load_config()
-    config.CONFIG_FILE.write_text("{broken")
+    config.CONFIG_FILE.write_text(content)
 
     response = app_client.post(
         "/mcp",
@@ -82,7 +100,7 @@ def test_mcp_request_answers_503_with_the_reason(app_client, alice_with_token):
     assert response.status_code == 503, response.text
     detail = response.json()["detail"]
     assert detail.startswith(REASON_PREFIX)
-    assert "line 1 column 2" in detail
+    assert reason in detail
     assert plaintext not in response.text
 
 
