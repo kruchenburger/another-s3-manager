@@ -44,6 +44,7 @@ def test_create_user_auto_sets_default_role_when_single_allowed_role(app_client)
         password_hash="hash-irrelevant",
         is_admin=False,
         allowed_roles=["RoleA"],
+        must_change_password=False,
     )
     assert user["default_role"] == "RoleA", user
 
@@ -57,6 +58,7 @@ def test_create_user_does_not_auto_set_default_role_when_multiple_allowed_roles(
         password_hash="hash-irrelevant",
         is_admin=False,
         allowed_roles=["RoleA", "RoleB"],
+        must_change_password=False,
     )
     assert user["default_role"] is None, user
 
@@ -70,6 +72,7 @@ def test_update_user_clears_default_role_when_no_longer_in_allowed_roles(app_cli
         password_hash="hash-irrelevant",
         is_admin=False,
         allowed_roles=["RoleA"],
+        must_change_password=False,
     )
     users.update_user("shifter", default_role="RoleA")
     updated = users.update_user("shifter", allowed_roles=["RoleB", "RoleC"])
@@ -85,6 +88,7 @@ def test_update_user_accepts_explicit_default_role(app_client):
         password_hash="hash-irrelevant",
         is_admin=False,
         allowed_roles=["RoleA", "RoleB"],
+        must_change_password=False,
     )
     updated = users.update_user("picker", default_role="RoleB")
     assert updated["default_role"] == "RoleB"
@@ -104,6 +108,7 @@ def test_api_me_returns_explicit_default_role_when_in_allowed(app_client):
         password_hash=_test_password_hash(),
         is_admin=False,
         allowed_roles=["RoleA", "RoleB"],
+        must_change_password=False,
     )
     users.update_user("explicit", default_role="RoleB")
 
@@ -128,6 +133,7 @@ def test_api_me_falls_back_to_first_allowed_when_default_role_missing(app_client
         password_hash=_test_password_hash(),
         is_admin=False,
         allowed_roles=["RoleA", "RoleB"],
+        must_change_password=False,
     )
     _login_as(app_client, "implicit")
     response = app_client.get("/api/me")
@@ -145,6 +151,7 @@ def test_api_me_returns_null_default_role_when_no_allowed_roles(app_client):
         password_hash=_test_password_hash(),
         is_admin=False,
         allowed_roles=[],
+        must_change_password=False,
     )
     _login_as(app_client, "orphan")
     response = app_client.get("/api/me")
@@ -167,6 +174,7 @@ def test_put_my_default_role_sets_explicit_value(app_client):
         password_hash=_test_password_hash(),
         is_admin=False,
         allowed_roles=["RoleA", "RoleB"],
+        must_change_password=False,
     )
     _login_as(app_client, "picker_e")
 
@@ -186,6 +194,7 @@ def test_put_my_default_role_rejects_role_not_in_allowed(app_client):
         password_hash=_test_password_hash(),
         is_admin=False,
         allowed_roles=["RoleA"],
+        must_change_password=False,
     )
     _login_as(app_client, "picker_x")
 
@@ -207,6 +216,7 @@ def test_put_my_default_role_null_clears_explicit_choice(app_client):
         password_hash=_test_password_hash(),
         is_admin=False,
         allowed_roles=["RoleA", "RoleB"],
+        must_change_password=False,
     )
     users.update_user("picker_n", default_role="RoleB")
     _login_as(app_client, "picker_n")
@@ -231,6 +241,7 @@ def test_startup_migration_imports_legacy_global_default_role(app_client, monkey
         password_hash=_test_password_hash(),
         is_admin=False,
         allowed_roles=["RoleA", "RoleB"],
+        must_change_password=False,
     )
     # Force NULL (create_user auto-sets when len==1; explicitly clear here for safety).
     users.update_user("legacy", default_role=None)
@@ -261,6 +272,7 @@ def test_startup_migration_is_idempotent_and_skips_users_with_explicit_default(a
         password_hash=_test_password_hash(),
         is_admin=False,
         allowed_roles=["RoleA", "RoleB"],
+        must_change_password=False,
     )
     users.update_user("picky", default_role="RoleB")
 
@@ -343,6 +355,7 @@ def test_save_users_resets_default_role_when_role_removed(app_client):
         password_hash=_test_password_hash(),
         is_admin=False,
         allowed_roles=["RoleA", "RoleB"],
+        must_change_password=False,
     )
     users.update_user("dangler", default_role="RoleA")
 
@@ -374,6 +387,7 @@ def test_save_users_preserves_default_role_when_still_allowed(app_client):
         password_hash=_test_password_hash(),
         is_admin=False,
         allowed_roles=["RoleA", "RoleB"],
+        must_change_password=False,
     )
     users.update_user("keeper", default_role="RoleB")
 

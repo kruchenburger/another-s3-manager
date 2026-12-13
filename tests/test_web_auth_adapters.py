@@ -76,7 +76,7 @@ def test_invalid_query_with_real_valid_cookie():
     from another_s3_manager import users
     from another_s3_manager.main import get_user_for_download
 
-    users.create_user("alice", "hash")
+    users.create_user("alice", "hash", must_change_password=False)
     token = access.issue_session(
         access.principal_for(users.get_user_by_username("alice")["id"]), method="pwd", lifetime_minutes=180
     )
@@ -94,7 +94,8 @@ def test_download_retains_its_error_text():
 @pytest.mark.parametrize(
     "code,message,status,reason",
     [
-        ("banned", "Account is banned. Try again in 59 minutes.", 403, "banned"),
+        # A ban answers like a wrong password (C-06); only the metric tells them apart.
+        ("banned", "Incorrect username or password", 401, "banned"),
         ("invalid_password", "Incorrect username or password", 401, "invalid_password"),
     ],
 )
@@ -178,3 +179,60 @@ def test_login_current_account_refusal_has_wrong_password_answer(app_client, mon
     assert response.status_code == 401
     assert response.json() == {"detail": "Incorrect username or password"}
     assert counter._value.get() == before + 1
+
+
+# --- C-08: sign-in and sign-out only from ASM's own pages ---
+
+_LOGIN = {"username": "admin", "password": "admin123"}
+
+
+@pytest.fixture
+def fresh_login(app_client):
+    from tests.test_main import login
+
+    login(app_client)  # seeds the admin and clears bans/attempts
+    app_client.cookies.clear()
+    return app_client
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"Sec-Fetch-Site": "cross-site"},
+        {"Sec-Fetch-Site": "same-site"},
+        {"Sec-Fetch-Site": "cross-site", "Origin": "http://testserver"},
+        {"Sec-Fetch-Site": "cross-site", "Origin": "null"},
+        {"Origin": "https://evil.example"},
+        {"Origin": "null", "Referer": "https://evil.example/page"},
+        {"Referer": "https://evil.example/page"},
+    ],
+)
+def test_cross_site_login_and_logout_are_refused(fresh_login, headers):
+    for response in (
+        fresh_login.post("/api/login", data=_LOGIN, headers=headers),
+        fresh_login.post("/api/logout", headers=headers),
+    ):
+        assert response.status_code == 403, response.text
+        assert response.json()["detail"]["code"] == "CROSS_SITE_REQUEST"
+    assert not fresh_login.cookies
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {},
+        {"Sec-Fetch-Site": "same-origin"},
+        {"Sec-Fetch-Site": "same-origin", "Origin": "https://evil.example"},
+        {"Origin": "http://testserver"},
+        {"Origin": "https://testserver"},
+        {"Referer": "http://testserver/login"},
+        {"Origin": "https://asm.example.com"},
+        # /login sends Referrer-Policy: no-referrer, so a browser posts Origin: null from it.
+        {"Origin": "null"},
+        {"Sec-Fetch-Site": "same-origin", "Origin": "null"},
+    ],
+)
+def test_same_origin_login_and_logout_pass(fresh_login, monkeypatch, headers):
+    monkeypatch.setenv("PUBLIC_URL", "https://asm.example.com/files")
+    assert fresh_login.post("/api/login", data=_LOGIN, headers=headers).status_code == 200
+    assert fresh_login.post("/api/logout", headers=headers).status_code == 200

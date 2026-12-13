@@ -594,14 +594,16 @@ def test_reused_user_id_cancels_job(storage, monkeypatch, replacement_name):
     from another_s3_manager import users
 
     s3, _ = storage
-    owner = users.create_user("owner", "unused", allowed_roles=["Default"])
+    owner = users.create_user("owner", "unused", allowed_roles=["Default"], must_change_password=False)
     s3.put_object(Bucket="move-bucket", Key="source/file", Body=b"abc")
     original = moves.copy_entry
 
     def replace_owner(*args):
         etag = original(*args)
         users.delete_user("owner")
-        replacement = users.create_user(replacement_name, "unused", allowed_roles=["Default"])
+        replacement = users.create_user(
+            replacement_name, "unused", allowed_roles=["Default"], must_change_password=False
+        )
         assert replacement["id"] == owner["id"]
         assert replacement["created_at"] != owner["created_at"]
         return etag
@@ -889,7 +891,7 @@ def test_storage_target_change_before_delete(storage, monkeypatch, changed_role)
 def test_destructive_role_denial_precedes_role_existence(storage):
     from another_s3_manager import users
 
-    user = users.create_user("no-grant", "password123", allowed_roles=[])
+    user = users.create_user("no-grant", "password123", allowed_roles=[], must_change_password=False)
     with pytest.raises(MoveError) as caught:
         moves.require_access(user, "missing", "move-bucket", deleting=True)
     assert caught.value.code == "ACCESS_DENIED"

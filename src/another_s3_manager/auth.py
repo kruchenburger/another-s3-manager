@@ -2,8 +2,10 @@
 
 import hashlib
 import logging
+import os
 import secrets
 from typing import Any, Dict, Literal
+from urllib.parse import urlsplit
 
 from fastapi import Depends, HTTPException, Request, status
 
@@ -42,7 +44,8 @@ _WEB_AUTH_ERRORS = {
     },
     "login": {
         "LOCAL_LOGIN_DISABLED": (403, lambda error: {"code": error.code, "message": error.message}, "invalid_password"),
-        "banned": (403, None, "banned"),
+        # Same answer as a wrong password (C-06); the metric still tells bans apart.
+        "banned": (401, None, "banned"),
         "invalid_password": (401, None, "invalid_password"),
     },
     "download": {"refused": (401, "Authentication required", None)},
@@ -99,6 +102,11 @@ for _door in ("cookie", "login", "account"):
         }
     )
 _WEB_AUTH_ERRORS["cookie"]["incorrect_current_password"] = (401, "Current password is incorrect", None)
+_WEB_AUTH_ERRORS["cookie"][access.PASSWORD_CHANGE_REQUIRED] = (
+    403,
+    lambda error: {"code": error.code, "message": error.message},
+    None,
+)
 
 
 def map_web_auth_error(
@@ -231,16 +239,35 @@ def has_valid_session(request: Request) -> bool:
     return access.session_token_is_wellformed(session_cookie(request) or "")
 
 
+# The only web doors open to a session whose password an admin set (must_change_password):
+# read the own profile and change the password. Logout needs no session. Paths are
+# internal (BasePathMiddleware already stripped the base).
+_PASSWORD_CHANGE_DOORS = frozenset({("GET", "/api/me"), ("PUT", "/api/me/password")})
+
+
+def require_password_current(request: Request, user: Dict[str, Any]) -> None:
+    """Apply Access's must_change_password rule to every web door but the ones above (C-07)."""
+    try:
+        access.require_password_current(user)
+    except access.AuthenticationError as error:
+        if (request.method, request.url.path) in _PASSWORD_CHANGE_DOORS:
+            return
+        status_code, detail, _ = map_web_auth_error("cookie", error)
+        raise HTTPException(status_code=status_code, detail=detail) from None
+
+
 def get_current_user(request: Request) -> Dict[str, Any]:
     token = session_cookie(request)
     if not token:
         status_code, detail, _ = map_web_auth_error("cookie")
         raise HTTPException(status_code=status_code, detail=detail)
     try:
-        return access.authenticate_session(token).to_user_dict()
+        user = access.authenticate_session(token).to_user_dict()
     except access.AuthenticationError as error:
         status_code, detail, _ = map_web_auth_error("cookie", error)
         raise HTTPException(status_code=status_code, detail=detail) from None
+    require_password_current(request, user)
+    return user
 
 
 def verify_csrf_token(request: Request, current_user: Dict[str, Any] = Depends(get_current_user)) -> bool:
@@ -257,6 +284,61 @@ def verify_csrf_token(request: Request, current_user: Dict[str, Any] = Depends(g
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid CSRF token")
 
     return True
+
+
+_SAME_ORIGIN_FETCH_SITES = frozenset({"same-origin", "none"})
+
+
+def _origin_of(url: str) -> str | None:
+    parts = urlsplit(url)
+    if not parts.scheme or not parts.netloc:
+        return None
+    return f"{parts.scheme.lower()}://{parts.netloc.lower()}"
+
+
+def _request_is_same_origin(request: Request) -> bool:
+    """Whether a cookie-setting or cookie-clearing POST comes from ASM's own pages.
+
+    1. `Sec-Fetch-Site` (sent by every current browser, not settable by page script)
+       decides alone when present: only `same-origin` or `none` (typed or bookmarked)
+       pass; `same-site` and `cross-site` are refused.
+    2. Without it, `Origin` (else `Referer`) must name this host (the `Host` header,
+       either scheme, so TLS terminated at a proxy still matches) or the origin of
+       `PUBLIC_URL` (for proxies that rewrite `Host`). `Origin: null` carries no
+       origin and counts as absent: browsers send it for every POST from a page with
+       `Referrer-Policy: no-referrer`, which ASM sets on /login itself.
+    3. With none of these headers the request is not a browser form post (curl,
+       scripts, proxies that strip all three, or a browser too old for
+       `Sec-Fetch-Site`) and passes; the session cookie itself is `SameSite=Strict`.
+    The base path plays no part: an origin carries no path.
+    """
+    fetch_site = request.headers.get("sec-fetch-site")
+    if fetch_site is not None:
+        return fetch_site.strip().lower() in _SAME_ORIGIN_FETCH_SITES
+    claimed = (request.headers.get("origin") or "").strip()
+    if not claimed or claimed.lower() == "null":
+        referer = request.headers.get("referer")
+        if referer is None:
+            return True
+        claimed = referer
+    claimed = _origin_of(claimed)
+    if claimed is None:
+        return False
+    host = request.headers.get("host", "").lower()
+    allowed = {f"http://{host}", f"https://{host}"} if host else set()
+    public = _origin_of(os.environ.get("PUBLIC_URL", "").strip())
+    if public:
+        allowed.add(public)
+    return claimed in allowed
+
+
+def require_same_origin(request: Request) -> None:
+    """Refuse cross-site sign-in and sign-out (login CSRF, logout CSRF; C-08)."""
+    if not _request_is_same_origin(request):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "CROSS_SITE_REQUEST", "message": "Cross-site sign-in requests are refused"},
+        )
 
 
 def get_current_admin_user(current_user: Dict[str, Any] = Depends(get_current_user)) -> Dict[str, Any]:

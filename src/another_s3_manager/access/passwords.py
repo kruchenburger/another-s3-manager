@@ -50,6 +50,21 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
             return False
 
 
+_dummy_hash: str | None = None
+
+
+def verify_dummy_password(plain_password: str) -> None:
+    """Spend the same hashing work as a real check when there is no hash to check.
+
+    The sign-in door refuses unknown, banned and ineligible accounts without a stored
+    hash to verify; answering faster there would reveal which usernames exist.
+    """
+    global _dummy_hash
+    if _dummy_hash is None:
+        _dummy_hash = hash_password("not-a-real-password")
+    verify_password(plain_password, _dummy_hash)
+
+
 def hash_password(password: str) -> str:
     """Hash a password."""
     password_bytes = password.encode("utf-8")

@@ -1,28 +1,25 @@
-import { useQuery } from "@tanstack/react-query";
-import { getConfig } from "@/features/admin/api/adminApi";
-import { adminConfigQueryKey } from "@/features/admin/hooks/useAdminConfig";
+import { useMe } from "@/features/auth/hooks/useMe";
 import type { PasswordPolicy } from "@/types/api";
 
 /**
- * Read the password policy from the cached /api/config response.
+ * Read the password policy from the cached /api/me response.
  *
- * Uses the same query key as useAdminConfig so the cache is shared — a
- * non-admin viewing /v2/change-password reuses the existing query if an
- * admin already loaded /v2/admin/settings, and vice versa. The endpoint
- * is gated on get_current_user (not get_current_admin_user), so any
- * authenticated user can fetch it.
+ * /api/me is the one endpoint a session that must change its password may
+ * read (the server refuses /api/config with PASSWORD_CHANGE_REQUIRED until the
+ * password is changed), so the change-password page and the admin forms all
+ * take the policy from there. Shares the me query: no extra request.
  */
-export function usePasswordPolicy() {
-  return useQuery({
-    queryKey: adminConfigQueryKey,
-    queryFn: getConfig,
-    refetchOnWindowFocus: false,
-    select: (config): PasswordPolicy => ({
-      password_min_length: config.password_min_length,
-      password_min_uppercase: config.password_min_uppercase,
-      password_min_lowercase: config.password_min_lowercase,
-      password_min_digits: config.password_min_digits,
-      password_min_special: config.password_min_special,
-    }),
-  });
+export function usePasswordPolicy(): {
+  data: PasswordPolicy | undefined;
+  isLoading: boolean;
+  isError: boolean;
+  isSuccess: boolean;
+} {
+  const me = useMe();
+  return {
+    data: me.data?.password_policy,
+    isLoading: me.isLoading,
+    isError: me.isError || (me.isSuccess && !me.data?.password_policy),
+    isSuccess: me.isSuccess && Boolean(me.data?.password_policy),
+  };
 }

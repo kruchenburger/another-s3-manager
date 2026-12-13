@@ -307,3 +307,17 @@ async def test_current_account_denials_keep_per_tool_auth_mapping(monkeypatch, c
     with pytest.raises(McpError) as error:
         await authenticate_mcp_request(_FakeRequest({"authorization": "Bearer as3m_x"}))
     assert (error.value.code, error.value.message) == ("INVALID_TOKEN", "Invalid or revoked token")
+
+
+@pytest.mark.asyncio
+async def test_pending_password_account_token_maps_to_password_change_required():
+    """C-07 adapter mapping: Access refuses the token, MCP answers its own code."""
+    with session_scope() as session:
+        user = User(username="pending_mcp", password_hash="x", is_admin=False, must_change_password=True)
+        session.add(user)
+        session.flush()
+        user_id = user.id
+    _, plaintext = svc.create_token(user_id, "t", False, 1024)
+    with pytest.raises(McpError) as error:
+        await authenticate_mcp_request(_FakeRequest({"authorization": "Bearer " + plaintext}))
+    assert error.value.code == "PASSWORD_CHANGE_REQUIRED"

@@ -219,6 +219,12 @@ _MCP_ACCESS_ERRORS = {
         "invalid_token": ("INVALID_TOKEN", "Invalid or revoked token", "invalid_token"),
         "orphan_token": ("INVALID_TOKEN", "Token's user no longer exists", "invalid_token"),
         "user_not_found": ("INVALID_TOKEN", "Invalid or revoked token", "invalid_token"),
+        # An admin set the password and the owner has not changed it yet: tokens wait (C-07).
+        access_service.PASSWORD_CHANGE_REQUIRED: (
+            "PASSWORD_CHANGE_REQUIRED",
+            "Change the account password in the web UI before using MCP tokens",
+            "invalid_token",
+        ),
     },
 }
 for _code in access_service.CURRENT_ACCOUNT_DENIALS:

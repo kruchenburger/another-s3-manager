@@ -20,7 +20,7 @@ def test_bearer_denial(header, code, message):
 
 
 def test_bearer_hash_lookup_touch_and_raw_admin_grants():
-    user = users.create_user("alice", "hash", is_admin=True, allowed_roles=["raw"])
+    user = users.create_user("alice", "hash", is_admin=True, allowed_roles=["raw"], must_change_password=False)
     token, plaintext = api_tokens.create_token(user["id"], "token", False, 100)
     config = {"roles": [{"name": "configured"}]}
     result = access.authenticate_bearer("Bearer " + plaintext, lambda: config)
@@ -55,7 +55,7 @@ def _unexpected_config():
 
 
 def test_revoked_token_does_not_load_config():
-    user = users.create_user("alice", "hash")
+    user = users.create_user("alice", "hash", must_change_password=False)
     token, plaintext = api_tokens.create_token(user["id"], "revoked", False, 100)
     api_tokens.revoke_token(token.id, user["id"], False)
     with pytest.raises(access.AuthenticationError) as error:
@@ -66,7 +66,7 @@ def test_revoked_token_does_not_load_config():
 def test_role_projection_failure_does_not_touch(monkeypatch):
     from another_s3_manager.access import tokens
 
-    user = users.create_user("alice", "hash", is_admin=True)
+    user = users.create_user("alice", "hash", is_admin=True, must_change_password=False)
     _, plaintext = api_tokens.create_token(user["id"], "broken-roles", False, 100)
     touched = []
     monkeypatch.setattr(tokens, "touch_last_used", touched.append)
@@ -76,7 +76,7 @@ def test_role_projection_failure_does_not_touch(monkeypatch):
 
 
 def test_bearer_returns_projected_roles():
-    user = users.create_user("alice", "hash", is_admin=True, allowed_roles=["raw"])
+    user = users.create_user("alice", "hash", is_admin=True, allowed_roles=["raw"], must_change_password=False)
     _, plaintext = api_tokens.create_token(user["id"], "roles", False, 100)
     result = access.authenticate_bearer("Bearer " + plaintext, lambda: {"roles": [{"name": "configured"}]})
     assert result.projected_roles == ["configured"]
@@ -84,8 +84,8 @@ def test_bearer_returns_projected_roles():
 
 
 def test_disable_reenable_preserves_pat_but_not_session():
-    admin = users.create_user("admin", "hash", is_admin=True)
-    owner = users.create_user("alice", "hash")
+    admin = users.create_user("admin", "hash", is_admin=True, must_change_password=False)
+    owner = users.create_user("alice", "hash", must_change_password=False)
     _, plaintext = api_tokens.create_token(owner["id"], "active", False, 100)
     cookie = access.issue_session(access.Principal(owner), method="pwd", lifetime_minutes=180)
     access.update_account(admin, "alice", {"is_disabled": True})
@@ -107,7 +107,7 @@ def test_pat_delete_recreate_between_lookup_and_principal_never_rebinds(monkeypa
     from another_s3_manager.database import session_scope
     from another_s3_manager.models import User
 
-    owner = users.create_user("alice", "hash")
+    owner = users.create_user("alice", "hash", must_change_password=False)
     _, plaintext = api_tokens.create_token(owner["id"], "active", False, 100)
     reached, replaced = Barrier(2), Barrier(2)
     original = tokens.find_active_token_with_owner

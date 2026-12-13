@@ -91,7 +91,7 @@ def test_auth_banned_login_metric_and_active_bans_gauge(app_client):
 
     # 4th attempt hits the banned branch — even with the correct password
     resp = app_client.post("/api/login", data={"username": "metrics_bob", "password": "Sup3rSecret1"})
-    assert resp.status_code == 403
+    assert resp.status_code == 401  # answers like a wrong password (C-06)
 
     assert _sample("as3m_auth_logins_total", {"method": "local", "result": "banned"}) == banned_before + 1
 

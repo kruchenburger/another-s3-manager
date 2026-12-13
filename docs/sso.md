@@ -227,8 +227,10 @@ Deprovisioning has limits:
   Lower that limit if links must die with the account.
 - MCP tokens of `initial`-mode accounts have no SSO freshness bound: removing the
   user in the IdP never reaches them. Disable the ASM account as well.
-- `POST /api/login` and `POST /api/logout` accept cross-site form posts (login
-  CSRF, forced logout).
+- `POST /api/login` and `POST /api/logout` refuse cross-site requests (403
+  `CROSS_SITE_REQUEST`; see README "Authentication" for the rule). A client that
+  sends none of `Sec-Fetch-Site`, `Origin` and `Referer` (curl, scripts) is not a
+  browser form post and is accepted.
 
 With Secure cookies (`COOKIE_SECURE=true`, the default, required for HTTPS) the
 session cookie is `__Host-access_token` and the login transaction cookies also

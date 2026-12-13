@@ -17,7 +17,7 @@ def reader(app_client):
     from another_s3_manager import users
     from tests.test_web_user_lifecycle import authenticate
 
-    user = users.create_user("reader", "hash", allowed_roles=["Default"])
+    user = users.create_user("reader", "hash", allowed_roles=["Default"], must_change_password=False)
     headers = authenticate(app_client, user)
     config.load_config()
     yield user, headers

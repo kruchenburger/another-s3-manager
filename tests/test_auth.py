@@ -447,7 +447,7 @@ def test_check_ban_true(tmp_path):
     auth = reload_auth()
     users = reload_users()
     # User must exist for the ban FK to be honored
-    users.create_user(username="user", password_hash="h")
+    users.create_user(username="user", password_hash="h", must_change_password=False)
     bans = {"user": {"banned_until": time.time() + 3600}}
     users.save_bans(bans)
     assert auth.check_ban("user") is True
@@ -465,7 +465,7 @@ def test_record_login_attempt_ban(tmp_path):
     users = reload_users()
     users.save_bans({})
     # User must exist for the ban FK to be honored
-    users.create_user(username="user", password_hash="h")
+    users.create_user(username="user", password_hash="h", must_change_password=False)
 
     for _ in range(auth.MAX_LOGIN_ATTEMPTS):
         auth.record_login_attempt("user", success=False)
@@ -483,7 +483,7 @@ def test_record_login_attempt_admin_is_never_banned(tmp_path):
     auth = reload_auth()
     users = reload_users()
     users.save_bans({})
-    users.create_user(username="root", password_hash="h", is_admin=True)
+    users.create_user(username="root", password_hash="h", is_admin=True, must_change_password=False)
 
     # Hammer the admin account with way more than the threshold.
     for _ in range(auth.MAX_LOGIN_ATTEMPTS * 3):
@@ -499,7 +499,7 @@ def test_record_login_attempt_non_admin_still_banned_with_admin_exemption(tmp_pa
     auth = reload_auth()
     users = reload_users()
     users.save_bans({})
-    users.create_user(username="alice", password_hash="h", is_admin=False)
+    users.create_user(username="alice", password_hash="h", is_admin=False, must_change_password=False)
 
     for _ in range(auth.MAX_LOGIN_ATTEMPTS):
         auth.record_login_attempt("alice", success=False)
@@ -643,7 +643,7 @@ def test_record_login_attempt_logs(caplog):
     users = reload_users()
     users.save_bans({})
     # User must exist for the ban FK to be honored
-    users.create_user(username="noisy", password_hash="h")
+    users.create_user(username="noisy", password_hash="h", must_change_password=False)
 
     with caplog.at_level("WARNING", logger="another_s3_manager.auth"):
         for _ in range(auth.MAX_LOGIN_ATTEMPTS):
@@ -757,7 +757,7 @@ def test_get_current_user_never_calls_load_users(monkeypatch):
     # Seed several users so a regression back to load_users() would have
     # real O(N) rows to scan, not an empty/trivial table.
     for name in ("alice", "bob", "carol", "dave"):
-        users_module.create_user(username=name, password_hash="x")
+        users_module.create_user(username=name, password_hash="x", must_change_password=False)
 
     def _boom():
         raise AssertionError("get_current_user must not call load_users()")
