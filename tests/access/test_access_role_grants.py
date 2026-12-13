@@ -16,3 +16,22 @@ def test_validation_accepts_clear_and_preserves_known_grants():
     roles = ["Team", "team", "Team"]
     access.validate_role_grants(roles, {"roles": [{"name": "team"}, {"name": "Team"}]})
     assert roles == ["Team", "team", "Team"]
+
+
+def test_prune_locks_before_counting_grants(monkeypatch):
+    from another_s3_manager.access import users
+
+    users.create_user("member", "hash", allowed_roles=["Team"])
+    begin = users.begin_write
+    locked = []
+
+    def begin_before_read(session):
+        assert not session.in_transaction()
+        begin(session)
+        locked.append(session)
+
+    monkeypatch.setattr(users, "begin_write", begin_before_read)
+    with access.role_grants_lock:
+        assert access.prune_role_grants({"Team"}) == {"Team": 1}
+    assert len(locked) == 1
+    assert users.count_grants_by_role() == {}

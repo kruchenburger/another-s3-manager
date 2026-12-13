@@ -116,31 +116,22 @@ def require_write(token_is_read_only: bool, tool_name: str, config: dict) -> Non
 
 
 def check_ban(username: str) -> bool:
-    """Check if user is banned."""
-    # Import here to avoid circular dependency
-    from another_s3_manager.access.users import load_bans, save_bans
-
-    bans = load_bans()
-    if username in bans:
-        ban_data = bans[username]
-        banned_until = ban_data.get("banned_until", 0)
-        if time.time() < banned_until:
-            return True
-        else:
-            # Ban expired, remove it
-            del bans[username]
-            save_bans(bans)
-    return False
+    """Use the expiry decision made by the snapshot reader."""
+    return username in users.load_bans()
 
 
-def _login_window(username: str) -> Dict[str, Any]:
-    """The username's attempt window, marked most recently used; evicts the oldest beyond the bound."""
+def _record_login_window(username: str, success: bool) -> tuple[float, int]:
+    """Update the bounded LRU and return a snapshot for the caller's database work."""
     with _login_attempts_lock:
-        window = _login_attempts.pop(username, None) or {"attempts": [], "failed_count": 0}
-        _login_attempts[username] = window
+        now = time.time()
+        window = _login_attempts.pop(username, None)
+        attempts = [] if success or window is None else [t for t in window["attempts"] if now - t < 3600]
+        if not success:
+            attempts.append(now)
+        _login_attempts[username] = {"attempts": attempts, "failed_count": len(attempts)}
         while len(_login_attempts) > MAX_TRACKED_LOGIN_USERNAMES:
             _login_attempts.popitem(last=False)
-        return window
+        return now, len(attempts)
 
 
 def record_login_attempt(username: str, success: bool) -> None:
@@ -152,62 +143,23 @@ def record_login_attempt(username: str, success: bool) -> None:
     from the deployment layer (Cloudflare Access / WAF / strong password / 2FA),
     not from auto-ban.
     """
-    # Import here to avoid circular dependency
-    from datetime import datetime
+    current_time, failed_count = _record_login_window(username, success)
+    if failed_count < MAX_LOGIN_ATTEMPTS:
+        return
 
-    from another_s3_manager.access.users import count_users, get_user_by_username, load_bans, load_users, save_bans
+    # Only the empty-install fallback needs a preliminary lookup. The writer
+    # decides whether the current account is exempt inside its transaction.
+    if users.get_user_by_username(username) is None and users.count_users() == 0:
+        users.load_users()
+    banned_until = current_time + BAN_DURATION_MINUTES * 60
+    result = users.ban_user(username, banned_until, current_time, "Too many failed login attempts")
+    if result == "admin":
+        logger.warning("%d failed login attempts for admin '%s' (not banning)", failed_count, username)
+    elif result == "banned":
+        from another_s3_manager.metrics import auth_bans_total
 
-    user_attempts = _login_window(username)
-    current_time = time.time()
-
-    # Remove attempts older than 1 hour
-    user_attempts["attempts"] = [
-        attempt_time for attempt_time in user_attempts["attempts"] if current_time - attempt_time < 3600
-    ]
-
-    if success:
-        # Reset on successful login
-        user_attempts["failed_count"] = 0
-        user_attempts["attempts"] = []
-    else:
-        # Record failed attempt
-        user_attempts["attempts"].append(current_time)
-        user_attempts["failed_count"] = len(user_attempts["attempts"])
-
-        # Ban if too many failures — but never ban an admin (DoS-on-admin protection).
-        if user_attempts["failed_count"] >= MAX_LOGIN_ATTEMPTS:
-            # Targeted lookup — this only needs to know whether the ONE username
-            # being banned belongs to an admin, not every user in the system.
-            # Falls back to load_users() only in the genuinely empty-table case
-            # (mirrors login()'s identical fallback): load_users() lazily seeds
-            # the default admin, and without this a fresh deployment's very
-            # first failed "admin" login would incorrectly get banned instead
-            # of hitting the admin exemption below.
-            user_record = get_user_by_username(username)
-            if user_record is None and count_users() == 0:
-                load_users()
-                user_record = get_user_by_username(username)
-            if user_record and user_record.get("is_admin"):
-                # Admin — log the burst but don't ban.
-                logger.warning(
-                    "%d failed login attempts for admin '%s' (not banning)",
-                    user_attempts["failed_count"],
-                    username,
-                )
-                return
-
-            bans = load_bans()
-            banned_until = current_time + (BAN_DURATION_MINUTES * 60)
-            bans[username] = {
-                "banned_until": banned_until,
-                "banned_at": current_time,
-                "reason": "Too many failed login attempts",
-            }
-            save_bans(bans)
-            from another_s3_manager.metrics import auth_bans_total
-
-            auth_bans_total.inc()
-            logger.warning("User %s banned until %s", username, datetime.fromtimestamp(banned_until))
+        auth_bans_total.inc()
+        logger.warning("User %s banned until %s", username, datetime.fromtimestamp(banned_until))
 
 
 def authenticate_session(token: str, *, require_subject: bool = False) -> Principal:

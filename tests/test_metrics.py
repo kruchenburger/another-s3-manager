@@ -99,36 +99,41 @@ def test_auth_banned_login_metric_and_active_bans_gauge(app_client):
     assert "as3m_auth_bans_active 1.0" in body  # fresh per-test DB → exactly one active ban
 
 
-def test_ban_increments_the_counter(monkeypatch):
+def test_ban_increments_the_counter():
     import another_s3_manager.access.users as users
     import another_s3_manager.auth as auth
 
     before = _sample("as3m_auth_bans_total", {})
-
-    saved: dict = {}
-    monkeypatch.setattr(users, "load_bans", lambda: {})
-    monkeypatch.setattr(users, "save_bans", lambda bans: saved.update(bans))
 
     _seed_user("victim", "pw12345678")  # non-admin, so the ban path is reachable
     for _ in range(3):
         auth.record_login_attempt("victim", success=False)
 
+    saved = users.load_bans()
     assert "victim" in saved
     assert _sample("as3m_auth_bans_total", {}) == before + 1
 
 
-def test_admin_is_never_banned_and_never_counted(monkeypatch):
+def test_missing_user_does_not_increment_the_ban_counter():
+    from another_s3_manager import access
+
+    before = _sample("as3m_auth_bans_total", {})
+    for _ in range(3):
+        access.record_login_attempt("missing", success=False)
+    assert _sample("as3m_auth_bans_total", {}) == before
+
+
+def test_admin_is_never_banned_and_never_counted():
     """Admins are exempt by design (DoS protection on the predictable name)."""
     import another_s3_manager.access.users as users
     import another_s3_manager.auth as auth
 
     before = _sample("as3m_auth_bans_total", {})
-    monkeypatch.setattr(users, "load_bans", lambda: {})
-    monkeypatch.setattr(users, "save_bans", lambda bans: None)
 
     for _ in range(5):
         auth.record_login_attempt("admin", success=False)
 
+    assert users.load_bans() == {}
     assert _sample("as3m_auth_bans_total", {}) == before
 
 

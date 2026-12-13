@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Concurrent token requests now respect the ten-token limit. Role pruning and
+  first-time admin creation also take the database writer lock.
+- Concurrent sign-in failures count toward the same user's ban. Banning or
+  unbanning one user preserves other active bans, and a user promoted to admin
+  before the ban is written stays exempt.
+- OIDC callbacks reject transactions that expire while waiting for the writer lock.
+
 ## [1.4.2] - 2026-12-13
 
 ### Fixed

@@ -92,6 +92,32 @@ def test_expired_transaction_cannot_consume():
     assert not access.consume_login_transaction("state", now - timedelta(seconds=1), now=now)
 
 
+def test_expiry_is_checked_again_after_acquiring_writer_lock(monkeypatch):
+    from another_s3_manager.access import users
+    from another_s3_manager.access.oidc import transactions
+
+    current = datetime(2030, 1, 1, tzinfo=UTC)
+    deadline = current + timedelta(seconds=1)
+    begin = users.begin_write
+
+    class Clock:
+        @staticmethod
+        def now(tz):
+            return current.astimezone(tz)
+
+    def acquire_at_deadline(session):
+        nonlocal current
+        begin(session)
+        current = deadline
+
+    monkeypatch.setattr(transactions, "datetime", Clock)
+    monkeypatch.setattr(users, "begin_write", acquire_at_deadline)
+    assert not access.consume_login_transaction("waiting", deadline)
+    assert current == deadline
+    with session_scope() as session:
+        assert session.scalar(select(func.count()).select_from(OidcLoginTransaction)) == 0
+
+
 def test_row_left_unconsumed_by_an_older_start_is_consumed_once():
     import hashlib
 

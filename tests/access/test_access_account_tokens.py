@@ -1,8 +1,11 @@
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+
 import pytest
 
 from another_s3_manager import access
 from another_s3_manager.database import session_scope
-from another_s3_manager.models import User
+from another_s3_manager.models import ApiToken, User
 
 
 @pytest.fixture
@@ -20,6 +23,62 @@ def actors():
 
 def issue(actor, name="agent", **kwargs):
     return access.create_account_token(actor, name=name, is_read_only=True, max_read_bytes=100, **kwargs)
+
+
+def test_two_issuers_compete_for_one_remaining_slot(actors, mocker):
+    from another_s3_manager.access import users
+
+    owner, _ = actors
+    for i in range(9):
+        issue(owner, f"existing-{i}")
+    start = Barrier(2)
+    lock = mocker.spy(users, "begin_write")
+
+    def create(name):
+        start.wait(timeout=10)
+        try:
+            issue(owner, name)
+        except access.TokenError as error:
+            return error.code
+        return "issued"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(create, ["first", "second"], timeout=15))
+    assert sorted(results) == ["issued", "token_limit"]
+    assert lock.call_count == 2
+    assert access.list_account_tokens(owner)[1] == 10
+
+
+def test_concurrent_revoke_and_update_have_one_serial_outcome(actors, mocker):
+    from another_s3_manager.access import users
+
+    owner, _ = actors
+    token, _ = issue(owner)
+    start = Barrier(2)
+    lock = mocker.spy(users, "begin_write")
+
+    def revoke():
+        start.wait(timeout=10)
+        access.revoke_account_token(owner, token.id)
+
+    def update():
+        start.wait(timeout=10)
+        try:
+            access.update_account_token(owner, token.id, name="new", is_read_only=False, max_read_bytes=200)
+        except access.TokenError as error:
+            assert error.code == "token_revoked"
+            return "agent", True, 100
+        return "new", False, 200
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        revoked, updated = pool.submit(revoke), pool.submit(update)
+        revoked.result(timeout=15)
+        expected = updated.result(timeout=15)
+    assert lock.call_count == 2
+    with session_scope() as session:
+        row = session.get(ApiToken, token.id)
+        assert row.revoked_at is not None
+        assert (row.name, row.is_read_only, row.max_read_bytes) == expected
 
 
 def test_lookup_uses_username_and_does_not_change_legacy_generations(actors):

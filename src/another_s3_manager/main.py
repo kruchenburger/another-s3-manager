@@ -123,7 +123,6 @@ from another_s3_manager.users import (
     get_user_by_username,
     get_users_for_admin,
     load_bans,
-    save_bans,
     sync_admin_password_from_env,
 )
 from another_s3_manager.utils import (
@@ -1775,14 +1774,9 @@ async def unban_user(
     csrf_verified: bool = Depends(verify_csrf_token),
 ):
     """Unban a user (admin only)"""
-    bans = load_bans()
-    if username in bans:
-        del bans[username]
-        save_bans(bans)
-        # Login attempts are managed in auth module, no need to reset here
-        return {"message": f"User {username} unbanned successfully"}
-    else:
+    if not await run_in_threadpool(access_service.unban_user, username):
         raise HTTPException(status_code=404, detail="User is not banned")
+    return {"message": f"User {username} unbanned successfully"}
 
 
 @app.get("/api/config")

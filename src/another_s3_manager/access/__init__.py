@@ -91,9 +91,11 @@ from another_s3_manager.access.tokens import count_active_tokens
 from another_s3_manager.access.users import (
     admin_password_is_default,
     admin_password_set_via,
+    ban_user,
     prune_role_grants,
     reset_admin_password,
     role_grants_lock,
+    unban_user,
 )
 
 
@@ -147,6 +149,8 @@ __all__ = [
     "principal_for",
     "session_token_is_wellformed",
     "check_ban",
+    "ban_user",
+    "unban_user",
     "record_login_attempt",
 ]
 
