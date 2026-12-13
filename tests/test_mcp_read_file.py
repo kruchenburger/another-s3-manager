@@ -388,3 +388,46 @@ async def test_custom_mcp_text_extensions(alice_user, tool_registry, monkeypatch
 
     assert result["detection"] == "extension"
     assert result["content"] == content.decode("utf-8")
+
+
+# ---------------------------------------------------------------------------
+# C-04 / H02: the read cap holds when the object changes between HEAD and GET
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_read_cap_holds_when_object_grows_between_head_and_get(alice_user, tool_registry, moto_s3, monkeypatch):
+    """A concurrent writer replaces a 5-byte object with 2 MiB after the HEAD: FILE_TOO_LARGE, not 2 MiB."""
+    from another_s3_manager import s3_client
+
+    uid, _ = alice_user
+    _, capped = svc.create_token(uid, "capped", is_read_only=True, max_read_bytes=1024)
+    moto_s3.create_bucket(Bucket="race-bucket")
+    moto_s3.put_object(Bucket="race-bucket", Key="notes.txt", Body=b"small")
+    s3_client.clear_s3_clients_cache()
+    original_head = s3_client.head_object_for_role
+
+    def head_then_concurrent_write(*args, **kwargs):
+        size = original_head(*args, **kwargs)
+        moto_s3.put_object(Bucket="race-bucket", Key="notes.txt", Body=b"A" * (2 * 1024 * 1024))
+        return size
+
+    monkeypatch.setattr(s3_client, "head_object_for_role", head_then_concurrent_write)
+    with pytest.raises(McpError) as exc_info:
+        await _call(
+            tool_registry, "read_file", _fake_request(capped), role="Default", bucket="race-bucket", path="notes.txt"
+        )
+    assert exc_info.value.code == "FILE_TOO_LARGE"
+    assert exc_info.value.details["max_read_bytes"] == 1024
+    assert exc_info.value.details["size"] > 1024
+    assert "presigned_url" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_read_file_passes_its_cap_to_the_storage_read(alice_user, tool_registry):
+    """Thin adapter check: the tool hands the effective cap to the Storage read."""
+    _, plaintext = alice_user
+    mock_read = MagicMock(return_value=b"{}")
+    with _patch_head(2), patch("another_s3_manager.s3_client.read_object_for_role", mock_read):
+        await _call(tool_registry, "read_file", _fake_request(plaintext), role="Default", bucket="b", path="a.json")
+    assert mock_read.call_args.kwargs["max_bytes"] == 10_485_760

@@ -1982,9 +1982,41 @@ def get_object_metadata_for_role(role: str, bucket: str, path: str, user_dict: D
     return execute_with_s3_retry(validated_role, "head", do_head)
 
 
-def read_object_for_role(role: str, bucket: str, path: str, user_dict: Dict[str, Any]) -> bytes:
+def _read_at_most(body: Any, limit: int) -> bytes:
+    """Read at most ``limit`` bytes from a streaming body, then close it (never the whole stream)."""
+    try:
+        return body.read(limit)
+    finally:
+        close = getattr(body, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:  # noqa: BLE001 - closing is best effort; the bytes are already read
+                pass
+
+
+def _reported_object_size(response: Dict[str, Any]) -> Optional[int]:
+    """The full object size from a ranged GET's ``ContentRange`` ("bytes 0-9/1234"), if reported."""
+    content_range = response.get("ContentRange")
+    if isinstance(content_range, str) and "/" in content_range:
+        total = content_range.rsplit("/", 1)[1].strip()
+        if total.isdigit():
+            return int(total)
+    return None
+
+
+def read_object_for_role(
+    role: str, bucket: str, path: str, user_dict: Dict[str, Any], *, max_bytes: Optional[int] = None
+) -> bytes:
     """
-    Download and return the full body of an object in `bucket` at `path`.
+    Download and return the body of an object in `bucket` at `path`.
+
+    With ``max_bytes`` (the MCP read cap) the read is bounded whatever the object became
+    since any earlier HEAD: the GET asks for ``Range: bytes=0-<max_bytes>`` and at most
+    ``max_bytes + 1`` bytes are read from the stream, so a storage that ignores the range
+    can't make ASM load more. ``storage.ReadTooLarge`` is raised when the reported size or
+    the bytes received exceed the cap. An empty object answers a ranged GET with 416, which
+    is an empty body.
 
     Raises PermissionError on role/bucket access violation.
     Raises FileNotFoundError if the object does not exist.
@@ -1998,20 +2030,35 @@ def read_object_for_role(role: str, bucket: str, path: str, user_dict: Dict[str,
     validated_role = validate_role_access(role, user_dict)
 
     def do_get(s3_client):
+        reported = None
         try:
-            response = s3_client.get_object(Bucket=bucket, Key=path)
-            body: bytes = response["Body"].read()
+            if max_bytes is None:
+                response = s3_client.get_object(Bucket=bucket, Key=path)
+                body: bytes = response["Body"].read()
+            else:
+                try:
+                    response = s3_client.get_object(Bucket=bucket, Key=path, Range=f"bytes=0-{max_bytes}")
+                except _ClientError as e:
+                    if e.response.get("Error", {}).get("Code", "") == "InvalidRange":
+                        return b"", 0  # bytes=0-N is unsatisfiable only for an empty object
+                    raise
+                reported = _reported_object_size(response)
+                body = _read_at_most(response["Body"], max_bytes + 1)
             s3_bytes_total.labels(
                 role=safe_role_label(validated_role or "unknown"), bucket=bucket, direction="download"
             ).inc(len(body))
-            return body
+            return body, reported
         except _ClientError as e:
             error_code = e.response.get("Error", {}).get("Code", "") if hasattr(e, "response") else ""
             if error_code in {"404", "NoSuchKey"}:
                 raise FileNotFoundError(f"Object '{path}' not found in bucket '{bucket}'") from e
             raise
 
-    return execute_with_s3_retry(validated_role, "get", do_get)
+    body, reported = execute_with_s3_retry(validated_role, "get", do_get)
+    if max_bytes is not None:
+        # The cap is checked on what the GET reported and received, not on an earlier HEAD.
+        storage.check_read_size(max(reported or 0, len(body)), max_bytes)
+    return body
 
 
 def iter_object_for_role(
@@ -2102,7 +2149,8 @@ def read_object_range_for_role(
     def do_get_range(s3_client):
         try:
             response = s3_client.get_object(Bucket=bucket, Key=path, Range=f"bytes={start}-{end}")
-            body: bytes = response["Body"].read()
+            # Never trust the storage to honour Range: read the requested span and no more.
+            body: bytes = _read_at_most(response["Body"], end - start + 1)
             s3_bytes_total.labels(
                 role=safe_role_label(validated_role or "unknown"), bucket=bucket, direction="download"
             ).inc(len(body))

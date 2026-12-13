@@ -17,6 +17,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The console password recovery (`reset-admin-password`, legacy and `--local` modes) now
   enforces a password policy even when `config.json` can't be read: it falls back to the
   default policy (8 characters, upper, lower, digit) instead of skipping the check.
+- MCP `read_file` enforces the token's read cap (`max_read_bytes`, capped by
+  `mcp_global_max_read_bytes`) on the read itself, not only on the size a HEAD
+  reported: the GET asks for the first cap+1 bytes and ASM reads no more than that
+  from the stream, so an object that grows or is replaced between the HEAD and the GET
+  is refused with `FILE_TOO_LARGE` instead of being loaded into memory in full. The
+  binary-detection sample read is bounded the same way.
 
 ## [1.4.1] - 2026-12-13
 

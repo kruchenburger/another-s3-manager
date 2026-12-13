@@ -24,6 +24,19 @@ class UploadTooLarge(Exception):
         self.limit = limit
 
 
+class ReadTooLarge(Exception):
+    """An object read above the caller's read cap. NOT a ValueError: no catch-all may swallow it.
+
+    ``size`` is the object's size when the storage reported it, else the number of bytes
+    actually received (a lower bound: reads stop at ``limit + 1`` bytes).
+    """
+
+    def __init__(self, size: int, limit: int) -> None:
+        super().__init__(f"object of {size} bytes exceeds the read limit of {limit} bytes")
+        self.size = size
+        self.limit = limit
+
+
 class PresignedTtlOutOfRange(Exception):
     """A requested presigned-link lifetime outside [minimum, maximum]. NOT a ValueError."""
 

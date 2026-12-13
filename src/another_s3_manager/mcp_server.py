@@ -179,6 +179,23 @@ def _checked_object_key(raw: str, tool: str) -> str:
     return _checked_path(_storage.object_key, raw, tool, allow_folder_key=False)
 
 
+def _file_too_large(error: _storage.ReadTooLarge) -> McpError:
+    """read_file's FILE_TOO_LARGE for a Storage read-cap refusal, from the HEAD or from the read itself."""
+    mcp_reads_refused_total.labels(tool="read_file", reason="file_too_large").inc()
+    return McpError(
+        "FILE_TOO_LARGE",
+        f"File size {error.size} exceeds limit {error.limit}",
+        {
+            "size": error.size,
+            "max_read_bytes": error.limit,
+            "hint": (
+                "Use the presigned_url tool for a download link instead, "
+                "or request a token with a higher max_read_bytes."
+            ),
+        },
+    )
+
+
 def _unexpected_tool_error(tool: str, error: Exception) -> McpError:
     """Translate a tool's catch-all once: an invalid config is CONFIG_INVALID, anything else INTERNAL_ERROR."""
     if isinstance(error, _config_module.ConfigInvalid):
@@ -1392,20 +1409,11 @@ async def read_file(
                 raise McpError("BUCKET_NOT_ALLOWED", str(e), {"bucket": bucket})
             raise McpError("ROLE_NOT_ALLOWED", str(e), {"role": role, "allowed_roles": user["allowed_roles"]})
 
-        if size > effective_max:
-            mcp_reads_refused_total.labels(tool="read_file", reason="file_too_large").inc()
-            raise McpError(
-                "FILE_TOO_LARGE",
-                f"File size {size} exceeds limit {effective_max}",
-                {
-                    "size": size,
-                    "max_read_bytes": effective_max,
-                    "hint": (
-                        "Use the presigned_url tool for a download link instead, "
-                        "or request a token with a higher max_read_bytes."
-                    ),
-                },
-            )
+        # Early refusal on the HEAD size; the read below enforces the same cap on the bytes it gets.
+        try:
+            _storage.check_read_size(size, effective_max)
+        except _storage.ReadTooLarge as error:
+            raise _file_too_large(error) from None
 
         ext: str | None = None
         if force_text:
@@ -1449,7 +1457,13 @@ async def read_file(
                         },
                     )
 
-        raw = await run_in_threadpool(_storage_service.read_object_for_role, role, bucket, path, user)
+        try:
+            raw = await run_in_threadpool(
+                _storage_service.read_object_for_role, role, bucket, path, user, max_bytes=effective_max
+            )
+        except _storage.ReadTooLarge as error:
+            # The object grew (or was replaced) between the HEAD and the GET.
+            raise _file_too_large(error) from None
         mcp_bytes_read_total.labels(bucket=bucket).inc(len(raw))
 
         # Strip UTF-8 BOM silently if present.
