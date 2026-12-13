@@ -1,10 +1,30 @@
 import socket
+from ipaddress import IPv4Address, IPv6Address
 
 import httpx
 import pytest
 
 from another_s3_manager import access
 from another_s3_manager.access.oidc.discovery import OidcUnavailable, Outbound, resolve_destination
+from another_s3_manager.net import normalized_ip
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("192.0.2.1", IPv4Address("192.0.2.1")),
+        ("2001:db8::1", IPv6Address("2001:db8::1")),
+        ("fe80::1%eth0", IPv6Address("fe80::1")),
+        ("::ffff:127.0.0.1", IPv4Address("127.0.0.1")),
+    ],
+)
+def test_normalized_ip(value, expected):
+    assert normalized_ip(value) == expected
+
+
+def test_normalized_ip_rejects_hostnames():
+    with pytest.raises(ValueError):
+        normalized_ip("op.example")
 
 
 def test_peer_is_checked_before_request_bytes(monkeypatch):
