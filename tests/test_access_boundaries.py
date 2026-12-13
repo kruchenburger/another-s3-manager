@@ -71,7 +71,6 @@ def test_oidc_repositories_are_covered_and_exposed_through_public_api():
     } <= set(_contract()["forbidden_modules"])
     for name in (
         "find_identity",
-        "register_login_transaction",
         "consume_login_transaction",
         "recovery_target_identity",
     ):

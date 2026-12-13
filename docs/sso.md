@@ -160,10 +160,13 @@ secret file (a Kubernetes Secret update, a replaced Docker secret) takes effect
 on the next login without a restart; replace the file atomically. An unreadable
 secret file refuses SSO logins only: local login and the login page keep working.
 
-`GET /api/auth/oidc/login` needs no authentication and writes one short-lived
-login record per request. ASM refuses new SSO starts while 10,000 unfinished
-login records are pending, but it has no per-IP rate limit: put
-`/api/auth/oidc/login` and `/api/login` behind your reverse proxy's rate limit.
+`GET /api/auth/oidc/login` needs no authentication and writes nothing on the
+server: the state, nonce and PKCE verifier travel in a signed, 10-minute
+transaction cookie (at most three per browser). ASM records a state only when a
+callback uses it, so each one is accepted once, even across restarts, and
+anonymous starts can't fill a shared table and lock everyone out of SSO. ASM has
+no per-IP rate limit: put `/api/auth/oidc/login`, the callback and `/api/login`
+behind your reverse proxy's rate limit.
 
 Rules on identity claims are only as trustworthy as the IdP that asserts them.
 A rule on `email` (like one on `hd`) qualifies only when the ID token carries
