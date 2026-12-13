@@ -32,6 +32,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The console password recovery (`reset-admin-password`, legacy and `--local` modes) now
   enforces a password policy even when `config.json` can't be read: it falls back to the
   default policy (8 characters, upper, lower, digit) instead of skipping the check.
+- Every request body is now capped before the route parses it. JSON and form routes,
+  login included, answer 413 above 1 MiB (declared `Content-Length` refused without
+  reading, chunked bodies counted on the wire); before, an anonymous client could push an
+  unbounded body into memory or the temp directory. Uploads, `/mcp` and the move routes
+  keep their own limits.
+- Requests that match no route (anonymous `GET`/`DELETE /mcp/<anything>`, unknown paths)
+  are labelled `path_template="/mcp"` or `"<unmatched>"` in the HTTP metrics instead of
+  their concrete path, so they can no longer mint unbounded Prometheus series.
 
 - MCP `read_file` enforces the token's read cap (`max_read_bytes`, capped by
   `mcp_global_max_read_bytes`) on the read itself, not only on the size a HEAD
