@@ -13,6 +13,7 @@ import pytest
 
 from another_s3_manager import api_tokens as svc
 from another_s3_manager import config, s3_client
+from another_s3_manager.access import AccessDenied
 from another_s3_manager.database import session_scope
 from another_s3_manager.mcp_server import (
     McpError,
@@ -210,11 +211,11 @@ async def test_list_files_role_not_allowed(alice_user, tool_registry):
 
 @pytest.mark.asyncio
 async def test_list_files_bucket_not_allowed(alice_user, tool_registry):
-    """PermissionError mentioning 'bucket' → McpError(BUCKET_NOT_ALLOWED)."""
+    """Access's bucket_not_allowed → McpError(BUCKET_NOT_ALLOWED)."""
     uid, plaintext = alice_user
     with patch(
         "another_s3_manager.s3_client.list_objects_for_role",
-        side_effect=PermissionError("bucket 'secret-bucket' not in allowed_buckets"),
+        side_effect=AccessDenied("bucket_not_allowed", "bucket 'secret-bucket' not in allowed_buckets"),
     ):
         with pytest.raises(McpError) as exc_info:
             await _call(
@@ -360,11 +361,11 @@ async def test_upload_file_role_not_allowed(alice_user, tool_registry):
 
 @pytest.mark.asyncio
 async def test_upload_file_bucket_not_allowed(alice_user, tool_registry):
-    """PermissionError from s3_client mentioning 'bucket' → BUCKET_NOT_ALLOWED."""
+    """Access's bucket_not_allowed from s3_client → BUCKET_NOT_ALLOWED."""
     uid, plaintext = alice_user
     with patch(
         "another_s3_manager.s3_client.put_object_for_role",
-        side_effect=PermissionError("bucket 'secret' not in allowed_buckets"),
+        side_effect=AccessDenied("bucket_not_allowed", "bucket 'secret' not in allowed_buckets"),
     ):
         with pytest.raises(McpError) as exc_info:
             await _call(
@@ -602,11 +603,11 @@ async def test_delete_file_role_not_allowed(alice_user, tool_registry):
 
 @pytest.mark.asyncio
 async def test_delete_file_bucket_not_allowed(alice_user, tool_registry):
-    """PermissionError mentioning 'bucket' → McpError(BUCKET_NOT_ALLOWED)."""
+    """Access's bucket_not_allowed → McpError(BUCKET_NOT_ALLOWED)."""
     uid, plaintext = alice_user
     with patch(
         "another_s3_manager.s3_client.delete_object_for_role",
-        side_effect=PermissionError("bucket 'secret' not in allowed_buckets for role"),
+        side_effect=AccessDenied("bucket_not_allowed", "bucket 'secret' not in allowed_buckets for role"),
     ):
         with pytest.raises(McpError) as exc_info:
             await _call(
@@ -1008,11 +1009,11 @@ async def test_copy_object_move_blocked_when_deletion_disabled_is_counted(alice_
 
 @pytest.mark.asyncio
 async def test_copy_object_bucket_not_allowed(alice_user, tool_registry):
-    """PermissionError mentioning bucket -> BUCKET_NOT_ALLOWED."""
+    """Access's bucket_not_allowed -> BUCKET_NOT_ALLOWED."""
     _, plaintext = alice_user
     with patch(
         "another_s3_manager.s3_client.copy_object_for_role",
-        side_effect=PermissionError("bucket 'secret' not in allowed_buckets for role 'Default'"),
+        side_effect=AccessDenied("bucket_not_allowed", "bucket 'secret' not in allowed_buckets for role 'Default'"),
     ):
         with pytest.raises(McpError) as exc_info:
             await _call(

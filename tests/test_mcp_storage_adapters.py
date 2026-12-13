@@ -334,3 +334,79 @@ async def test_mcp_delete_folder_signal_is_the_last_character(alice_user, tool_r
     with pytest.raises(McpError):
         await _call(tool_registry, "delete_file", _fake_request(alice_user[1]), role="Default", bucket="b", path=path)
     assert captured[0][2] == expected
+
+
+# Storage error mapping (DDD audit H04/H05): the tools answer the Storage service's typed
+# errors and Access's structured codes, never a raw boto error or the words in a message.
+def _raise_in_s3_client(monkeypatch, name, error):
+    def helper(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(f"another_s3_manager.s3_client.{name}", helper)
+
+
+@pytest.mark.asyncio
+async def test_mcp_raw_no_such_bucket_is_s3_not_found(alice_user, tool_registry, monkeypatch):  # noqa: F811
+    from botocore.exceptions import ClientError
+
+    raw = ClientError(
+        {"Error": {"Code": "NoSuchBucket", "Message": "Missing"}, "ResponseMetadata": {"HTTPStatusCode": 404}},
+        "ListObjectsV2",
+    )
+    _raise_in_s3_client(monkeypatch, "list_objects_for_role", raw)
+    with pytest.raises(McpError) as caught:
+        await _call(tool_registry, "list_files", _fake_request(alice_user[1]), role="Default", bucket="gone", path="")
+    assert caught.value.code == "S3_NOT_FOUND"
+    assert caught.value.details["boto_code"] == "NoSuchBucket"
+
+
+_GRANT_TOOLS = [
+    ("list_files", "list_objects_for_role", {"bucket": "b", "path": ""}),
+    ("bucket_summary", "summarize_bucket_for_role", {"bucket": "b"}),
+    ("upload_file", "put_object_for_role", {"bucket": "b", "path": "k", "content_base64": "eA=="}),
+    ("read_file", "head_object_for_role", {"bucket": "b", "path": "k"}),
+    ("get_object_metadata", "get_object_metadata_for_role", {"bucket": "b", "path": "k"}),
+    ("presigned_url", "generate_presigned_url_for_role", {"bucket": "b", "path": "k", "expires_in": 3600}),
+    (
+        "copy_object",
+        "copy_object_for_role",
+        {"source_bucket": "b", "source_path": "k", "dest_bucket": "b", "dest_path": "k2"},
+    ),
+    ("delete_file", "_validate_bucket_access", {"bucket": "b", "path": "k"}),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool,helper,kwargs", _GRANT_TOOLS)
+async def test_mcp_unknown_role_named_like_a_bucket_is_role_not_allowed(
+    alice_user,  # noqa: F811
+    tool_registry,  # noqa: F811
+    monkeypatch,
+    tool,
+    helper,
+    kwargs,
+):
+    from another_s3_manager.errors import RoleNotFoundError
+
+    _raise_in_s3_client(monkeypatch, helper, RoleNotFoundError("Role 'bucket-a' not found in configuration"))
+    with pytest.raises(McpError) as caught:
+        await _call(tool_registry, tool, _fake_request(alice_user[1]), role="bucket-a", **kwargs)
+    assert caught.value.code == "ROLE_NOT_ALLOWED"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool,helper,kwargs", _GRANT_TOOLS)
+async def test_mcp_bucket_refusal_is_read_from_the_access_code(
+    alice_user,  # noqa: F811
+    tool_registry,  # noqa: F811
+    monkeypatch,
+    tool,
+    helper,
+    kwargs,
+):
+    from another_s3_manager.access import AccessDenied
+
+    _raise_in_s3_client(monkeypatch, helper, AccessDenied("bucket_not_allowed", "Not in this role's list."))
+    with pytest.raises(McpError) as caught:
+        await _call(tool_registry, tool, _fake_request(alice_user[1]), role="Default", **kwargs)
+    assert caught.value.code == "BUCKET_NOT_ALLOWED"
