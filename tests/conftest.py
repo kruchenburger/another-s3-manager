@@ -29,6 +29,7 @@ for name in DATABASE_AND_STORAGE_ENV_NAMES:
 
 
 DB_ENGINE_FILES = {
+    "tests/test_cli_db_copy.py",
     "tests/test_cli_db.py",
     "tests/test_database_url.py",
     "tests/test_db_engine_sanity.py",
@@ -53,6 +54,17 @@ DB_ENGINE_FILES = {
     "tests/test_default_role.py",
 }
 DB_ENGINE_REQUIRED = {
+    "tests/test_cli_db_copy.py::test_copy_and_authentication",
+    "tests/test_cli_db_copy.py::test_replace_and_next_ids",
+    "tests/test_cli_db_copy.py::test_rollback_after_reset",
+    "tests/test_cli_db_copy.py::test_target_changed",
+    "tests/test_cli_db_copy.py::test_batches",
+    "tests/test_cli_db_copy.py::test_write_diagnostic",
+    "tests/test_cli_db_copy.py::test_journal_snapshot[wal]",
+    "tests/test_cli_db_copy.py::test_journal_snapshot[delete]",
+    "tests/test_cli_db_copy.py::test_source_commit_before_target_commit",
+    "tests/test_cli_db_copy.py::test_copy_leaves_data_directory[cold-wal]",
+    "tests/test_cli_db_copy.py::test_copy_leaves_data_directory[delete]",
     "tests/test_cli_db.py::test_database_commands",
     "tests/test_cli_db.py::test_server_rejects_sqlite_history",
     *{
