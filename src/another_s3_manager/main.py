@@ -67,6 +67,8 @@ from another_s3_manager.auth import (
     map_web_oidc_error,
     oidc_start_error_page,
     oidc_transaction_cookies,
+    require_password_current,
+    require_same_origin,
     session_cookie,
     set_session_cookie,
     verify_csrf_token,
@@ -1148,6 +1150,7 @@ async def login(
     response: Response,
     username: str = Form(...),
     password: str = Form(...),
+    _same_origin: None = Depends(require_same_origin),
 ):
     """Login endpoint — issues an httpOnly cookie carrying the JWT."""
     try:
@@ -1184,8 +1187,8 @@ async def login(
 
 
 @app.post("/api/logout")
-async def logout(response: Response):
-    """Clear the auth cookie. No auth required — clearing an already-invalid cookie is harmless."""
+async def logout(response: Response, _same_origin: None = Depends(require_same_origin)):
+    """Clear the auth cookie. No session required, but only from ASM's own pages (no logout CSRF)."""
     clear_session_cookie(response)
     return {"ok": True}
 
@@ -1230,11 +1233,23 @@ async def get_current_user_info(current_user: Dict[str, Any] = Depends(get_curre
         },
         "default_role": default_role,
         "must_change_password": bool(current_user.get("must_change_password", False)),
+        # The change-password page reads the policy here: a session that must change its
+        # password may not read /api/config.
+        "password_policy": {key: config.get(key, 0) for key in _PASSWORD_POLICY_KEYS},
         "disable_deletion": disable_deletion,
         "max_file_size": max_file_size,
         "app_name": APP_NAME,  # Return app name for client
         "app_version": APP_VERSION,
     }
+
+
+_PASSWORD_POLICY_KEYS = (
+    "password_min_length",
+    "password_min_uppercase",
+    "password_min_lowercase",
+    "password_min_digits",
+    "password_min_special",
+)
 
 
 def _role_presign_allowed(config: Dict[str, Any], role: str) -> bool:
@@ -2838,10 +2853,12 @@ def get_user_for_download(token: Optional[str] = Query(None), request: Request =
             candidates.append(cookie_token)
     for candidate in candidates:
         try:
-            principal = access_service.authenticate_session(candidate, require_subject=True)
-            return principal.to_user_dict()
+            user = access_service.authenticate_session(candidate, require_subject=True).to_user_dict()
         except (access_service.AuthenticationError, ValueError):
             continue
+        if request:
+            require_password_current(request, user)
+        return user
     status_code, detail, _ = map_web_auth_error("download")
     raise HTTPException(status_code=status_code, detail=detail)
 

@@ -72,7 +72,7 @@ def test_secret_canaries_absent_from_config_save_get_and_export(app_client, monk
     from another_s3_manager import users
     from tests.test_web_user_lifecycle import authenticate
 
-    actor = users.create_user("local-admin", "hash", is_admin=True)
+    actor = users.create_user("local-admin", "hash", is_admin=True, must_change_password=False)
     headers = authenticate(app_client, actor)
     monkeypatch.setenv("OIDC_ISSUER", "https://op.example")
     monkeypatch.setenv("PUBLIC_URL", "http://asm.example")
@@ -196,7 +196,7 @@ def test_config_post_reports_specific_secret_free_auth_error(app_client, monkeyp
     from another_s3_manager import users
     from tests.test_web_user_lifecycle import authenticate
 
-    actor = users.create_user("local-admin", "hash", is_admin=True)
+    actor = users.create_user("local-admin", "hash", is_admin=True, must_change_password=False)
     headers = authenticate(app_client, actor)
     previous = config.load_config()
     disk = config.CONFIG_FILE.read_bytes()
@@ -294,7 +294,7 @@ def test_partial_api_update_still_preserves_omitted_security_fields(app_client):
     from another_s3_manager import users
     from tests.test_web_user_lifecycle import authenticate
 
-    actor = users.create_user("local-admin", "hash", is_admin=True)
+    actor = users.create_user("local-admin", "hash", is_admin=True, must_change_password=False)
     headers = authenticate(app_client, actor)
     config.save_config({**config.load_config(), "auth": SECURED})
     body = config.load_config()
@@ -373,7 +373,7 @@ def test_invalid_config_file_answers_with_its_reason_not_a_generic_500(app_clien
     from another_s3_manager import users
     from tests.test_web_user_lifecycle import authenticate
 
-    authenticate(app_client, users.create_user("local-admin", "hash", is_admin=True))
+    authenticate(app_client, users.create_user("local-admin", "hash", is_admin=True, must_change_password=False))
     previous = config.load_config()
     bad = {
         **previous,

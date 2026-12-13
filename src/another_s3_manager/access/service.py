@@ -4,7 +4,9 @@ import asyncio
 import hashlib
 import logging
 import os
+import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any, Dict
@@ -16,7 +18,15 @@ from another_s3_manager.access.principal import BearerAuthentication, Principal,
 from another_s3_manager.constants import BAN_DURATION_MINUTES, MAX_LOGIN_ATTEMPTS
 
 logger = logging.getLogger("another_s3_manager.auth")
-_login_attempts: Dict[str, Dict[str, Any]] = {}
+# Failed-attempt windows per username, least recently touched first. Bounded: an
+# anonymous client trying distinct usernames must not grow it without limit. Evicting
+# the oldest window only forgets a counter that is at most an hour old.
+MAX_TRACKED_LOGIN_USERNAMES = 10_000
+_login_attempts: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+_login_attempts_lock = threading.Lock()
+
+INCORRECT_CREDENTIALS = "Incorrect username or password"
+PASSWORD_CHANGE_REQUIRED = "PASSWORD_CHANGE_REQUIRED"
 
 _WRITE_MESSAGES = {
     "writes_disabled": "Server config disables MCP writes",
@@ -109,6 +119,16 @@ def check_ban(username: str) -> bool:
     return False
 
 
+def _login_window(username: str) -> Dict[str, Any]:
+    """The username's attempt window, marked most recently used; evicts the oldest beyond the bound."""
+    with _login_attempts_lock:
+        window = _login_attempts.pop(username, None) or {"attempts": [], "failed_count": 0}
+        _login_attempts[username] = window
+        while len(_login_attempts) > MAX_TRACKED_LOGIN_USERNAMES:
+            _login_attempts.popitem(last=False)
+        return window
+
+
 def record_login_attempt(username: str, success: bool) -> None:
     """Record a login attempt and ban user if too many failures.
 
@@ -123,10 +143,7 @@ def record_login_attempt(username: str, success: bool) -> None:
 
     from another_s3_manager.access.users import count_users, get_user_by_username, load_bans, load_users, save_bans
 
-    if username not in _login_attempts:
-        _login_attempts[username] = {"attempts": [], "failed_count": 0}
-
-    user_attempts = _login_attempts[username]
+    user_attempts = _login_window(username)
     current_time = time.time()
 
     # Remove attempts older than 1 hour
@@ -229,6 +246,21 @@ def principal_for(user_id: int, *, expected_identity=None, _snapshot=_NO_SNAPSHO
     return Principal(user)
 
 
+def require_password_current(user: dict) -> None:
+    """Refuse an account whose password an admin set and the owner has not changed yet.
+
+    `must_change_password` means the current password is also known to whoever set
+    it (an admin, or anyone who saw the channel it travelled over). Until the owner
+    chooses their own, the account may only read its own profile, change the password
+    and sign out; the web adapter lists those doors. Every other web request and
+    every MCP token of the account is refused, existing tokens included: they work
+    again, unrevoked, once the password is changed. SSO accounts have no local
+    password to change and are never held (the SPA ignores the flag for them too).
+    """
+    if user.get("must_change_password") and user.get("auth_source", "local") == "local":
+        raise AuthenticationError(PASSWORD_CHANGE_REQUIRED, "Change your password before using this account.")
+
+
 def authenticate_bearer(authorization: str, config_loader: Callable[[], dict]) -> BearerAuthentication:
     if not authorization.startswith("Bearer "):
         raise AuthenticationError("malformed_bearer", "Missing or malformed Bearer token")
@@ -242,6 +274,7 @@ def authenticate_bearer(authorization: str, config_loader: Callable[[], dict]) -
     if user is None:
         raise AuthenticationError("orphan_token", "Token's user no longer exists")
     principal = principal_for(user["id"], expected_identity=account_identity(user))
+    require_password_current(principal.user)
     config = config_loader()
     projected_roles = allowed_roles(principal.to_user_dict(), config)
     tokens.touch_last_used(token.id)
@@ -255,26 +288,37 @@ def authenticate_local(username: str, password: str, config: dict) -> Principal:
     if policy == "off":
         raise AuthenticationError("LOCAL_LOGIN_DISABLED", "Local sign-in is disabled")
     if check_ban(username):
-        ban_data = users.load_bans().get(username, {})
-        remaining = int((ban_data.get("banned_until", 0) - time.time()) / 60)
-        raise AuthenticationError("banned", f"Account is banned. Try again in {remaining} minutes.")
+        # A ban answers exactly like a wrong password, after the same hashing work: only
+        # existing non-admin accounts can be banned, so a distinct answer would tell an
+        # anonymous caller which usernames exist. The ban stays visible to admins
+        # (Bans page, as3m_auth_bans_active) and in the log.
+        passwords.verify_dummy_password(password)
+        logger.warning("Refused sign-in for banned account %s", username)
+        raise AuthenticationError("banned", INCORRECT_CREDENTIALS)
     user = users.get_user_by_username(username)
     if user is None and users.count_users() == 0:
         users.load_users()
         user = users.get_user_by_username(username)
+    password_checked = False
     try:
         if user is None:
-            raise AuthenticationError("invalid_password", "Incorrect username or password")
+            raise AuthenticationError("invalid_password", INCORRECT_CREDENTIALS)
         if not local_login_allowed(user, policy):
-            raise AuthenticationError("invalid_password", "Incorrect username or password")
+            raise AuthenticationError("invalid_password", INCORRECT_CREDENTIALS)
         principal_for(user["id"], expected_identity=account_identity(user))
-        if user["auth_source"] != "local" or not passwords.verify_password(password, user.get("password_hash", "")):
-            raise AuthenticationError("invalid_password", "Incorrect username or password")
+        if user["auth_source"] != "local":
+            raise AuthenticationError("invalid_password", INCORRECT_CREDENTIALS)
+        password_checked = True
+        if not passwords.verify_password(password, user.get("password_hash", "")):
+            raise AuthenticationError("invalid_password", INCORRECT_CREDENTIALS)
         principal = _confirm_password_snapshot(user)
     except AuthenticationError:
-        # The login door must not reveal account status or a concurrent revocation.
+        # The login door must not reveal account status or a concurrent revocation,
+        # neither by its answer nor by skipping the password hash.
+        if not password_checked:
+            passwords.verify_dummy_password(password)
         record_login_attempt(username, False)
-        raise AuthenticationError("invalid_password", "Incorrect username or password") from None
+        raise AuthenticationError("invalid_password", INCORRECT_CREDENTIALS) from None
     record_login_attempt(username, True)
     return principal
 

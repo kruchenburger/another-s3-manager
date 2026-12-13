@@ -256,7 +256,7 @@ def test_external_file_reload_serializes_with_callback_grants(oidc, monkeypatch,
     from another_s3_manager.access.oidc import identities
     from tests.test_web_user_lifecycle import authenticate
 
-    actor = users.create_user("publisher", "hash", is_admin=True)
+    actor = users.create_user("publisher", "hash", is_admin=True, must_change_password=False)
     headers = authenticate(app_client, actor)
     entered, release, attempted = Event(), Event(), Event()
     original = identities.commit_login
@@ -362,7 +362,7 @@ def test_rotated_secret_file_is_used_by_the_next_exchange_on_the_same_discovery(
 def test_removed_secret_file_blocks_only_sso(live_op, app_client, caplog):
     from another_s3_manager.access import users
 
-    users.create_user("admin", access.hash_password("LocalPassword1"), is_admin=True)
+    users.create_user("admin", access.hash_password("LocalPassword1"), is_admin=True, must_change_password=False)
     query, cookies = begin(live_op)
     live_op.secret_file.unlink()
 

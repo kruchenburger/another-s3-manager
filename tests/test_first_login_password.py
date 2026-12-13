@@ -291,3 +291,46 @@ def test_admin_create_user_can_opt_out(app_client):
 
     new_user = users.get_user_by_username("servicecreated")
     assert new_user["must_change_password"] is False, new_user
+
+
+# --- C-07: the server enforces the forced change (web adapter) ---
+
+
+def _fresh_user(username: str = "pending") -> None:
+    from another_s3_manager import users
+
+    users.create_user(username=username, password_hash=_test_password_hash(), allowed_roles=["Default"])
+
+
+def _assert_password_change_required(response) -> None:
+    assert response.status_code == 403, response.text
+    assert response.json()["detail"]["code"] == "PASSWORD_CHANGE_REQUIRED"
+
+
+def test_pending_password_session_is_refused_everywhere_but_me_and_password(app_client):
+    _fresh_user()
+    _login_as(app_client, "pending")
+    me = app_client.get("/api/me")
+    assert me.status_code == 200
+    assert me.json()["password_policy"]["password_min_length"] >= 1
+    _assert_password_change_required(app_client.get("/api/buckets?role=Default"))
+    _assert_password_change_required(app_client.get("/api/config"))
+    _assert_password_change_required(app_client.get("/api/me/tokens"))
+    _assert_password_change_required(app_client.post("/api/me/tokens", json={"name": "agent"}))
+    _assert_password_change_required(app_client.put("/api/user/theme", json={"theme": "dark"}))
+    _assert_password_change_required(app_client.get("/api/buckets/b/download?path=k&role=Default"))
+    assert app_client.post("/api/logout").status_code == 200
+
+
+def test_pending_password_change_unlocks_the_account(app_client):
+    _fresh_user()
+    _login_as(app_client, "pending")
+    response = app_client.put(
+        "/api/me/password", json={"current_password": "test-password-1A", "new_password": "fresh-pass-1A!"}
+    )
+    assert response.status_code == 200, response.text
+    assert app_client.post("/api/login", data={"username": "pending", "password": "fresh-pass-1A!"}).status_code == 200
+    csrf = app_client.get("/api/me").json()["csrf_token"]
+    app_client.headers["X-CSRF-Token"] = csrf
+    assert app_client.get("/api/me/tokens").status_code == 200
+    assert app_client.post("/api/me/tokens", json={"name": "agent"}).status_code == 200

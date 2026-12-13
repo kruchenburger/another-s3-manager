@@ -59,6 +59,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The signed transaction cookie already carries the state, nonce and PKCE verifier;
   ASM now records a state only when a callback consumes it, so each state still works
   once, across restarts.
+- A banned account now gets the same 401 "Incorrect username or password" as a wrong
+  password, after the same hashing work, so the sign-in page no longer reveals which
+  usernames exist. The in-memory failed-attempt tracker is bounded (10,000 usernames).
+- "Require password change" is now enforced by the server: until the password is
+  changed, the session may only read `/api/me`, change the password and sign out
+  (403 `PASSWORD_CHANGE_REQUIRED` otherwise), and the account's MCP tokens are refused
+  with the same code. `/api/me` now carries the password policy for the change page.
+- Sign-in and sign-out refuse cross-site requests (`Sec-Fetch-Site`, else
+  `Origin`/`Referer` against the host or `PUBLIC_URL`; 403 `CROSS_SITE_REQUEST`),
+  closing login CSRF and forced logout.
 
 ## [1.4.1] - 2026-12-13
 

@@ -244,6 +244,27 @@ The cookie is **not accessible to JavaScript** (XSS-safe). CSRF protection
 via `X-CSRF-Token` header on mutating requests; the CSRF token comes from
 `/api/me` after login.
 
+Sign-in and sign-out (`POST /api/login`, `POST /api/logout`) are accepted only
+from ASM's own pages, so another site can't sign a visitor into an attacker's
+account or out of their own (403 `CROSS_SITE_REQUEST` otherwise):
+
+- When the browser sends `Sec-Fetch-Site` (every current browser does), only
+  `same-origin` (or `none`) passes.
+- Otherwise `Origin`, or `Referer` without it, must be this host (the `Host`
+  header, `http` or `https`) or the origin of `PUBLIC_URL`. Set `PUBLIC_URL` if
+  your reverse proxy rewrites `Host` and you support browsers without
+  `Sec-Fetch-Site`. `Origin: null` counts as no origin (the sign-in page sends
+  `Referrer-Policy: no-referrer`, which makes browsers post `Origin: null`).
+- A request with none of these headers (curl, scripts, a proxy that strips all
+  three) is accepted. The base path plays no part: an origin has no path. SSO is
+  unaffected (its start and callback are `GET` navigations).
+
+An account whose password an admin set with "Require password change" can only
+read its profile (`GET /api/me`), change its password and sign out until it
+does. Every other web request answers 403 `PASSWORD_CHANGE_REQUIRED`, and its
+MCP tokens are refused with the same code; they work again, unrevoked, once the
+password is changed.
+
 For local HTTP development, set `COOKIE_SECURE=false` or the browser will
 silently drop the cookie (Secure flag requires HTTPS).
 
@@ -279,6 +300,11 @@ Failed logins for non-admin accounts are tracked per username: **3 failed
 attempts within 1 hour → account is banned for 1 hour**. Admins are exempt
 (the `admin` username is predictable, and a drive-by attacker could otherwise
 lock the only admin out of the system).
+
+A banned account gets the same answer as a wrong password (401 "Incorrect
+username or password"), so the sign-in page can't be used to find out which
+usernames exist. Admins see active bans under Admin → Bans, and the server log
+records each refused attempt.
 
 There is **no application-level IP rate limit** — for production exposure,
 put the app behind a reverse proxy that handles rate-limiting and (optionally)

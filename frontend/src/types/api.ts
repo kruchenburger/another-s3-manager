@@ -84,6 +84,9 @@ export interface MeResponse {
    *  Frontend RequireFreshPassword guard redirects to /change-password while
    *  this is true. */
   must_change_password: boolean;
+  /** The configured password policy. Read here, not from /api/config, because a
+   *  session that must change its password may only read /api/me. */
+  password_policy?: PasswordPolicy;
   /**
    * True when admin set `disable_deletion: true` in config.json OR the
    * `DISABLE_DELETION` env var is set. UI uses this to disable delete controls

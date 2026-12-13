@@ -13,8 +13,8 @@ def authenticate(client, user):
 
 @pytest.mark.parametrize("mode", ["sync", "initial"])
 def test_oidc_password_and_applied_sync_management_conflicts(app_client, mode):
-    actor = users.create_user("local-admin", "hash", is_admin=True)
-    target = users.create_user("sso", "!", allowed_roles=["Default"])
+    actor = users.create_user("local-admin", "hash", is_admin=True, must_change_password=False)
+    target = users.create_user("sso", "!", allowed_roles=["Default"], must_change_password=False)
     with session_scope() as session:
         row = session.get(User, target["id"])
         row.auth_source = "oidc"
@@ -32,8 +32,8 @@ def test_oidc_password_and_applied_sync_management_conflicts(app_client, mode):
 
 
 def test_lifecycle_boolean_omission_csrf_and_listing(app_client):
-    actor = users.create_user("admin", "hash", is_admin=True)
-    target = users.create_user("alice", "hash")
+    actor = users.create_user("admin", "hash", is_admin=True, must_change_password=False)
+    target = users.create_user("alice", "hash", must_change_password=False)
     headers = authenticate(app_client, actor)
     listing = app_client.get("/api/admin/users").json()["users"]
     row = next(u for u in listing if u["username"] == "alice")
@@ -50,8 +50,8 @@ def test_lifecycle_boolean_omission_csrf_and_listing(app_client):
 
 
 def test_last_local_admin_conflict_mapping(app_client):
-    local = users.create_user("local", "hash", is_admin=True)
-    actor = users.create_user("sso", "!", is_admin=True)
+    local = users.create_user("local", "hash", is_admin=True, must_change_password=False)
+    actor = users.create_user("sso", "!", is_admin=True, must_change_password=False)
     with session_scope() as session:
         session.get(User, actor["id"]).auth_source = "oidc"
     headers = authenticate(app_client, actor)
@@ -63,7 +63,7 @@ def test_last_local_admin_conflict_mapping(app_client):
 
 @pytest.mark.parametrize("credentials", ["valid", "missing", "invalid"])
 def test_logout_does_not_claim_cookie_replay_revocation(app_client, credentials):
-    user = users.create_user("alice", "hash")
+    user = users.create_user("alice", "hash", must_change_password=False)
     authenticate(app_client, user)
     token = app_client.cookies.get("access_token")
     if credentials == "missing":
@@ -82,9 +82,9 @@ def test_logout_does_not_claim_cookie_replay_revocation(app_client, credentials)
 def test_stale_admin_grant_save_does_not_reenable_or_restore_pat(app_client):
     from another_s3_manager import api_tokens
 
-    a = users.create_user("admin_a", "hash", is_admin=True)
-    b = users.create_user("admin_b", "hash", is_admin=True)
-    target = users.create_user("alice", "hash", allowed_roles=["Default"])
+    a = users.create_user("admin_a", "hash", is_admin=True, must_change_password=False)
+    b = users.create_user("admin_b", "hash", is_admin=True, must_change_password=False)
+    target = users.create_user("alice", "hash", allowed_roles=["Default"], must_change_password=False)
     _, plaintext = api_tokens.create_token(target["id"], "automation", False, 1048576)
     authorization = f"Bearer {plaintext}"
     assert (

@@ -35,7 +35,8 @@ def test_local_ban_and_success_reset(monkeypatch):
             access.authenticate_local("alice", "wrong", {})
     with pytest.raises(access.AuthenticationError) as error:
         access.authenticate_local("alice", "correct", {})
-    assert (error.value.code, error.value.message) == ("banned", "Account is banned. Try again in 60 minutes.")
+    # The ban answers like a wrong password (C-06); only the code tells adapters apart.
+    assert (error.value.code, error.value.message) == ("banned", "Incorrect username or password")
 
 
 @pytest.mark.parametrize("password", ["correct", "wrong"])
@@ -47,10 +48,13 @@ def test_disabled_login_is_wrong_password_without_verification(monkeypatch, pass
 
     users.create_user("alice", access.hash_password("correct"))
     users.update_user("alice", is_disabled=True)
-    verify = Mock(side_effect=AssertionError("Disabled account must be refused before hashing"))
+    stored_hash = users.get_user_by_username("alice")["password_hash"]
+    verify = Mock(return_value=True)
     monkeypatch.setattr(passwords, "verify_password", verify)
     with pytest.raises(access.AuthenticationError) as error:
         access.authenticate_local("alice", password, {})
     assert (error.value.code, error.value.message) == ("invalid_password", "Incorrect username or password")
     assert service._login_attempts["alice"]["failed_count"] == 1
-    verify.assert_not_called()
+    # The account's own hash is never checked; only the dummy hash (equal timing, C-06) is.
+    assert verify.call_count == 1
+    assert verify.call_args.args[1] != stored_hash

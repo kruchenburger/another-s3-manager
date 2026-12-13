@@ -39,6 +39,7 @@ from another_s3_manager.access.principal import (
     account_identity,
 )
 from another_s3_manager.access.service import (
+    PASSWORD_CHANGE_REQUIRED,
     allowed_roles,
     authenticate_bearer,
     authenticate_local,
@@ -59,6 +60,7 @@ from another_s3_manager.access.service import (
     require_bucket,
     require_destructive,
     require_not_deletion_disabled,
+    require_password_current,
     require_recovery_password,
     require_role,
     require_role_name,
@@ -160,3 +162,5 @@ __all__ += ["prune_role_grants", "admin_password_is_default", "admin_password_se
 __all__ += ["MAX_READ_BYTES_CEILING", "DEFAULT_TOKEN_READ_BYTES", "effective_read_cap", "read_cap_in_range"]
 
 __all__ += ["OidcStart", "OidcCompletion", "CookieOperation", "TX_COOKIE_PREFIX", "transaction_cookie_name"]
+
+__all__ += ["PASSWORD_CHANGE_REQUIRED", "require_password_current"]
