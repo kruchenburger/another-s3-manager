@@ -567,9 +567,13 @@ def test_https_proxy_denied_before_tunnel(store, monkeypatch):
 
 
 @pytest.mark.parametrize("env", ["HTTP_PROXY", "HTTPS_PROXY"])
-def test_proxy_warning_once_only_in_compatible_mode(store, monkeypatch, env, caplog):
+def test_proxy_warning_once_only_in_compatible_mode(store, monkeypatch, env, mocker):
     from another_s3_manager import main
 
+    # Spy on the logger: caplog depends on logger state left by other suites.
+    warning = mocker.spy(main.logger, "warning")
+    # main binds load_config at import; give it the fixture role, not the real config file.
+    monkeypatch.setattr(main, "load_config", lambda **kwargs: {"roles": [store.role]})
     monkeypatch.setenv(env, "http://proxy.test")
     main._check_and_log_role_settings()
     monkeypatch.setenv("ASM_ALLOWED_STORAGE_ORIGINS", "none")
@@ -577,7 +581,8 @@ def test_proxy_warning_once_only_in_compatible_mode(store, monkeypatch, env, cap
     monkeypatch.delenv("ASM_ALLOWED_STORAGE_ORIGINS")
     monkeypatch.setattr(config, "env_role_names", lambda: frozenset({"store"}))
     main._check_and_log_role_settings()
-    assert caplog.text.count("HTTP(S)_PROXY is set") == 1
+    messages = [call.args[0] % call.args[1:] if len(call.args) > 1 else call.args[0] for call in warning.call_args_list]
+    assert sum("HTTP(S)_PROXY is set" in message for message in messages) == 1
 
 
 @pytest.mark.parametrize("warm", [False, True])
