@@ -1,4 +1,12 @@
-"""Durable, hash-only, single-use OIDC transaction ledger."""
+"""Stateless OIDC login transactions with a durable, hash-only, single-use ledger.
+
+A start writes nothing on the server: state, nonce, PKCE verifier, return path and
+expiry travel in the signed transaction cookie. The ledger records a state hash only
+when a callback consumes it, so each state is accepted once (across restarts) and an
+anonymous client hammering the start endpoint cannot fill a shared table and lock
+everyone out of SSO (C-03). Rows expire with their transaction and are purged in
+bounded batches.
+"""
 
 import base64
 import hashlib
@@ -12,15 +20,14 @@ from urllib.parse import urlencode
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from jose import JWTError, jwt
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, select
+from sqlalchemy.dialects.sqlite import insert
 
 from another_s3_manager.access.sessions import get_jwt_secret_key
 from another_s3_manager.access.users import write_scope
 from another_s3_manager.models import OidcLoginTransaction
 
 logger = logging.getLogger(__name__)
-# Unauthenticated starts write one row each; above this many live rows a start is refused.
-MAX_LIVE_TRANSACTIONS = 10_000
 TX_COOKIE_PREFIX = "oidc_tx_"
 
 
@@ -116,9 +123,6 @@ def new_transaction(return_to, cookies, settings, metadata):
                 operations.append(CookieOperation(name))
     for _, name in sorted(existing, key=lambda item: item[0])[: max(0, len(existing) - 2)]:
         operations.append(CookieOperation(name))
-    if not register_login_transaction(state, datetime.fromtimestamp(now + 600, UTC)):
-        logger.warning("OIDC outcome=refused category=ledger_full")
-        return OidcStart("/login", code="OIDC_UNAVAILABLE")
     operations.append(
         CookieOperation(transaction_cookie_name(state), jwt.encode(payload, transaction_key(), algorithm="HS256"), 600)
     )
@@ -146,7 +150,11 @@ def consume_transaction(query, cookies):
         return None, ()
     operations = (CookieOperation(name),)
     tx = decode_transaction(cookies.get(name, ""))
-    if tx is None or not secrets.compare_digest(state, tx["state"]) or not consume_login_transaction(state):
+    if (
+        tx is None
+        or not secrets.compare_digest(state, tx["state"])
+        or not consume_login_transaction(state, datetime.fromtimestamp(tx["exp"], UTC))
+    ):
         return None, operations
     return tx, operations
 
@@ -164,33 +172,26 @@ def _purge(session, now):
     )
 
 
-def register_login_transaction(state: str, expires_at: datetime, *, now=None) -> bool:
-    """Insert the hashed state; False (nothing inserted) when the live-row cap is reached."""
+def consume_login_transaction(state: str, expires_at: datetime, *, now=None) -> bool:
+    """Record the state as consumed; True exactly once per state, False for a replay or an expired one.
+
+    `expires_at` is the transaction's own expiry (from the signed cookie): the row lives
+    until then, so a replay inside the cookie's lifetime is refused, and a restart keeps
+    the record. A row left unconsumed by a start before this release is consumed too.
+    """
     now = now or datetime.now(UTC)
+    if expires_at <= now:
+        return False
+    state_hash = hashlib.sha256(state.encode()).hexdigest()
     with write_scope() as session:
         _purge(session, now)
-        live = session.scalar(
-            select(func.count())
-            .select_from(OidcLoginTransaction)
-            .where(OidcLoginTransaction.consumed_at.is_(None), OidcLoginTransaction.expires_at > now)
-        )
-        if live >= MAX_LIVE_TRANSACTIONS:
-            return False
-        session.add(OidcLoginTransaction(state_hash=hashlib.sha256(state.encode()).hexdigest(), expires_at=expires_at))
-        return True
-
-
-def consume_login_transaction(state: str, *, now=None) -> bool:
-    now = now or datetime.now(UTC)
-    with write_scope() as session:
-        _purge(session, now)
-        result = session.execute(
-            update(OidcLoginTransaction)
-            .where(
-                OidcLoginTransaction.state_hash == hashlib.sha256(state.encode()).hexdigest(),
-                OidcLoginTransaction.consumed_at.is_(None),
-                OidcLoginTransaction.expires_at > now,
+        statement = (
+            insert(OidcLoginTransaction)
+            .values(state_hash=state_hash, expires_at=expires_at, consumed_at=now)
+            .on_conflict_do_update(
+                index_elements=[OidcLoginTransaction.state_hash],
+                set_={"consumed_at": now},
+                where=OidcLoginTransaction.consumed_at.is_(None) & (OidcLoginTransaction.expires_at > now),
             )
-            .values(consumed_at=now)
         )
-        return result.rowcount == 1
+        return session.execute(statement).rowcount == 1

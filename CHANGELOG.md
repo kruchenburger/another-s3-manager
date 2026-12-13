@@ -53,6 +53,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   response echoed back in web or MCP errors: the answer is a fixed "could not read"
   message (HTTP 502), and only the error class is logged. Connection errors name the
   endpoint's scheme, host and port, never the request path.
+- Starting an SSO login no longer writes a server-side record, and the 10,000-record
+  cap on pending SSO logins is gone: about 17 anonymous requests per second to
+  `GET /api/auth/oidc/login` could keep that cap full and lock every user out of SSO.
+  The signed transaction cookie already carries the state, nonce and PKCE verifier;
+  ASM now records a state only when a callback consumes it, so each state still works
+  once, across restarts.
 
 ## [1.4.1] - 2026-12-13
 

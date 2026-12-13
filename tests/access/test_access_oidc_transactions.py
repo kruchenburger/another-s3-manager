@@ -67,12 +67,11 @@ def test_entropy_pkce_and_three_independent_cookie_limit(oidc, monkeypatch):
 
 def test_atomic_consume_has_one_winner():
     now = datetime.now(UTC)
-    access.register_login_transaction("state", now + timedelta(minutes=5), now=now)
     start = Barrier(2)
 
     def consume():
         start.wait(timeout=10)
-        return access.consume_login_transaction("state", now=now)
+        return access.consume_login_transaction("state", now + timedelta(minutes=5), now=now)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         a, b = pool.submit(consume), pool.submit(consume)
@@ -81,17 +80,27 @@ def test_atomic_consume_has_one_winner():
 
 def test_consumed_transaction_survives_restart():
     now = datetime.now(UTC)
-    access.register_login_transaction("state", now + timedelta(minutes=5), now=now)
-    assert access.consume_login_transaction("state", now=now)
+    expires = now + timedelta(minutes=5)
+    assert access.consume_login_transaction("state", expires, now=now)
     reset_engine_for_tests()
-    assert not access.consume_login_transaction("state", now=now)
+    assert not access.consume_login_transaction("state", expires, now=now)
 
 
 def test_expired_transaction_cannot_consume():
     now = datetime.now(UTC)
-    access.register_login_transaction("state", now, now=now)
-    assert not access.consume_login_transaction("state", now=now)
-    assert not access.consume_login_transaction("unknown", now=now)
+    assert not access.consume_login_transaction("state", now, now=now)
+    assert not access.consume_login_transaction("state", now - timedelta(seconds=1), now=now)
+
+
+def test_row_left_unconsumed_by_an_older_start_is_consumed_once():
+    import hashlib
+
+    now = datetime.now(UTC)
+    expires = now + timedelta(minutes=5)
+    with session_scope() as session:
+        session.add(OidcLoginTransaction(state_hash=hashlib.sha256(b"old").hexdigest(), expires_at=expires))
+    assert access.consume_login_transaction("old", expires, now=now)
+    assert not access.consume_login_transaction("old", expires, now=now)
 
 
 def test_purge_is_bounded_and_preserves_live_transactions():
@@ -100,12 +109,12 @@ def test_purge_is_bounded_and_preserves_live_transactions():
         session.add_all(
             [OidcLoginTransaction(state_hash=f"{i:064x}", expires_at=now - timedelta(seconds=1)) for i in range(250)]
         )
-    access.register_login_transaction("live", now + timedelta(minutes=5), now=now)
+    assert access.consume_login_transaction("live", now + timedelta(minutes=5), now=now)
     with session_scope() as session:
         assert session.scalar(select(func.count()).select_from(OidcLoginTransaction)) == 151
-    assert access.consume_login_transaction("live", now=now)
+    assert access.consume_login_transaction("other", now + timedelta(minutes=5), now=now)
     with session_scope() as session:
-        assert session.scalar(select(func.count()).select_from(OidcLoginTransaction)) == 51
+        assert session.scalar(select(func.count()).select_from(OidcLoginTransaction)) == 52
 
 
 def test_ledger_consume_precedes_exchange_and_survives_restart(oidc):
@@ -123,30 +132,19 @@ def test_ledger_consume_precedes_exchange_and_survives_restart(oidc):
     assert oidc.calls == 1
 
 
-def test_live_ledger_cap_refuses_start_without_insert(oidc, monkeypatch, caplog):
-    from another_s3_manager.access.oidc import transactions
-
-    monkeypatch.setattr(transactions, "MAX_LIVE_TRANSACTIONS", 3)
-    now = datetime.now(UTC)
-    with session_scope() as session:
-        # Expired and consumed rows never count towards the cap.
-        session.add(OidcLoginTransaction(state_hash="e" * 64, expires_at=now - timedelta(seconds=1)))
-        session.add(OidcLoginTransaction(state_hash="c" * 64, expires_at=now + timedelta(minutes=5), consumed_at=now))
-    for _ in range(3):
-        assert access.start_oidc_login("/", {}).code is None
+def test_anonymous_starts_write_nothing_and_never_lock_sso_out(oidc):
+    """C-03: starts are stateless, so no number of them can refuse the next one."""
 
     def count():
         with session_scope() as session:
             return session.scalar(select(func.count()).select_from(OidcLoginTransaction))
 
     before = count()
-    refused = access.start_oidc_login("/", {})
-    assert refused.code == "OIDC_UNAVAILABLE"
-    assert refused.redirect == "/login"
-    assert not any(operation.max_age for operation in refused.cookies)
+    for _ in range(200):
+        assert access.start_oidc_login("/", {}).code is None
     assert count() == before
-    assert "category=ledger_full" in caplog.text
-    # Below the cap a start inserts again.
-    monkeypatch.setattr(transactions, "MAX_LIVE_TRANSACTIONS", 4)
-    assert access.start_oidc_login("/", {}).code is None
+    # A real user's start and callback still work after the flood, exactly once.
+    query, cookies = begin(oidc)
+    assert asyncio.run(access.complete_oidc_login(query, cookies)).session
     assert count() == before + 1
+    assert asyncio.run(access.complete_oidc_login(query, cookies)).session is None

@@ -77,7 +77,9 @@ from the workspace root when shared tooling is required.
   claim or `upn`/`unique_name`. Errors name `rules[i]` (zero-based) and the
   claim, never the value. `email`/`hd` rules need `email_verified: true`;
   `username_claim` is not an access rule. File reload
-  is authoritative (no omission merge). At most 10,000 live login transactions.
+  is authoritative (no omission merge). A start writes nothing server-side (the signed
+  transaction cookie carries state, nonce, PKCE verifier and expiry); the ledger records
+  a state hash only when a callback consumes it, with no global cap (C-03).
 - Logout clears ASM's cookie only: it neither ends the IdP session nor revokes a
   copied cookie. Disable prevents JIT recreation; Delete does not. No linking,
   UserInfo, RP logout, MCP OAuth or background IdP sync is implemented here.
@@ -234,7 +236,7 @@ call it and translate its error.
 - Tables: `users`, `user_roles` (junction), `bans` (FK → users with CASCADE), `api_tokens` (FK CASCADE → users; stores SHA-256 hash of plaintext token, `is_read_only`, `max_read_bytes`, `revoked_at`), `user_identities`, `oidc_login_transactions`
 - Users additionally store `auth_source`, `is_disabled`, `auth_generation`, `session_epoch`, nullable `sso_authz_valid_until` and nullable `mapping_mode_applied` (`sync`/`initial`). Applied-sync freshness and login-applied mode transitions are enforced by Access.
 - Generation storage stays nullable for N-1-shaped inserts. New users get a random generation; a legacy NULL is materialized atomically before a Principal is returned.
-- Identity links have unique issuer/subject and user/issuer constraints with user-delete cascade. The login ledger stores only SHA-256 state hashes and timestamps, is consumed atomically once, and purges at most 100 expired rows per operation.
+- Identity links have unique issuer/subject and user/issuer constraints with user-delete cascade. The login ledger stores only SHA-256 hashes of consumed states and timestamps (an atomic upsert accepts each state once, until the transaction's own expiry), and purges at most 100 expired rows per operation. Starts write no row.
 - Migration `c131a001` follows `35173f08b83b`. Downgrade is test/dev-only and loses the new security fields, identities and ledger. A previous image cannot start on this revision; production recovery is a forward fix or restoring a consistent pre-release backup, losing later changes.
 - Module: `database.py` (engine + `session_scope()`), `models.py` (ORM)
 - Auto-migration from `users.json` / `bans.json` on first startup (legacy files renamed to `*.migrated.bak`)
