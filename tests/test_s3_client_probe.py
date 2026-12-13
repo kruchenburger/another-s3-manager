@@ -308,7 +308,7 @@ def test_probe_raises_when_all_allowed_buckets_fail(monkeypatch, tmp_path):
                 "secret_access_key": "y",
                 "endpoint_url": "https://acct.r2.cloudflarestorage.com",
                 "region": "auto",
-                "allowed_buckets": ["a", "b"],
+                "allowed_buckets": ["archive-a", "archive-b"],
             }
         ]
     }
@@ -337,7 +337,7 @@ def test_probe_raises_when_all_allowed_buckets_fail(monkeypatch, tmp_path):
 
     # Message should list which buckets were tried so admins can debug.
     msg = str(exc_info.value)
-    assert "a" in msg and "b" in msg
+    assert "archive-a" in msg and "archive-b" in msg
     assert _cached("AllGone") is None
 
 

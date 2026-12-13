@@ -71,11 +71,29 @@ def test_bucket_role_validation_codes(app_client, mocker, role, actor, expected)
     _assert_bucket_role_validation(app_client, mocker, "files", role, actor, expected)
 
 
+def test_invalid_allowlist_rejected_before_save_or_grant_pruning(app_client, mocker):
+    from another_s3_manager import config
+
+    _, headers = login(app_client)
+    payload = config.file_config()
+    before = config.CONFIG_FILE.read_bytes()
+    payload["roles"].append({"name": "Reports", "type": "default", "allowed_buckets": "team-data"})
+    prune = mocker.patch("another_s3_manager.users.prune_role_grants")
+
+    response = app_client.post("/api/config", json=payload, headers=headers)
+
+    assert response.status_code == 422, response.text
+    detail = response.json()["detail"]
+    assert "Reports" in detail and "allowed_buckets" in detail
+    prune.assert_not_called()
+    assert config.CONFIG_FILE.read_bytes() == before
+
+
 def test_explicit_role_lists_configured_buckets(app_client, mocker):
     from another_s3_manager.config import load_config, save_config
 
     config = load_config()
-    config["roles"][0]["allowed_buckets"] = ["test-bucket"]
+    config["roles"][0]["allowed_buckets"] = [" Test-Bucket "]
     save_config(config)
     create_user("member", password="password123", allowed_roles=["Default"])
     _, headers = login(app_client, "member", "password123")
@@ -83,6 +101,7 @@ def test_explicit_role_lists_configured_buckets(app_client, mocker):
     response = bucket_request(app_client, "buckets", "Default", headers)
     assert response.status_code == 200
     assert response.json() == ["test-bucket"]
+    assert app_client.get("/api/buckets/bucket/files?role=Default", headers=headers).status_code == 403
     factory.assert_not_called()
 
 

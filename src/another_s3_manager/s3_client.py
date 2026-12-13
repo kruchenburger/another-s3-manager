@@ -1295,20 +1295,22 @@ def list_objects_recursive_for_role(
     max_keys = max(1, min(max_keys, max_page_size))
 
     def fetch(s3_client) -> Dict[str, Any]:
-        kwargs: Dict[str, Any] = {
-            "Bucket": bucket,
-            "Prefix": prefix,
-            "MaxKeys": min(max_keys, 1000),  # per-call cap
-        }
-        if continuation_token:
-            kwargs["ContinuationToken"] = continuation_token
-
         files: list = []
-        next_token: Optional[str] = None
-        is_truncated = False
+        token = continuation_token
+        step = storage.PageContinuation(done=False, is_truncated=False, next_token=None)
 
-        # Paginate up to max_keys total. Stop early once we have enough.
-        while True:
+        # Paginate up to max_keys total. Each request asks for at most the
+        # remaining budget (storage.remaining_page_size), so every page is
+        # consumed whole and S3's NextContinuationToken resumes exactly after it.
+        while not step.done:
+            kwargs: Dict[str, Any] = {
+                "Bucket": bucket,
+                "Prefix": prefix,
+                "MaxKeys": storage.remaining_page_size(max_keys, len(files)),
+            }
+            if token:
+                kwargs["ContinuationToken"] = token
+
             resp = s3_client.list_objects_v2(**kwargs)
             for obj in resp.get("Contents", []) or []:
                 # Skip empty "directory marker" objects (key ends with /).
@@ -1321,21 +1323,17 @@ def list_objects_recursive_for_role(
                         "last_modified": obj["LastModified"].isoformat(),
                     }
                 )
-                if len(files) >= max_keys:
-                    break
 
-            if len(files) >= max_keys:
-                # Caller asked for at most max_keys; signal truncation if S3
-                # also has more or we cut mid-page.
-                is_truncated = bool(resp.get("IsTruncated")) or len(resp.get("Contents", []) or []) >= kwargs["MaxKeys"]
-                next_token = resp.get("NextContinuationToken") if is_truncated else None
-                break
+            step = storage.page_continuation(
+                s3_truncated=bool(resp.get("IsTruncated")),
+                s3_next_token=resp.get("NextContinuationToken"),
+                collected=len(files),
+                limit=max_keys,
+            )
+            token = step.next_token
 
-            if resp.get("IsTruncated"):
-                kwargs["ContinuationToken"] = resp["NextContinuationToken"]
-                continue
-
-            break
+        is_truncated = step.is_truncated
+        next_token = step.next_token
 
         return {
             "files": files,
@@ -1858,12 +1856,11 @@ def list_objects_client_load_for_role(
             pages += 1
             # Cap MaxKeys at the remaining budget so the S3 page boundary aligns
             # with the chunk boundary and the continuation token is correct.
-            remaining = max_client_load - (len(directories) + len(files))
             kwargs: Dict[str, Any] = {
                 "Bucket": bucket,
                 "Prefix": s3_prefix,
                 "Delimiter": "/",
-                "MaxKeys": min(1000, remaining),
+                "MaxKeys": storage.remaining_page_size(max_client_load, len(directories) + len(files)),
             }
             if token:
                 kwargs["ContinuationToken"] = token
@@ -1897,17 +1894,19 @@ def list_objects_client_load_for_role(
                     }
                 )
 
-            if resp.get("IsTruncated"):
-                token = resp.get("NextContinuationToken")
-                if (len(directories) + len(files)) >= max_client_load or pages >= max_pages:
-                    truncated = True
-                    next_token = token
-                    break
-                # else loop to pull the next S3 page into this same chunk
-            else:
-                truncated = False
-                next_token = None
+            step = storage.page_continuation(
+                s3_truncated=bool(resp.get("IsTruncated")),
+                s3_next_token=resp.get("NextContinuationToken"),
+                collected=len(directories) + len(files),
+                limit=max_client_load,
+                out_of_requests=pages >= max_pages,
+            )
+            token = step.next_token
+            if step.done:
+                truncated = step.is_truncated
+                next_token = step.next_token
                 break
+            # else loop to pull the next S3 page into this same chunk
 
         directories.sort(key=lambda d: d["name"].lower())
         files.sort(key=lambda f: f["name"].lower())
@@ -1982,9 +1981,41 @@ def get_object_metadata_for_role(role: str, bucket: str, path: str, user_dict: D
     return execute_with_s3_retry(validated_role, "head", do_head)
 
 
-def read_object_for_role(role: str, bucket: str, path: str, user_dict: Dict[str, Any]) -> bytes:
+def _read_at_most(body: Any, limit: int) -> bytes:
+    """Read at most ``limit`` bytes from a streaming body, then close it (never the whole stream)."""
+    try:
+        return body.read(limit)
+    finally:
+        close = getattr(body, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:  # noqa: BLE001 - closing is best effort; the bytes are already read
+                pass
+
+
+def _reported_object_size(response: Dict[str, Any]) -> Optional[int]:
+    """The full object size from a ranged GET's ``ContentRange`` ("bytes 0-9/1234"), if reported."""
+    content_range = response.get("ContentRange")
+    if isinstance(content_range, str) and "/" in content_range:
+        total = content_range.rsplit("/", 1)[1].strip()
+        if total.isdigit():
+            return int(total)
+    return None
+
+
+def read_object_for_role(
+    role: str, bucket: str, path: str, user_dict: Dict[str, Any], *, max_bytes: Optional[int] = None
+) -> bytes:
     """
-    Download and return the full body of an object in `bucket` at `path`.
+    Download and return the body of an object in `bucket` at `path`.
+
+    With ``max_bytes`` (the MCP read cap) the read is bounded whatever the object became
+    since any earlier HEAD: the GET asks for ``Range: bytes=0-<max_bytes>`` and at most
+    ``max_bytes + 1`` bytes are read from the stream, so a storage that ignores the range
+    can't make ASM load more. ``storage.ReadTooLarge`` is raised when the reported size or
+    the bytes received exceed the cap. An empty object answers a ranged GET with 416, which
+    is an empty body.
 
     Raises PermissionError on role/bucket access violation.
     Raises FileNotFoundError if the object does not exist.
@@ -1998,20 +2029,35 @@ def read_object_for_role(role: str, bucket: str, path: str, user_dict: Dict[str,
     validated_role = validate_role_access(role, user_dict)
 
     def do_get(s3_client):
+        reported = None
         try:
-            response = s3_client.get_object(Bucket=bucket, Key=path)
-            body: bytes = response["Body"].read()
+            if max_bytes is None:
+                response = s3_client.get_object(Bucket=bucket, Key=path)
+                body: bytes = response["Body"].read()
+            else:
+                try:
+                    response = s3_client.get_object(Bucket=bucket, Key=path, Range=f"bytes=0-{max_bytes}")
+                except _ClientError as e:
+                    if e.response.get("Error", {}).get("Code", "") == "InvalidRange":
+                        return b"", 0  # bytes=0-N is unsatisfiable only for an empty object
+                    raise
+                reported = _reported_object_size(response)
+                body = _read_at_most(response["Body"], max_bytes + 1)
             s3_bytes_total.labels(
                 role=safe_role_label(validated_role or "unknown"), bucket=bucket, direction="download"
             ).inc(len(body))
-            return body
+            return body, reported
         except _ClientError as e:
             error_code = e.response.get("Error", {}).get("Code", "") if hasattr(e, "response") else ""
             if error_code in {"404", "NoSuchKey"}:
                 raise FileNotFoundError(f"Object '{path}' not found in bucket '{bucket}'") from e
             raise
 
-    return execute_with_s3_retry(validated_role, "get", do_get)
+    body, reported = execute_with_s3_retry(validated_role, "get", do_get)
+    if max_bytes is not None:
+        # The cap is checked on what the GET reported and received, not on an earlier HEAD.
+        storage.check_read_size(max(reported or 0, len(body)), max_bytes)
+    return body
 
 
 def iter_object_for_role(
@@ -2102,7 +2148,8 @@ def read_object_range_for_role(
     def do_get_range(s3_client):
         try:
             response = s3_client.get_object(Bucket=bucket, Key=path, Range=f"bytes={start}-{end}")
-            body: bytes = response["Body"].read()
+            # Never trust the storage to honour Range: read the requested span and no more.
+            body: bytes = _read_at_most(response["Body"], end - start + 1)
             s3_bytes_total.labels(
                 role=safe_role_label(validated_role or "unknown"), bucket=bucket, direction="download"
             ).inc(len(body))

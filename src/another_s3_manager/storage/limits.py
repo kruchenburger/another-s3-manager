@@ -2,7 +2,7 @@
 
 from typing import Literal
 
-from another_s3_manager.storage.errors import PresignedTtlOutOfRange, UploadTooLarge
+from another_s3_manager.storage.errors import PresignedTtlOutOfRange, ReadTooLarge, UploadTooLarge
 
 # Shortest presigned-link lifetime ASM grants (seconds): links under a minute are refused or clamped.
 PRESIGNED_URL_MIN_TTL = 60
@@ -12,6 +12,12 @@ def check_upload_size(size: int, limit: int) -> None:
     """An upload may be exactly ``limit`` bytes; one byte more is refused."""
     if size > limit:
         raise UploadTooLarge(size, limit)
+
+
+def check_read_size(size: int, limit: int) -> None:
+    """A read may return exactly ``limit`` bytes; one byte more is refused."""
+    if size > limit:
+        raise ReadTooLarge(size, limit)
 
 
 def clamp_presigned_ttl(value: int, max_ttl: int) -> int:
