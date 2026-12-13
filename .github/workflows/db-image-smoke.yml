@@ -1,0 +1,62 @@
+name: DB image smoke
+
+# Starts a PUBLISHED image with PostgreSQL or MySQL and walks the documented
+# path: SQLite install -> asm db copy -> server database, plus a fresh install
+# on the server database. Nothing is built; see scripts/ci/db-image-smoke.sh.
+on:
+  workflow_dispatch:
+    inputs:
+      image:
+        description: Published image to test
+        required: true
+        default: ghcr.io/kruchenburger/another-s3-manager:6b052ed
+  pull_request:
+    paths:
+      - .github/workflows/db-image-smoke.yml
+      - scripts/ci/db-image-smoke.sh
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    name: smoke (${{ matrix.engine }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [postgres, mysql]
+    env:
+      # pull_request has no inputs: fall back to the default image.
+      IMAGE: ${{ inputs.image || 'ghcr.io/kruchenburger/another-s3-manager:6b052ed' }}
+      ENGINE: ${{ matrix.engine }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Run image smoke
+        env:
+          LOG_DIR: ${{ runner.temp }}/db-image-smoke-logs
+        run: |
+          mkdir -p "$LOG_DIR"
+          docker compose version
+          bash scripts/ci/db-image-smoke.sh "$ENGINE" "$IMAGE" 2>&1 | tee "$LOG_DIR/script.log"
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: db-image-smoke-${{ matrix.engine }}
+          path: ${{ runner.temp }}/db-image-smoke-logs/
+          if-no-files-found: ignore
