@@ -17,7 +17,7 @@ docker run -d --name asm -p 127.0.0.1:8080:8080 \
 unset ADMIN_PASSWORD
 ```
 
-The volume holds the database, the configuration and the generated signing
+The volume holds the default SQLite database, the configuration and the generated signing
 key. Keep it when you replace the container.
 
 ## Docker Compose
@@ -30,6 +30,10 @@ key. Keep it when you replace the container.
    `COOKIE_SECURE: "false"`.
 4. Run `docker compose up -d`.
 
+For [PostgreSQL or MySQL](database.md), configure the database before
+step 4. If you already have SQLite users, follow the
+[copy procedure](database.md#move-from-sqlite) before switching.
+
 ## First connection
 
 1. Open <http://127.0.0.1:8080> and sign in as `admin`.
@@ -38,6 +42,9 @@ key. Keep it when you replace the container.
 3. Pick the role and bucket in the sidebar and open a known file.
 4. In **Admin Console → Users**, grant the role to a non-admin user. Sign in
    as that user and check the bucket list. Admins see every role.
+
+If you use a custom endpoint, review the [storage endpoint policy](endpoint-policy.md)
+before giving other admins access.
 
 ## The admin password
 

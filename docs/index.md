@@ -21,12 +21,14 @@ per bucket; users need no AWS credentials.
   connection with a bucket list. Sign in locally or with [OIDC](sso.md).
 - [MCP server](mcp.md) for AI agents, with per-user tokens.
 - [Prometheus metrics](observability.md).
+- Keep users in SQLite or [use PostgreSQL or MySQL](database.md).
+- [Restrict private storage endpoints](endpoint-policy.md) for file roles.
 
 ## What it doesn't
 
 - No bucket creation, policies, versioning or lifecycle. Use your provider's tools.
 - No folder-level rules and no per-user upload or delete switches.
 - Blocking deletion still allows overwrites.
-- One instance with SQLite. No replicas.
+- One instance on every database engine. No replicas.
 
 [FAQ](faq.md) · [Release notes](changelog.md)

@@ -40,6 +40,7 @@ For a `docker compose` setup see [`docker-compose.example.yml`](docker-compose.e
 ## Features
 
 - **Multi-provider** — connect AWS accounts, MinIO, R2, Wasabi in one UI
+- **Database** — SQLite by default, optional [PostgreSQL 15+ or MySQL 8.4+](docs/database.md)
 - **Multi-account** — switch between roles (default credentials, named profiles, assume role, direct keys)
 - **Fast file browser** — table + grid views with image thumbnails; virtualized lists stay smooth in 10k+ object folders
 - **Upload & download** — single files, multiple files, or entire folders; drag-and-drop supported
@@ -78,7 +79,7 @@ credentials stay on the server, and AI agents connect through MCP with the token
 
 **What ASM is not:** an admin console. It works with the data inside buckets (browse, upload, move, share) and does
 no bucket administration: no creating or deleting buckets, no policies, versioning, lifecycle or encryption settings.
-Other limits: a single instance on SQLite and a ~59 MB image. Access control is per bucket: a role cannot be limited
+Other limits: one instance per database, on any engine, and a ~69 MB image. Access control is per bucket: a role cannot be limited
 to a prefix, and deletion is switched on or off per instance or per role, not per user.
 
 ## Configuration
@@ -153,7 +154,11 @@ Every other request body (JSON and form routes, sign-in included) is capped at
 | `ADMIN_PASSWORD_FORCE`            | One-shot override: `1`/`true`/`yes` makes the next start apply `ADMIN_PASSWORD` even over a UI- or CLI-set password. Remove it afterwards                        | unset                |
 | `PORT`                            | Server port                                                                                                                                                      | `8080`               |
 | `AWS_REGION`                      | Default AWS region                                                                                                                                               | from env             |
-| `DATA_DIR`                        | Directory for SQLite DB and runtime data                                                                                                                         | `/app/data`          |
+| `DATA_DIR`                        | Persistent directory for configuration, the generated signing key and the default SQLite database                                                                | `/app/data`          |
+| `DATABASE_URL`                    | [Database URL](docs/database.md). Unset or empty uses SQLite at `<DATA_DIR>/another_s3_manager.db`                                                               | unset                |
+| `DATABASE_URL_FILE`               | File containing the URL. Takes precedence over `DATABASE_URL`. Empty or unreadable files stop startup                                                            | unset                |
+| `ASM_DB_MIGRATE_ON_START`         | `true` creates or upgrades the schema. `false` requires an up-to-date database at startup                                                                        | `true`               |
+| `ASM_ALLOWED_STORAGE_ORIGINS`     | [Storage endpoint policy](docs/endpoint-policy.md). Unset or empty keeps compatible mode. Use comma-separated origins or `none` for strict mode                  | unset                |
 | `MAX_FILE_SIZE`                   | Max upload size in bytes                                                                                                                                         | `104857600` (100 MB) |
 | `DISABLE_DELETION`                | Disable delete operations                                                                                                                                        | `false`              |
 | `COOKIE_SECURE`                   | Auth cookie `Secure` flag — set to `false` for local HTTP, `true` for HTTPS prod                                                                                 | `true`               |
@@ -341,16 +346,17 @@ FastAPI's `/docs` page does not load its schema under a prefix.
 
 ## Storage
 
-User accounts, ban records, and authentication state live in a SQLite database
-(`<DATA_DIR>/another_s3_manager.db`). On first startup, if legacy
-`users.json` or `bans.json` files are present, they are auto-imported
-into the database and renamed to `*.migrated.bak` (kept as backup).
+User accounts, grants, bans, tokens and SSO identities live in SQLite by
+default (`<DATA_DIR>/another_s3_manager.db`). SQLite alone imports legacy
+`users.json` and `bans.json` files and renames them to `*.migrated.bak`.
 
 Configuration (`config.json`) remains a file — it's admin-edited
 infrequently and benefits from human readability.
 
-DB schema is managed via Alembic. Migrations run at startup
-(`alembic upgrade head`).
+ASM manages the schema at startup by default. `asm db status` reports the
+current revision. To move existing users to PostgreSQL or MySQL, follow the
+[copy and recovery instructions](docs/database.md#move-from-sqlite). Run
+`asm db copy` with ASM stopped. MariaDB is unsupported.
 
 **Upgrading from v0.1.x?** The upgrade is seamless (same volume, same env),
 with one caveat: the container now runs as a non-root user, so a data volume
@@ -359,12 +365,16 @@ created by v0.1.x needs a one-time ownership fix. See the upgrade note in
 
 ## Docker Compose
 
-Two compose files ship with the repo:
+Choose a base file.
 
 - [`docker-compose.yml`](docker-compose.yml) — local dev. Builds the image from source,
   bind-mounts `./data` for persistence.
 - [`docker-compose.example.yml`](docker-compose.example.yml) — self-host template. Pulls a
   published image from GHCR. Copy this onto a server, set `JWT_SECRET_KEY`, run.
+
+To add a database service, [prepare the secrets](docs/database.md#set-up-compose)
+and use either the [PostgreSQL](docker/docker-compose.postgres.yml) or
+[MySQL](docker/docker-compose.mysql.yml) overlay.
 
 For per-developer overrides (mounting `~/.aws` for SSO profiles, custom volumes, etc.)
 copy [`docker-compose.override.example.yml`](docker-compose.override.example.yml) to
@@ -372,9 +382,9 @@ copy [`docker-compose.override.example.yml`](docker-compose.override.example.yml
 
 ## Kubernetes
 
-The container is Kubernetes-ready: read-only `config.json` mount via ConfigMap is supported,
-SQLite DB lives under `DATA_DIR` (mount a PVC there), and secrets like `JWT_SECRET_KEY` come
-from env. No Helm chart is published yet.
+Run one replica and mount a PVC at `DATA_DIR`. A read-only `config.json`
+ConfigMap is supported. For a server database, [mount the URL as a Secret](docs/database.md#kubernetes).
+No Helm chart is published yet.
 
 ## Development
 
