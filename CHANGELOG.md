@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- MCP `list_files` with `recursive=true` no longer skips keys when a listing spans
+  several pages: each S3 request now asks only for what is left of `max_keys`, so
+  following `next_continuation_token` returns every key exactly once (before, 2 200
+  keys at `max_keys=1500` came back as 1 700). A last page that is exactly full now
+  reports `is_truncated: false` instead of `true` without a token.
+
 ### Security
 
 - A role's `allowed_buckets` must be a JSON list of bucket names (or `null`/`[]` for every

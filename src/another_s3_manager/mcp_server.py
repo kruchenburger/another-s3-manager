@@ -864,9 +864,9 @@ async def list_files(
             # bound the non-recursive branch too — see the module comment
             # above): floors of 1 on both keys; the ceiling wins over the
             # default page size; an agent-supplied max_keys is clamped to
-            # the ceiling, never rejected. Per-S3-request MaxKeys stays
-            # min(effective, 1000) inside the recursive helper — S3's own
-            # limit, not configurable.
+            # the ceiling, never rejected. Per-S3-request MaxKeys is the
+            # remaining budget capped at 1000 inside the recursive helper
+            # (storage.remaining_page_size) — S3's own limit, not configurable.
             page_size = max(1, int(config.get("mcp_list_page_size", 1000)))
             ceiling = max(1, int(config.get("mcp_list_max_page_size", 10_000)))
             # Floor of 1 on the RESULT too, not just the two config inputs: an
