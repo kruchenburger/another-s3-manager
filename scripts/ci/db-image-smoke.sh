@@ -323,7 +323,9 @@ TOKEN="$(curl -s -b "$SMOKE_JAR" -H "X-CSRF-Token: $SMOKE_CSRF" -H 'Content-Type
   -X POST "$BASE/api/me/tokens" -d '{"name":"smoke-mcp"}' | jq -r '.token_plaintext // empty' 2>/dev/null || true)"
 [ -n "$TOKEN" ] || die "smoke could not create an MCP token"
 ok "smoke creates an MCP token"
-INIT="$(mcp_init "$TOKEN")"
+# Not $(...): mcp_init must set MCP_SESSION in this shell, not in a subshell.
+mcp_init "$TOKEN" >"$WORK/mcp-init.json"
+INIT="$(cat "$WORK/mcp-init.json")"
 contains "MCP initialize on SQLite" '"serverInfo"' "$INIT"
 contains "MCP list_files on SQLite sees phase-a.txt" "phase-a.txt" \
   "$(mcp_tool "$TOKEN" 2 list_files "{\"role\":\"$ROLE\",\"bucket\":\"$BUCKET\"}")"
@@ -351,8 +353,9 @@ contains "copy --help lists --replace and --yes" "--yes" "$HELP_OUT"
 step "docs: \$C stop app" C stop app
 step "docs: \$C up -d db" C up -d db
 
+# The -shm file is SQLite's shared-memory index, rewritten by any reader; data lives in .db and .db-wal.
 sqlite_sums() {
-  docker run --rm -v "$ROOT/data:/d:ro" alpine:3 sh -c 'cd /d && sha256sum another_s3_manager.db*' 2>&1 || true
+  docker run --rm -v "$ROOT/data:/d:ro" alpine:3 sh -c 'cd /d && sha256sum another_s3_manager.db another_s3_manager.db-wal 2>/dev/null' 2>&1 || true
 }
 SUMS_BEFORE="$(sqlite_sums)"
 
@@ -404,7 +407,9 @@ ADMIN_CSRF="$(csrf "$BASE" "$ADMIN_JAR")"
 check "smoke login with the old password" 200 "$(login "$BASE" "$SMOKE_JAR" smoke "$SMOKE_PW")"
 SMOKE_CSRF="$(csrf "$BASE" "$SMOKE_JAR")"
 
-INIT="$(mcp_init "$TOKEN")"
+# Not $(...): mcp_init must set MCP_SESSION in this shell, not in a subshell.
+mcp_init "$TOKEN" >"$WORK/mcp-init.json"
+INIT="$(cat "$WORK/mcp-init.json")"
 contains "phase A MCP token: initialize" '"serverInfo"' "$INIT"
 OUT="$(mcp_tool "$TOKEN" 2 list_buckets "{\"role\":\"$ROLE\"}")"
 contains "phase A MCP token: list_buckets sees '$BUCKET'" "$BUCKET" "$OUT"

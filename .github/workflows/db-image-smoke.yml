@@ -49,6 +49,8 @@ jobs:
         env:
           LOG_DIR: ${{ runner.temp }}/db-image-smoke-logs
         run: |
+          # Keep the script's exit code through the tee pipe.
+          set -o pipefail
           mkdir -p "$LOG_DIR"
           docker compose version
           bash scripts/ci/db-image-smoke.sh "$ENGINE" "$IMAGE" 2>&1 | tee "$LOG_DIR/script.log"
