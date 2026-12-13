@@ -102,12 +102,25 @@ modules = [
 ignore_imports = ["another_s3_manager.main -> another_s3_manager.mcp_server"]
 
 [[tool.importlinter.contracts]]
+id = "mcp-errors-no-adapters"
+name = "MCP error translation imports no adapter or S3 client"
+type = "forbidden"
+source_modules = ["another_s3_manager.mcp_errors"]
+forbidden_modules = [
+    "another_s3_manager.main",
+    "another_s3_manager.mcp_server",
+    "another_s3_manager.reset_admin_password",
+    "another_s3_manager.s3_client",
+]
+
+[[tool.importlinter.contracts]]
 id = "access-no-adapters"
 name = "Access depends on no adapter, no storage and no web/MCP framework"
 type = "forbidden"
 source_modules = ["another_s3_manager.access"]
 forbidden_modules = [
     "another_s3_manager.main",
+    "another_s3_manager.mcp_errors",
     "another_s3_manager.mcp_server",
     "another_s3_manager.reset_admin_password",
     "another_s3_manager.auth",
@@ -147,6 +160,7 @@ source_modules = [
     "another_s3_manager.errors",
     "another_s3_manager.logging_setup",
     "another_s3_manager.main",
+    "another_s3_manager.mcp_errors",
     "another_s3_manager.mcp_server",
     "another_s3_manager.metrics",
     "another_s3_manager.migration",
@@ -193,6 +207,7 @@ source_modules = [
 ]
 forbidden_modules = [
     "another_s3_manager.main",
+    "another_s3_manager.mcp_errors",
     "another_s3_manager.mcp_server",
     "another_s3_manager.reset_admin_password",
 ]
@@ -232,6 +247,7 @@ type = "forbidden"
 source_modules = ["another_s3_manager.storage"]
 forbidden_modules = [
     "another_s3_manager.main",
+    "another_s3_manager.mcp_errors",
     "another_s3_manager.mcp_server",
     "another_s3_manager.reset_admin_password",
     "another_s3_manager.auth",
@@ -268,6 +284,7 @@ source_modules = [
     "another_s3_manager.errors",
     "another_s3_manager.logging_setup",
     "another_s3_manager.main",
+    "another_s3_manager.mcp_errors",
     "another_s3_manager.mcp_server",
     "another_s3_manager.metrics",
     "another_s3_manager.migration",
@@ -299,6 +316,7 @@ type = "forbidden"
 source_modules = ["another_s3_manager.accounts"]
 forbidden_modules = [
     "another_s3_manager.main",
+    "another_s3_manager.mcp_errors",
     "another_s3_manager.mcp_server",
     "another_s3_manager.reset_admin_password",
     "another_s3_manager.auth",
@@ -334,6 +352,7 @@ source_modules = [
     "another_s3_manager.errors",
     "another_s3_manager.logging_setup",
     "another_s3_manager.main",
+    "another_s3_manager.mcp_errors",
     "another_s3_manager.mcp_server",
     "another_s3_manager.metrics",
     "another_s3_manager.migration",
