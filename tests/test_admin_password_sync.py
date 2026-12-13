@@ -541,6 +541,9 @@ def _fresh_main(monkeypatch, tmp_path):
 
     data_dir = tmp_path / "startup-data"
     data_dir.mkdir()
+    # These multi-boot tests rely on a fresh SQLite file for each DATA_DIR.
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("DATABASE_URL_FILE", raising=False)
     monkeypatch.setenv("DATA_DIR", str(data_dir))
     monkeypatch.setenv("JWT_SECRET_KEY", "test-secret-key")
 

@@ -8,6 +8,18 @@ from alembic.config import Config
 from another_s3_manager import database
 
 
+class DatabaseStartupError(RuntimeError):
+    """Safe diagnostic for the startup adapter."""
+
+
+def check_startup_database() -> None:
+    """Reject unsupported targets before Access initializes its engine."""
+    try:
+        database.get_engine(for_startup=True)
+    except database.DatabaseError as error:
+        raise DatabaseStartupError(str(error)) from None
+
+
 def ensure_schema() -> None:
     """Run `alembic upgrade head` programmatically.
 
@@ -30,6 +42,10 @@ def ensure_schema() -> None:
     # Skip env.py's fileConfig at startup. Its default disable_existing_loggers
     # would silence the application and uvicorn and replace the root handlers.
     cfg.config_file_name = None
-    with database.migration_connection() as connection:
+    try:
+        connection = database.migration_connection()
+    except database.DatabaseError as error:
+        raise DatabaseStartupError(str(error)) from None
+    with connection:
         cfg.attributes["connection"] = connection
         command.upgrade(cfg, "head")

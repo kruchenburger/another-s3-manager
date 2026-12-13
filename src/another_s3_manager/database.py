@@ -1,16 +1,21 @@
 """SQLAlchemy engine and session management.
 
-Sync engine for SQLite. Used by users.py and migration.py.
+Sync engines for SQLite, PostgreSQL and MySQL.
 The engine is module-level (lazy-initialized) so callers don't pass it around.
 """
 
 import logging
+import os
+import re
 import threading
 import time
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Generator, Optional
+from urllib.parse import parse_qsl
 
-from sqlalchemy import Connection, Engine, create_engine, event, pool, text
+from sqlalchemy import URL, Connection, Engine, create_engine, event, make_url, pool, text
+from sqlalchemy.exc import ArgumentError
 from sqlalchemy.orm import Session, sessionmaker
 
 from another_s3_manager.constants import SQLITE_JOURNAL_MODE, get_db_path
@@ -121,14 +126,216 @@ def _register_query_metrics(engine: Engine) -> None:
         db_errors_total.labels(operation=_statement_op(statement)).inc()
 
 
-def resolve_database_url() -> str:
-    """Resolve the current data directory for both runtime and migrations."""
-    return f"sqlite:///{get_db_path()}"
+class DatabaseError(RuntimeError):
+    """A database diagnostic safe for startup logs."""
+
+
+_DRIVERS = {
+    "postgres": "postgresql+psycopg",
+    "postgresql": "postgresql+psycopg",
+    "postgresql+psycopg": "postgresql+psycopg",
+    "mysql": "mysql+pymysql",
+    "mysql+pymysql": "mysql+pymysql",
+    "sqlite": "sqlite",
+}
+_PARAMETERS = {
+    "postgresql": ("sslmode", "sslrootcert", "sslcert", "sslkey", "connect_timeout", "application_name"),
+    "mysql": ("ssl_ca", "ssl_cert", "ssl_key", "ssl_check_hostname", "connect_timeout", "charset"),
+    "sqlite": (),
+}
+_INVALID_URL = "DATABASE_URL is not a valid database URL."
+
+
+def _database_setting() -> str:
+    filename = os.getenv("DATABASE_URL_FILE")
+    if filename is None:
+        return os.getenv("DATABASE_URL", "")
+    try:
+        value = Path(filename).read_text(encoding="utf-8").rstrip("\n")
+    except (OSError, ValueError):
+        raise DatabaseError("DATABASE_URL_FILE is set but the file cannot be read.") from None
+    if not value:
+        raise DatabaseError("DATABASE_URL_FILE is set but the file is empty.")
+    return value
+
+
+def _server_environment(backend: str) -> None:
+    if backend == "postgresql":
+        for name in ("PGHOSTADDR", "PGSERVICE", "PGSERVICEFILE"):
+            if name in os.environ:
+                raise DatabaseError(
+                    f"{name} is set in the environment and would override the server named in DATABASE_URL. Unset it."
+                )
+
+
+def resolve_database_url() -> URL:
+    """Resolve exactly one target. Never fall back after a configured URL fails."""
+    raw = _database_setting()
+    if not raw:
+        return URL.create("sqlite", database=str(get_db_path()))
+    body, _, query = raw.partition("?")
+    scheme, sep, rest = body.partition("://")
+    if not sep or not re.fullmatch(r"[a-zA-Z][\w.-]*(?:\+[\w.-]+)?", scheme) or not raw.isprintable():
+        raise DatabaseError(_INVALID_URL)
+    if scheme not in _DRIVERS:
+        engine, _, driver = scheme.partition("+")
+        if driver and engine in _DRIVERS:
+            raise DatabaseError(
+                f"DATABASE_URL names the driver '{driver}'. ASM ships psycopg for PostgreSQL and PyMySQL for MySQL: "
+                "use postgresql:// or mysql://."
+            )
+        raise DatabaseError(
+            f"DATABASE_URL uses the unsupported scheme '{engine}'. Supported: sqlite, postgresql, mysql."
+        )
+    try:
+        url = make_url(body).set(drivername=_DRIVERS[scheme])
+    except (ArgumentError, ValueError, TypeError):
+        raise DatabaseError(_INVALID_URL) from None
+    backend = url.get_backend_name()
+    allowed = _PARAMETERS[backend]
+    # SQLAlchemy drops blank values. Check even an empty override before handing it the URL.
+    params = {}
+    for key, value in parse_qsl(query, keep_blank_values=True):
+        if key not in allowed:
+            if not re.fullmatch(r"[\w.-]+", key):
+                raise DatabaseError(_INVALID_URL)
+            names = ", ".join(allowed) or "none"
+            raise DatabaseError(
+                f"DATABASE_URL has the unsupported parameter '{key}'. Supported for {backend}: {names}."
+            )
+        if key in params or not value or "\0" in value:
+            raise DatabaseError(_INVALID_URL)
+        params[key] = value
+    if backend == "sqlite":
+        if not rest.startswith("/") or not url.database or url.database == ":memory:":
+            raise DatabaseError(_INVALID_URL)
+        return url
+    if not url.host or not url.database:
+        raise DatabaseError("DATABASE_URL must name a host and a database.")
+    if (
+        any(c in url.host for c in "@,[]#")
+        or any(c.isspace() for c in url.host)
+        or rest.partition("/")[0].endswith(":")
+        or (url.port is not None and not 1 <= url.port <= 65535)
+        or any(c in url.database for c in "/#@")
+        or not url.database.strip()
+    ):
+        raise DatabaseError(_INVALID_URL)
+    _server_environment(backend)
+    if backend == "mysql":
+        if params.setdefault("charset", "utf8mb4") != "utf8mb4":
+            raise DatabaseError("DATABASE_URL sets a charset other than utf8mb4. Remove the charset parameter.")
+    return url.set(port=url.port or (5432 if backend == "postgresql" else 3306), query=params)
+
+
+def database_target(url: URL) -> str:
+    """Show only the destination, never user info or driver parameters."""
+    if url.drivername == "sqlite":
+        return f"sqlite:///{url.database}"
+    host = f"[{url.host}]" if ":" in url.host else url.host
+    return f"{url.get_backend_name()}://{host}:{url.port}/{url.database}"
+
+
+def _require_sqlite(url: URL) -> None:
+    """Only connection checks may use a server until server bootstrap ships."""
+    if url.drivername != "sqlite":
+        raise DatabaseError("PostgreSQL and MySQL support is not complete in this build.")
+
+
+def _startup_url() -> URL:
+    url = resolve_database_url()
+    _require_sqlite(url)
+    if _engine is not None and "DATABASE_URL_FILE" in os.environ and _engine.url != url:
+        raise DatabaseError("DATABASE_URL_FILE changed during startup. Restart ASM.")
+    return url
+
+
+def _configure_server(cursor, backend: str) -> None:
+    """Validate server capabilities before dialect initialization, without any ASM tables."""
+    if backend == "postgresql":
+        cursor.execute(
+            "SELECT current_setting('server_version_num'), current_setting('server_version'), "
+            "current_setting('server_encoding')"
+        )
+        number, version, encoding = cursor.fetchone()
+        if int(number) < 150000:
+            raise DatabaseError(f"PostgreSQL {version} is not supported. ASM needs PostgreSQL 15 or newer.")
+        if encoding != "UTF8":
+            raise DatabaseError(f"The PostgreSQL database uses the encoding {encoding}. ASM needs a UTF8 database.")
+        cursor.execute("SET SESSION TIME ZONE 'UTC'")
+        return
+
+    cursor.execute("SELECT VERSION()")
+    (version,) = cursor.fetchone()
+    if "mariadb" in version.lower():
+        raise DatabaseError(
+            f"MariaDB is not supported (the server reports {version}). "
+            "Use MySQL 8.4 or newer, PostgreSQL 15 or newer, or the default SQLite."
+        )
+    parts = re.match(r"(\d+)\.(\d+)\.(\d+)", version)
+    if not parts or tuple(map(int, parts.groups())) < (8, 4, 0):
+        raise DatabaseError(f"MySQL {version} is not supported. ASM needs MySQL 8.4 or newer.")
+    cursor.execute("SELECT @@innodb_page_size")
+    (page_size,) = cursor.fetchone()
+    if int(page_size) < 16384:
+        raise DatabaseError(f"MySQL innodb_page_size is {page_size}. ASM needs 16384 or larger.")
+    cursor.execute("SET SESSION time_zone = '+00:00'")
+    cursor.execute(
+        "SET SESSION sql_mode = IF(FIND_IN_SET('STRICT_TRANS_TABLES', @@sql_mode), @@sql_mode, "
+        "CONCAT_WS(',', NULLIF(@@sql_mode, ''), 'STRICT_TRANS_TABLES'))"
+    )
+    cursor.execute("SET SESSION innodb_lock_wait_timeout = 5")
+    cursor.execute("SET SESSION lock_wait_timeout = 5")
+
+
+def _connect_server(dialect, _record, args, params):
+    # Redact at the DBAPI boundary, before the pool can log a raw TLS/driver error.
+    _server_environment(dialect.name)
+    connection = None
+    try:
+        connection = dialect.connect(*args, **params)
+        with connection.cursor() as cursor:
+            _configure_server(cursor, dialect.name)
+        # PostgreSQL SET must survive SQLAlchemy's initial rollback.
+        connection.commit()
+        return connection
+    except Exception as error:
+        if connection is not None:
+            try:
+                connection.close()
+            except Exception:
+                logger.warning("Failed to close a rejected database connection.")
+        if isinstance(error, DatabaseError):
+            raise
+        raise DatabaseError(f"Cannot connect to the database ({type(error).__name__}).") from None
+
+
+def _runtime_engine(url: URL) -> Engine:
+    if url.drivername == "sqlite":
+        return create_engine(url, connect_args={"check_same_thread": False})
+    if url.get_backend_name() == "postgresql":
+        # Psycopg's DEBUG connection attempts include the raw libpq error.
+        logging.getLogger("psycopg").setLevel(logging.WARNING)
+    try:
+        engine = create_engine(
+            url,
+            pool_pre_ping=True,
+            pool_size=5,
+            max_overflow=10,
+            pool_recycle=1800,
+            pool_timeout=30,
+            isolation_level="READ COMMITTED",
+            hide_parameters=True,
+        )
+    except (ArgumentError, ValueError, TypeError):
+        raise DatabaseError(_INVALID_URL) from None
+    event.listen(engine, "do_connect", _connect_server)
+    return engine
 
 
 def migration_connection() -> Connection:
     """Open a dedicated connection so migration PRAGMAs never reach the runtime pool."""
-    return create_engine(resolve_database_url(), poolclass=pool.NullPool).connect()
+    return create_engine(_startup_url(), poolclass=pool.NullPool).connect()
 
 
 def begin_write(session: Session) -> None:
@@ -136,20 +343,18 @@ def begin_write(session: Session) -> None:
     session.execute(text("BEGIN IMMEDIATE"))
 
 
-def get_engine() -> Engine:
+def get_engine(*, for_startup: bool = False) -> Engine:
     """Lazy-initialize the module-level engine. Thread-safe via double-checked locking."""
     global _engine, _SessionLocal
+    # Initialize with the exact URL checked before Access runs, without reopening the secret file.
+    checked = _startup_url() if for_startup else None
     if _engine is None:
         with _init_lock:
             if _engine is None:  # double-checked locking — re-check after acquiring lock
-                # check_same_thread=False — FastAPI sync deps run in a threadpool
-                _engine = create_engine(
-                    resolve_database_url(),
-                    connect_args={"check_same_thread": False},
-                    future=True,
-                )
-                _SessionLocal = sessionmaker(bind=_engine, autocommit=False, autoflush=False, future=True)
-                _register_query_metrics(_engine)
+                engine = _runtime_engine(checked or resolve_database_url())
+                _SessionLocal = sessionmaker(bind=engine, autocommit=False, autoflush=False, future=True)
+                _register_query_metrics(engine)
+                _engine = engine
     return _engine
 
 
@@ -171,7 +376,7 @@ def reset_engine_for_tests() -> None:
 @contextmanager
 def session_scope() -> Generator[Session, None, None]:
     """Provide a transactional scope around a series of operations."""
-    get_engine()  # ensure _SessionLocal is initialized
+    _require_sqlite(get_engine().url)
     # Invariant: get_engine() always sets _SessionLocal; assert satisfies the type checker
     assert _SessionLocal is not None  # noqa: S101
     session = _SessionLocal()

@@ -5,7 +5,9 @@ from sqlalchemy import text
 
 
 def test_get_engine_creates_sqlite_engine(monkeypatch, tmp_path):
-    """get_engine() returns a working SQLite engine using DATA_DIR."""
+    """Without either URL setting the default is the existing SQLite file under DATA_DIR."""
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("DATABASE_URL_FILE", raising=False)
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     import importlib
 
@@ -16,6 +18,8 @@ def test_get_engine_creates_sqlite_engine(monkeypatch, tmp_path):
 
     engine = database.get_engine()
     assert engine is not None
+    assert engine.dialect.name == "sqlite"
+    assert engine.url.database == str(tmp_path / "another_s3_manager.db")
     # Sanity: can execute a trivial query
     with engine.connect() as conn:
         result = conn.execute(text("SELECT 1")).scalar()

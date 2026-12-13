@@ -50,6 +50,55 @@ jobs:
         env:
           JWT_SECRET_KEY: test-secret-key
 
+  test-db-engines:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Only pushes to main also exercise PostgreSQL 18.
+        engine: ${{ fromJSON(github.event_name == 'push' && '["postgres","mysql","postgres18"]' || '["postgres","mysql"]') }}
+    services:
+      postgres:
+        image: >-
+          ${{ matrix.engine == 'postgres' && 'postgres:15@sha256:868b5ee219026c0f34c99d696d4494ccb3705cf1a18bed1e0b9de64d9c011ccd'
+          || matrix.engine == 'postgres18' && 'postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328'
+          || '' }}
+        env:
+          POSTGRES_USER: asm
+          POSTGRES_PASSWORD: ci-only
+          POSTGRES_DB: asm_test_connection
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U asm -d asm_test_connection"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      mysql:
+        image: ${{ matrix.engine == 'mysql' && 'mysql:8.4@sha256:32e5836cf9530d670b55a27114f647c7d6bca27efacb87b47f83b41e7362c378' || '' }}
+        env:
+          MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+          MYSQL_USER: asm
+          MYSQL_PASSWORD: ci-only
+          MYSQL_DATABASE: asm_test_connection
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 --silent"
+          --health-interval 5s --health-timeout 5s --health-retries 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v4
+      - run: uv sync --frozen --all-extras
+      - name: Check database URLs and session settings
+        env:
+          JWT_SECRET_KEY: test-secret-key
+          ASM_TEST_EXPECT_DIALECT: ${{ matrix.engine == 'mysql' && 'mysql' || 'postgresql' }}
+          ASM_TEST_DATABASE_URL: >-
+            ${{ matrix.engine == 'mysql' && 'mysql://asm:ci-only@127.0.0.1:3306/asm_test_connection'
+            || 'postgresql://asm:ci-only@127.0.0.1:5432/asm_test_connection' }}
+        run: >-
+          uv run pytest -m db_engine --durations=20 -o addopts=--tb=short
+          tests/test_database_url.py tests/test_db_engine_sanity.py
+
   test-frontend:
     runs-on: ubuntu-latest
     steps:
@@ -389,6 +438,11 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      - name: Check database drivers and report image size
+        run: |
+          docker run --rm asm:pr-check python -c "import psycopg, pymysql"
+          docker image inspect asm:pr-check --format 'Image size: {{.Size}} bytes'
+
       - name: Verify SQLite rollback to 1.4.2
         shell: bash
         run: |
@@ -436,7 +490,7 @@ jobs:
             jq -e '[.tokens[].name] == ["rollback"]' >/dev/null
 
   build:
-    needs: [test-backend]
+    needs: [test-backend, test-db-engines]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
@@ -499,6 +553,7 @@ jobs:
       [
         hadolint,
         test-backend,
+        test-db-engines,
         test-frontend,
         e2e,
         e2e-ministack,

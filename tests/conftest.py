@@ -26,6 +26,51 @@ for name in DATABASE_AND_STORAGE_ENV_NAMES:
     os.environ.pop(name, None)
 
 
+DB_ENGINE_FILES = {"tests/test_database_url.py", "tests/test_db_engine_sanity.py"}
+DB_ENGINE_REQUIRED = {"tests/test_db_engine_sanity.py::test_db_engine_sanity"}
+_engine_passed = set()
+
+
+def pytest_configure(config):
+    # A main import (including during collection) can reload a developer's .env.
+    # Keep URL selection explicit even across repeated imports in startup tests.
+    from dotenv.main import DotEnv
+
+    original = DotEnv.parse
+    excluded = {*DATABASE_AND_STORAGE_ENV_NAMES, "ASM_TEST_DATABASE_URL", "ASM_TEST_EXPECT_DIALECT"}
+
+    def load_isolated(dotenv):
+        for key, value in original(dotenv):
+            if key not in excluded:
+                yield key, value
+
+    patch = pytest.MonkeyPatch()
+    patch.setattr(DotEnv, "parse", load_isolated)
+    config.add_cleanup(patch.undo)
+    _engine_passed.clear()
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(items):
+    for item in items:
+        if item.nodeid.partition("::")[0] in DB_ENGINE_FILES:
+            item.add_marker(pytest.mark.db_engine)
+
+
+def pytest_runtest_logreport(report):
+    if report.when == "call" and report.passed and report.nodeid in DB_ENGINE_REQUIRED:
+        _engine_passed.add(report.nodeid)
+
+
+def pytest_sessionfinish(session, exitstatus):
+    if exitstatus or session.config.option.collectonly:
+        return
+    if "ASM_TEST_DATABASE_URL" in os.environ or "ASM_TEST_EXPECT_DIALECT" in os.environ:
+        missing = DB_ENGINE_REQUIRED - _engine_passed
+        if missing:
+            pytest.exit(f"Required engine tests did not pass: {sorted(missing)}", returncode=1)
+
+
 # Every unnumbered s3manager variable plus S3MANAGER_COMPAT (numbered S3_<n>_* are cleared by prefix).
 S3MANAGER_ENV_NAMES = (
     "S3MANAGER_COMPAT",
