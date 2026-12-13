@@ -11,6 +11,10 @@ Cardinality discipline:
 """
 
 import os
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
 
 from prometheus_client import (
     CollectorRegistry,
@@ -278,6 +282,25 @@ app_info.info(
 )
 
 
+@dataclass
+class McpToolOutcome:
+    """A tool may report a partial success without raising an exception."""
+
+    error_code: str = "none"
+
+
+@contextmanager
+def observe_mcp_tool(tool: str, *, calls: Counter, duration: Histogram) -> Iterator[McpToolOutcome]:
+    """Record one call and one duration using the adapter's final public outcome."""
+    outcome = McpToolOutcome()
+    start = time.perf_counter()
+    try:
+        yield outcome
+    finally:
+        calls.labels(tool=tool, error_code=outcome.error_code).inc()
+        duration.labels(tool=tool).observe(time.perf_counter() - start)
+
+
 # --- Cardinality cap helpers ---
 _KNOWN_ROLES: set[str] = set()
 _ROLE_CAP = 50
@@ -370,14 +393,9 @@ def _seed_zero_series() -> None:
     for reason in ("file_too_large", "binary_content"):
         mcp_reads_refused_total.labels(tool="read_file", reason=reason)
 
-    # mcp_tool_calls_total{tool, error_code}: every one of the 9 @mcp.tool()
-    # functions in mcp_server.py shares an identical try/except skeleton --
-    # authenticate, do the S3-backed work, and an exception chain
-    # (`except S3AccessDeniedError` / `S3NotFoundError` / `S3ConfigError` /
-    # `S3NetworkError` / `CredentialsExpiredError` / `S3OperationError` /
-    # `Exception`) that maps to exactly these 8 literals (verified: every one
-    # of the 9 functions assigns precisely this set to its local `error_code`
-    # in its finally block). "none" is the success path. Tool-specific
+    # Keep the original nine pre-seeded tools and their common outcomes.
+    # Other tools (including bucket_summary) create series on first use.
+    # "none" is the success path. Tool-specific
     # McpErrors raised earlier in a given tool (ROLE_NOT_ALLOWED,
     # BUCKET_NOT_ALLOWED, INVALID_TOKEN, FILE_NOT_FOUND, INVALID_INPUT, ...)
     # are deliberately NOT seeded: they differ per tool (would need

@@ -8,9 +8,9 @@ import base64
 import binascii
 import json
 import logging
-import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any
 
@@ -25,24 +25,25 @@ from another_s3_manager import access as access_service
 from another_s3_manager import storage as _storage
 from another_s3_manager import storage_service as _storage_service
 from another_s3_manager.access import AccessDenied
-from another_s3_manager.errors import (
-    CredentialsExpiredError,
-    MoveError,
-    PartialDeleteError,
-    RoleNotFoundError,
-    S3AccessDeniedError,
-    S3ConfigError,
-    S3NetworkError,
-    S3NotFoundError,
-    S3OperationError,
+from another_s3_manager.errors import MoveError, RoleNotFoundError, S3OperationError
+from another_s3_manager.mcp_errors import (
+    _MCP_ACCESS_ERRORS,
+    McpError,
+    map_access_error,
+    map_storage_error,
+)
+from another_s3_manager.mcp_errors import (
+    _STORAGE_ERROR_MAPPINGS as _STORAGE_ERROR_MAPPINGS,
 )
 from another_s3_manager.metrics import (
+    McpToolOutcome,
     mcp_auth_failures_total,
     mcp_bytes_read_total,
     mcp_reads_refused_total,
     mcp_tool_calls_total,
     mcp_tool_duration_seconds,
     mcp_writes_denied_total,
+    observe_mcp_tool,
     upload_rejected_total,
 )
 
@@ -88,57 +89,6 @@ def _get_current_request() -> Request:
     if req is None:
         raise McpError("INTERNAL_ERROR", "No HTTP request context available")
     return req
-
-
-# ---------------------------------------------------------------------------
-# McpError
-# ---------------------------------------------------------------------------
-
-
-@dataclass
-class McpError(Exception):
-    code: str
-    message: str
-    details: dict = field(default_factory=dict)
-
-    def __str__(self) -> str:
-        """Render the error the way the agent actually receives it.
-
-        FastMCP (mcp/server/fastmcp/tools/base.py, Tool.run) catches every
-        exception raised from a tool body and wraps `str(e)` as an
-        `isError: true` text result — `details` never reaches the client any
-        other way. This used to mean useful, already-computed context (e.g.
-        ROLE_NOT_ALLOWED's `allowed_roles`, or the `hint` pointing at
-        presigned_url on BINARY_CONTENT/FILE_TOO_LARGE) was silently thrown
-        away: the agent was told "no" and never told what "yes" looks like.
-
-        Fold in only details that are both actionable (tell the agent what to
-        do next) and safe (information the caller is already entitled to —
-        `allowed_roles` is the caller's OWN role list, `hint` is static
-        guidance text naming another tool). Everything else in `details`
-        stays out of the message; it's either redundant with `message`
-        already or not meant to leave the process. The "{code}: " prefix is
-        always kept first so the machine-readable code stays trivially
-        parseable out of the string.
-        """
-        suffix = []
-        if "allowed_roles" in self.details:
-            roles = self.details["allowed_roles"]
-            roles_text = ", ".join(roles) if roles else "(none)"
-            suffix.append(f"Roles you may use: {roles_text}.")
-        hint = self.details.get("hint")
-        if hint:
-            suffix.append(str(hint))
-
-        if not suffix:
-            # Nothing to fold — leave the string byte-identical to the plain form.
-            return f"{self.code}: {self.message}"
-
-        # Terminate the message, or the sentences run together: "...not found in
-        # configuration Roles you may use: ...". Only the message needs it; the
-        # suffix parts already end in punctuation.
-        message = self.message if self.message.rstrip().endswith((".", "!", "?", ":")) else f"{self.message}."
-        return " ".join([f"{self.code}: {message}", *suffix])
 
 
 # Storage path refusals → MCP codes (the one MCP mapping table for InvalidPath). The message is the
@@ -213,105 +163,8 @@ def _unexpected_tool_error(tool: str, error: Exception) -> McpError:
 WRITE_TOOLS = {"upload_file", "delete_file", "copy_object"}
 
 
-_MCP_ACCESS_ERRORS = {
-    "gate": {
-        "DELETION_DISABLED": ("DELETION_DISABLED", "Deletion is disabled in server config", "deletion_disabled"),
-        "DELETION_DISABLED_FOR_ROLE": ("DELETION_DISABLED_FOR_ROLE", None, "role_deletion_disabled"),
-        "writes_disabled": ("READ_ONLY_SERVER", "Server config disables MCP writes", "writes_disabled"),
-        "read_only_token": ("READ_ONLY_TOKEN", "This token is read-only", "read_only_token"),
-        "deletion_disabled": ("DELETION_DISABLED", "Deletion is disabled in server config", "deletion_disabled"),
-        **{
-            code: ("INVALID_TOKEN", "Invalid or revoked token", None) for code in access_service.CURRENT_ACCOUNT_DENIALS
-        },
-        # An account deleted after authentication answers like a revoked token here too.
-        "user_not_found": ("INVALID_TOKEN", "Invalid or revoked token", None),
-        "bucket_not_allowed": ("BUCKET_NOT_ALLOWED", None, None),
-        "role_required": ("ROLE_NOT_ALLOWED", None, None),
-        "role_not_allowed": ("ROLE_NOT_ALLOWED", None, None),
-        "role_not_found": ("ROLE_NOT_ALLOWED", None, None),
-    },
-    "authentication": {
-        "malformed_bearer": ("INVALID_TOKEN", "Missing or malformed Bearer token", "malformed"),
-        "wrong_token_prefix": ("INVALID_TOKEN", "Token does not start with as3m_", "malformed"),
-        "invalid_token": ("INVALID_TOKEN", "Invalid or revoked token", "invalid_token"),
-        "orphan_token": ("INVALID_TOKEN", "Token's user no longer exists", "invalid_token"),
-        "user_not_found": ("INVALID_TOKEN", "Invalid or revoked token", "invalid_token"),
-        # An admin set the password and the owner has not changed it yet: tokens wait (C-07).
-        access_service.PASSWORD_CHANGE_REQUIRED: (
-            "PASSWORD_CHANGE_REQUIRED",
-            "Change the account password in the web UI before using MCP tokens",
-            "invalid_token",
-        ),
-    },
-}
-for _code in access_service.CURRENT_ACCOUNT_DENIALS:
-    _MCP_ACCESS_ERRORS["authentication"][_code] = (*_MCP_ACCESS_ERRORS["gate"][_code][:2], "invalid_token")
-
-
 def _access_error(error: AccessDenied, tool: str, *, context: str = "gate") -> McpError:
-    """Translate Access once, preserving each adapter call site's public contract."""
-    code, message, reason = _MCP_ACCESS_ERRORS["gate"].get(error.code, (error.code, None, None))
-    message = error.message if message is None else message
-    if reason is not None:
-        mcp_writes_denied_total.labels(tool=tool, reason=reason).inc()
-    if code == "DELETION_DISABLED_FOR_ROLE":
-        message = error.message
-    details = {"tool": tool} if context == "gate" else {}
-    if context == "move" and reason is not None:
-        details = {"tool": tool}
-        if code != "DELETION_DISABLED_FOR_ROLE":
-            message = "Deletion is disabled in server config (delete_source requires it)"
-    if context == "delete" and reason is not None and "count" in error.details:
-        details["count"] = error.details["count"]
-        message = f"{message}. {details['count']} object(s) were deleted before the change."
-    if context == "copied":
-        if code == "BUCKET_NOT_ALLOWED":
-            message = "Access to the bucket is no longer allowed."
-        elif code == "ROLE_NOT_ALLOWED":
-            message = "Access to the role is no longer allowed."
-        # Keep the established partial-success text for deletion-policy denials.
-        message = "Copied, source kept" + (
-            "" if code in {"DELETION_DISABLED", "DELETION_DISABLED_FOR_ROLE"} else f". {message}"
-        )
-    return McpError(code, message, details)
-
-
-def _grant_denial_code(error: Exception) -> str:
-    """BUCKET_NOT_ALLOWED or ROLE_NOT_ALLOWED from Access's structured code, never from message text.
-
-    Only Access's ``bucket_not_allowed`` is a bucket refusal; every other role-grant failure
-    (``role_not_allowed``, ``role_required``, ``role_not_found``, ``RoleNotFoundError``) is a
-    role refusal, whatever the role or bucket happens to be called.
-    """
-    if isinstance(error, AccessDenied) and error.code == "bucket_not_allowed":
-        return "BUCKET_NOT_ALLOWED"
-    return "ROLE_NOT_ALLOWED"
-
-
-_STORAGE_ERROR_MAPPINGS = {
-    MoveError: lambda error: McpError(
-        error.code,
-        str(error)
-        + (f" {error.objects} object(s) were deleted before the change." if error.objects is not None else ""),
-        {"http_status": error.http_status, **({"count": error.objects} if error.objects is not None else {})},
-    ),
-    S3AccessDeniedError: lambda error: McpError("S3_ACCESS_DENIED", str(error), {"boto_code": error.code}),
-    S3NotFoundError: lambda error: McpError("S3_NOT_FOUND", str(error), {"boto_code": error.code}),
-    CredentialsExpiredError: lambda error: McpError("CREDENTIALS_EXPIRED", str(error), {"boto_code": error.code}),
-    S3ConfigError: lambda error: McpError("S3_CONFIG_ERROR", str(error), {"boto_code": error.code}),
-    S3NetworkError: lambda error: McpError("S3_NETWORK_ERROR", str(error), {"boto_code": error.code}),
-    PartialDeleteError: lambda error: McpError(
-        error.code, str(error), {"deleted": error.deleted_count, "failed_count": len(error.failed)}
-    ),
-    S3OperationError: lambda error: McpError("S3_OPERATION_ERROR", str(error), {"boto_code": error.code}),
-}
-
-
-def _storage_error_to_mcp(error: S3OperationError) -> McpError:
-    for error_type, mapper in _STORAGE_ERROR_MAPPINGS.items():
-        if isinstance(error, error_type):
-            return mapper(error)
-    raise TypeError("Expected a Storage error")
+    return map_access_error(error, tool, context=context, denials=mcp_writes_denied_total)
 
 
 def assert_write_allowed(token: Any, tool_name: str, config: dict, role: str | None = None) -> None:
@@ -671,6 +524,65 @@ def _observe_response_size(tool: str, token: Any, payload: dict) -> dict:
     return payload
 
 
+_S3_LOG_EVENTS = {
+    "S3_ACCESS_DENIED": "access_denied",
+    "S3_NOT_FOUND": "not_found",
+    "S3_CONFIG_ERROR": "config_error",
+    "S3_NETWORK_ERROR": "network_error",
+    "CREDENTIALS_EXPIRED": "credentials_expired",
+}
+
+
+@contextmanager
+def _tool_call(tool: str) -> Iterator[McpToolOutcome]:
+    """Observe the entire call, including authentication and translation of failures."""
+    with observe_mcp_tool(tool, calls=mcp_tool_calls_total, duration=mcp_tool_duration_seconds) as outcome:
+        try:
+            yield outcome
+        except McpError as error:
+            outcome.error_code = error.code
+            raise
+        except S3OperationError as error:
+            mapped = map_storage_error(error, tool=tool)
+            outcome.error_code = mapped.code
+            if isinstance(error, MoveError) and tool in {"copy_object", "upload_file"}:
+                raise mapped from None
+            if tool == "delete_file":
+                logger.warning("mcp.delete_file.s3_operation_error", extra={"boto_code": error.code})
+                raise mapped from None
+            event = _S3_LOG_EVENTS.get(mapped.code, "s3_operation_error")
+            logger.warning(f"mcp.{tool}.{event}", extra={"boto_code": error.code})
+            raise mapped
+        except Exception as error:
+            unexpected = _unexpected_tool_error(tool, error)
+            outcome.error_code = unexpected.code
+            raise unexpected
+
+
+@contextmanager
+def _storage_call(
+    tool: str, role: str, user: dict, bucket: str | None = None, path: str | None = None
+) -> Iterator[None]:
+    """Translate grants only inside the original Storage call. A path opts into FILE_NOT_FOUND."""
+    try:
+        yield
+    except (PermissionError, RoleNotFoundError, FileNotFoundError) as error:
+        if isinstance(error, FileNotFoundError) and path is None:
+            raise
+        mapped = map_storage_error(
+            error,
+            tool=tool,
+            role=role,
+            allowed_roles=user["allowed_roles"],
+            bucket=bucket,
+            path=path,
+            denials=mcp_writes_denied_total,
+        )
+        if tool == "copy_object" or (tool == "delete_file" and isinstance(error, AccessDenied)):
+            raise mapped from None
+        raise mapped
+
+
 # ------------------------------------------------------------------
 # list_roles — returns the intersection of user's allowed_roles and
 # role names defined in config (only what actually exists).
@@ -681,49 +593,12 @@ async def list_roles() -> dict:
 
     Call this FIRST — every other tool needs a role name, and this is how you learn which ones you have.
     """
-    error_code = "none"
-    start = time.perf_counter()
-    try:
+    with _tool_call("list_roles"):
         token, user = await authenticate_mcp_request(_get_current_request())
         config = _config_module.load_config(force_reload=False)
         visible = access_service.allowed_roles(user, config)
         logger.info("mcp.list_roles", extra={"user": user["username"], "count": len(visible)})
         return _observe_response_size("list_roles", token, {"roles": visible})
-    except McpError as e:
-        error_code = e.code
-        raise
-    except S3AccessDeniedError as e:
-        error_code = "S3_ACCESS_DENIED"
-        logger.warning("mcp.list_roles.access_denied", extra={"boto_code": e.code})
-        raise McpError("S3_ACCESS_DENIED", str(e), {"boto_code": e.code})
-    except S3NotFoundError as e:
-        error_code = "S3_NOT_FOUND"
-        logger.warning("mcp.list_roles.not_found", extra={"boto_code": e.code})
-        raise McpError("S3_NOT_FOUND", str(e), {"boto_code": e.code})
-    except S3ConfigError as e:
-        error_code = "S3_CONFIG_ERROR"
-        logger.warning("mcp.list_roles.config_error", extra={"boto_code": e.code})
-        raise McpError("S3_CONFIG_ERROR", str(e), {"boto_code": e.code})
-    except S3NetworkError as e:
-        error_code = "S3_NETWORK_ERROR"
-        logger.warning("mcp.list_roles.network_error", extra={"boto_code": e.code})
-        raise McpError("S3_NETWORK_ERROR", str(e), {"boto_code": e.code})
-    except CredentialsExpiredError as e:
-        error_code = "CREDENTIALS_EXPIRED"
-        logger.warning("mcp.list_roles.credentials_expired", extra={"boto_code": e.code})
-        raise McpError("CREDENTIALS_EXPIRED", str(e), {"boto_code": e.code})
-    except S3OperationError as e:
-        # Unknown S3 subclass — still better than INTERNAL_ERROR.
-        error_code = "S3_OPERATION_ERROR"
-        logger.warning("mcp.list_roles.s3_operation_error", extra={"boto_code": e.code})
-        raise McpError("S3_OPERATION_ERROR", str(e), {"boto_code": e.code})
-    except Exception as error:
-        unexpected = _unexpected_tool_error("list_roles", error)
-        error_code = unexpected.code
-        raise unexpected
-    finally:
-        mcp_tool_calls_total.labels(tool="list_roles", error_code=error_code).inc()
-        mcp_tool_duration_seconds.labels(tool="list_roles").observe(time.perf_counter() - start)
 
 
 # ------------------------------------------------------------------
@@ -735,55 +610,12 @@ async def list_buckets(role: RoleParam) -> dict:
 
     Call this right after list_roles, before touching files — every other tool needs a bucket name too.
     """
-    error_code = "none"
-    start = time.perf_counter()
-    try:
+    with _tool_call("list_buckets"):
         token, user = await authenticate_mcp_request(_get_current_request())
-        try:
+        with _storage_call("list_buckets", role, user):
             buckets = await run_in_threadpool(_storage_service.list_buckets_for_role, role, user)
-        except (PermissionError, RoleNotFoundError) as e:
-            raise McpError(
-                "ROLE_NOT_ALLOWED",
-                str(e),
-                {"role": role, "allowed_roles": user["allowed_roles"]},
-            )
         logger.info("mcp.list_buckets", extra={"user": user["username"], "role": role, "count": len(buckets)})
         return _observe_response_size("list_buckets", token, {"buckets": buckets})
-    except McpError as e:
-        error_code = e.code
-        raise
-    except S3AccessDeniedError as e:
-        error_code = "S3_ACCESS_DENIED"
-        logger.warning("mcp.list_buckets.access_denied", extra={"boto_code": e.code})
-        raise McpError("S3_ACCESS_DENIED", str(e), {"boto_code": e.code})
-    except S3NotFoundError as e:
-        error_code = "S3_NOT_FOUND"
-        logger.warning("mcp.list_buckets.not_found", extra={"boto_code": e.code})
-        raise McpError("S3_NOT_FOUND", str(e), {"boto_code": e.code})
-    except S3ConfigError as e:
-        error_code = "S3_CONFIG_ERROR"
-        logger.warning("mcp.list_buckets.config_error", extra={"boto_code": e.code})
-        raise McpError("S3_CONFIG_ERROR", str(e), {"boto_code": e.code})
-    except S3NetworkError as e:
-        error_code = "S3_NETWORK_ERROR"
-        logger.warning("mcp.list_buckets.network_error", extra={"boto_code": e.code})
-        raise McpError("S3_NETWORK_ERROR", str(e), {"boto_code": e.code})
-    except CredentialsExpiredError as e:
-        error_code = "CREDENTIALS_EXPIRED"
-        logger.warning("mcp.list_buckets.credentials_expired", extra={"boto_code": e.code})
-        raise McpError("CREDENTIALS_EXPIRED", str(e), {"boto_code": e.code})
-    except S3OperationError as e:
-        # Unknown S3 subclass — still better than INTERNAL_ERROR.
-        error_code = "S3_OPERATION_ERROR"
-        logger.warning("mcp.list_buckets.s3_operation_error", extra={"boto_code": e.code})
-        raise McpError("S3_OPERATION_ERROR", str(e), {"boto_code": e.code})
-    except Exception as error:
-        unexpected = _unexpected_tool_error("list_buckets", error)
-        error_code = unexpected.code
-        raise unexpected
-    finally:
-        mcp_tool_calls_total.labels(tool="list_buckets", error_code=error_code).inc()
-        mcp_tool_duration_seconds.labels(tool="list_buckets").observe(time.perf_counter() - start)
 
 
 # ------------------------------------------------------------------
@@ -889,11 +721,9 @@ async def list_files(
         is_truncated is true, pass next_continuation_token back to continue
         paging — or use bucket_summary for the shape of the bucket in one call.
     """
-    error_code = "none"
-    start = time.perf_counter()
-    try:
+    with _tool_call("list_files"):
         token, user = await authenticate_mcp_request(_get_current_request())
-        try:
+        with _storage_call("list_files", role, user, bucket):
             config = _config_module.load_config(force_reload=False)
             # Resolution rules (2026-07-12 design, extended 2026-07-13 to
             # bound the non-recursive branch too — see the module comment
@@ -967,10 +797,6 @@ async def list_files(
                         "breakdown, or list_files(..., recursive=True) to page through "
                         "every key."
                     )
-        except (PermissionError, RoleNotFoundError) as e:
-            if _grant_denial_code(e) == "BUCKET_NOT_ALLOWED":
-                raise McpError("BUCKET_NOT_ALLOWED", str(e), {"bucket": bucket})
-            raise McpError("ROLE_NOT_ALLOWED", str(e), {"role": role, "allowed_roles": user["allowed_roles"]})
         logger.info(
             "mcp.list_files",
             extra={
@@ -983,41 +809,6 @@ async def list_files(
             },
         )
         return _observe_response_size("list_files", token, result)
-    except McpError as e:
-        error_code = e.code
-        raise
-    except S3AccessDeniedError as e:
-        error_code = "S3_ACCESS_DENIED"
-        logger.warning("mcp.list_files.access_denied", extra={"boto_code": e.code})
-        raise McpError("S3_ACCESS_DENIED", str(e), {"boto_code": e.code})
-    except S3NotFoundError as e:
-        error_code = "S3_NOT_FOUND"
-        logger.warning("mcp.list_files.not_found", extra={"boto_code": e.code})
-        raise McpError("S3_NOT_FOUND", str(e), {"boto_code": e.code})
-    except S3ConfigError as e:
-        error_code = "S3_CONFIG_ERROR"
-        logger.warning("mcp.list_files.config_error", extra={"boto_code": e.code})
-        raise McpError("S3_CONFIG_ERROR", str(e), {"boto_code": e.code})
-    except S3NetworkError as e:
-        error_code = "S3_NETWORK_ERROR"
-        logger.warning("mcp.list_files.network_error", extra={"boto_code": e.code})
-        raise McpError("S3_NETWORK_ERROR", str(e), {"boto_code": e.code})
-    except CredentialsExpiredError as e:
-        error_code = "CREDENTIALS_EXPIRED"
-        logger.warning("mcp.list_files.credentials_expired", extra={"boto_code": e.code})
-        raise McpError("CREDENTIALS_EXPIRED", str(e), {"boto_code": e.code})
-    except S3OperationError as e:
-        # Unknown S3 subclass — still better than INTERNAL_ERROR.
-        error_code = "S3_OPERATION_ERROR"
-        logger.warning("mcp.list_files.s3_operation_error", extra={"boto_code": e.code})
-        raise McpError("S3_OPERATION_ERROR", str(e), {"boto_code": e.code})
-    except Exception as error:
-        unexpected = _unexpected_tool_error("list_files", error)
-        error_code = unexpected.code
-        raise unexpected
-    finally:
-        mcp_tool_calls_total.labels(tool="list_files", error_code=error_code).inc()
-        mcp_tool_duration_seconds.labels(tool="list_files").observe(time.perf_counter() - start)
 
 
 # ------------------------------------------------------------------
@@ -1060,16 +851,14 @@ async def bucket_summary(
     a lower bound, not a total. Narrow with `path` or raise
     mcp_summary_max_keys for a trustworthy full-bucket answer.
     """
-    error_code = "none"
-    start = time.perf_counter()
-    try:
+    with _tool_call("bucket_summary"):
         token, user = await authenticate_mcp_request(_get_current_request())
         config = _config_module.load_config(force_reload=False)
         max_keys = int(config.get("mcp_summary_max_keys", 50_000))
         prefix_scan_pages = int(config.get("mcp_summary_prefix_scan_pages", 20))
         # Normalize path → S3 prefix, exactly like list_files recursive mode.
         prefix = _storage.folder_prefix(_checked_path(_storage.folder_path, path, "bucket_summary"))
-        try:
+        with _storage_call("bucket_summary", role, user, bucket):
             result = await run_in_threadpool(
                 _storage_service.summarize_bucket_for_role,
                 role,
@@ -1079,10 +868,6 @@ async def bucket_summary(
                 max_keys=max_keys,
                 prefix_scan_pages=prefix_scan_pages,
             )
-        except (PermissionError, RoleNotFoundError) as e:
-            if _grant_denial_code(e) == "BUCKET_NOT_ALLOWED":
-                raise McpError("BUCKET_NOT_ALLOWED", str(e), {"bucket": bucket})
-            raise McpError("ROLE_NOT_ALLOWED", str(e), {"role": role, "allowed_roles": user["allowed_roles"]})
         logger.info(
             "mcp.bucket_summary",
             extra={
@@ -1095,41 +880,6 @@ async def bucket_summary(
             },
         )
         return _observe_response_size("bucket_summary", token, result)
-    except McpError as e:
-        error_code = e.code
-        raise
-    except S3AccessDeniedError as e:
-        error_code = "S3_ACCESS_DENIED"
-        logger.warning("mcp.bucket_summary.access_denied", extra={"boto_code": e.code})
-        raise McpError("S3_ACCESS_DENIED", str(e), {"boto_code": e.code})
-    except S3NotFoundError as e:
-        error_code = "S3_NOT_FOUND"
-        logger.warning("mcp.bucket_summary.not_found", extra={"boto_code": e.code})
-        raise McpError("S3_NOT_FOUND", str(e), {"boto_code": e.code})
-    except S3ConfigError as e:
-        error_code = "S3_CONFIG_ERROR"
-        logger.warning("mcp.bucket_summary.config_error", extra={"boto_code": e.code})
-        raise McpError("S3_CONFIG_ERROR", str(e), {"boto_code": e.code})
-    except S3NetworkError as e:
-        error_code = "S3_NETWORK_ERROR"
-        logger.warning("mcp.bucket_summary.network_error", extra={"boto_code": e.code})
-        raise McpError("S3_NETWORK_ERROR", str(e), {"boto_code": e.code})
-    except CredentialsExpiredError as e:
-        error_code = "CREDENTIALS_EXPIRED"
-        logger.warning("mcp.bucket_summary.credentials_expired", extra={"boto_code": e.code})
-        raise McpError("CREDENTIALS_EXPIRED", str(e), {"boto_code": e.code})
-    except S3OperationError as e:
-        # Unknown S3 subclass — still better than INTERNAL_ERROR.
-        error_code = "S3_OPERATION_ERROR"
-        logger.warning("mcp.bucket_summary.s3_operation_error", extra={"boto_code": e.code})
-        raise McpError("S3_OPERATION_ERROR", str(e), {"boto_code": e.code})
-    except Exception as error:
-        unexpected = _unexpected_tool_error("bucket_summary", error)
-        error_code = unexpected.code
-        raise unexpected
-    finally:
-        mcp_tool_calls_total.labels(tool="bucket_summary", error_code=error_code).inc()
-        mcp_tool_duration_seconds.labels(tool="bucket_summary").observe(time.perf_counter() - start)
 
 
 def _estimate_base64_decoded_size(content_base64: str) -> int:
@@ -1196,9 +946,7 @@ async def upload_file(
     tokens and when the server disables MCP writes. Rejected with
     FILE_TOO_LARGE before decoding if the payload exceeds the server's
     max_file_size limit."""
-    error_code = "none"
-    start = time.perf_counter()
-    try:
+    with _tool_call("upload_file"):
         token, user = await authenticate_mcp_request(_get_current_request())
         config = _config_module.load_config(force_reload=False)
         assert_write_allowed(token, "upload_file", config)
@@ -1237,7 +985,7 @@ async def upload_file(
             raise McpError("INVALID_INPUT", f"content_base64 is not valid base64: {e}", {"tool": "upload_file"})
         path = _checked_object_key(path, "upload_file")
         content_disposition = _storage.upload_content_disposition(path, config.get("upload_inline_extensions", []))
-        try:
+        with _storage_call("upload_file", role, user, bucket):
             await run_in_threadpool(
                 _storage_service.put_object_for_role,
                 role,
@@ -1247,10 +995,6 @@ async def upload_file(
                 user,
                 content_disposition=content_disposition,
             )
-        except (PermissionError, RoleNotFoundError) as e:
-            if _grant_denial_code(e) == "BUCKET_NOT_ALLOWED":
-                raise McpError("BUCKET_NOT_ALLOWED", str(e), {"bucket": bucket})
-            raise McpError("ROLE_NOT_ALLOWED", str(e), {"role": role, "allowed_roles": user["allowed_roles"]})
         logger.info(
             "mcp.upload_file",
             extra={"user": user["username"], "role": role, "bucket": bucket, "path": path, "size": len(content)},
@@ -1258,44 +1002,6 @@ async def upload_file(
         return _observe_response_size(
             "upload_file", token, {"ok": True, "bucket": bucket, "path": path, "size": len(content)}
         )
-    except McpError as e:
-        error_code = e.code
-        raise
-    except MoveError as e:
-        error_code = e.code
-        raise McpError(e.code, str(e), {"http_status": e.http_status}) from None
-    except S3AccessDeniedError as e:
-        error_code = "S3_ACCESS_DENIED"
-        logger.warning("mcp.upload_file.access_denied", extra={"boto_code": e.code})
-        raise McpError("S3_ACCESS_DENIED", str(e), {"boto_code": e.code})
-    except S3NotFoundError as e:
-        error_code = "S3_NOT_FOUND"
-        logger.warning("mcp.upload_file.not_found", extra={"boto_code": e.code})
-        raise McpError("S3_NOT_FOUND", str(e), {"boto_code": e.code})
-    except S3ConfigError as e:
-        error_code = "S3_CONFIG_ERROR"
-        logger.warning("mcp.upload_file.config_error", extra={"boto_code": e.code})
-        raise McpError("S3_CONFIG_ERROR", str(e), {"boto_code": e.code})
-    except S3NetworkError as e:
-        error_code = "S3_NETWORK_ERROR"
-        logger.warning("mcp.upload_file.network_error", extra={"boto_code": e.code})
-        raise McpError("S3_NETWORK_ERROR", str(e), {"boto_code": e.code})
-    except CredentialsExpiredError as e:
-        error_code = "CREDENTIALS_EXPIRED"
-        logger.warning("mcp.upload_file.credentials_expired", extra={"boto_code": e.code})
-        raise McpError("CREDENTIALS_EXPIRED", str(e), {"boto_code": e.code})
-    except S3OperationError as e:
-        # Unknown S3 subclass — still better than INTERNAL_ERROR.
-        error_code = "S3_OPERATION_ERROR"
-        logger.warning("mcp.upload_file.s3_operation_error", extra={"boto_code": e.code})
-        raise McpError("S3_OPERATION_ERROR", str(e), {"boto_code": e.code})
-    except Exception as error:
-        unexpected = _unexpected_tool_error("upload_file", error)
-        error_code = unexpected.code
-        raise unexpected
-    finally:
-        mcp_tool_calls_total.labels(tool="upload_file", error_code=error_code).inc()
-        mcp_tool_duration_seconds.labels(tool="upload_file").observe(time.perf_counter() - start)
 
 
 # ------------------------------------------------------------------
@@ -1331,46 +1037,20 @@ async def delete_file(
             object nested under that prefix is removed. Omit the trailing
             slash unless a whole folder is genuinely meant to be wiped.
     """
-    error_code = "none"
-    start = time.perf_counter()
-    try:
+    with _tool_call("delete_file"):
         token, user = await authenticate_mcp_request(_get_current_request())
         config = _config_module.load_config(force_reload=False)
         assert_write_allowed(token, "delete_file", config)
         path = _checked_path(_storage.delete_target, path, "delete_file")
-        try:
+        with _storage_call("delete_file", role, user, bucket, path):
             _storage_service.validate_bucket_access(role, bucket, user)
             assert_write_allowed(token, "delete_file", config, role)
             await run_in_threadpool(_storage_service.delete_object_for_role, role, bucket, path, user)
-        except FileNotFoundError:
-            raise McpError("FILE_NOT_FOUND", "Object not found", {"bucket": bucket, "path": path})
-        except AccessDenied as error:
-            raise _access_error(error, "delete_file", context="delete") from None
-        except (PermissionError, RoleNotFoundError) as e:
-            if _grant_denial_code(e) == "BUCKET_NOT_ALLOWED":
-                raise McpError("BUCKET_NOT_ALLOWED", str(e), {"bucket": bucket})
-            raise McpError("ROLE_NOT_ALLOWED", str(e), {"role": role, "allowed_roles": user["allowed_roles"]})
         logger.info(
             "mcp.delete_file",
             extra={"user": user["username"], "role": role, "bucket": bucket, "path": path},
         )
         return _observe_response_size("delete_file", token, {"ok": True, "bucket": bucket, "path": path})
-    except McpError as e:
-        error_code = e.code
-        raise
-    except S3OperationError as e:
-        # Unknown S3 subclass — still better than INTERNAL_ERROR.
-        mapped = _storage_error_to_mcp(e)
-        error_code = mapped.code
-        logger.warning("mcp.delete_file.s3_operation_error", extra={"boto_code": e.code})
-        raise mapped from None
-    except Exception as error:
-        unexpected = _unexpected_tool_error("delete_file", error)
-        error_code = unexpected.code
-        raise unexpected
-    finally:
-        mcp_tool_calls_total.labels(tool="delete_file", error_code=error_code).inc()
-        mcp_tool_duration_seconds.labels(tool="delete_file").observe(time.perf_counter() - start)
 
 
 # ------------------------------------------------------------------
@@ -1413,9 +1093,7 @@ async def read_file(
     detection and decode with errors='replace' (undecodable bytes become the
     UTF-8 replacement character).
     """
-    error_code = "none"
-    start_t = time.perf_counter()
-    try:
+    with _tool_call("read_file"):
         token, user = await authenticate_mcp_request(_get_current_request())
         config = _config_module.load_config(force_reload=False)
         effective_max = access_service.effective_read_cap(
@@ -1423,14 +1101,8 @@ async def read_file(
         )
         path = _checked_object_key(path, "read_file")
 
-        try:
+        with _storage_call("read_file", role, user, bucket, path):
             size = await run_in_threadpool(_storage_service.head_object_for_role, role, bucket, path, user)
-        except FileNotFoundError:
-            raise McpError("FILE_NOT_FOUND", "Object not found", {"bucket": bucket, "path": path})
-        except (PermissionError, RoleNotFoundError) as e:
-            if _grant_denial_code(e) == "BUCKET_NOT_ALLOWED":
-                raise McpError("BUCKET_NOT_ALLOWED", str(e), {"bucket": bucket})
-            raise McpError("ROLE_NOT_ALLOWED", str(e), {"role": role, "allowed_roles": user["allowed_roles"]})
 
         # Early refusal on the HEAD size; the read below enforces the same cap on the bytes it gets.
         try:
@@ -1534,41 +1206,6 @@ async def read_file(
                 "path": path,
             },
         )
-    except McpError as e:
-        error_code = e.code
-        raise
-    except S3AccessDeniedError as e:
-        error_code = "S3_ACCESS_DENIED"
-        logger.warning("mcp.read_file.access_denied", extra={"boto_code": e.code})
-        raise McpError("S3_ACCESS_DENIED", str(e), {"boto_code": e.code})
-    except S3NotFoundError as e:
-        error_code = "S3_NOT_FOUND"
-        logger.warning("mcp.read_file.not_found", extra={"boto_code": e.code})
-        raise McpError("S3_NOT_FOUND", str(e), {"boto_code": e.code})
-    except S3ConfigError as e:
-        error_code = "S3_CONFIG_ERROR"
-        logger.warning("mcp.read_file.config_error", extra={"boto_code": e.code})
-        raise McpError("S3_CONFIG_ERROR", str(e), {"boto_code": e.code})
-    except S3NetworkError as e:
-        error_code = "S3_NETWORK_ERROR"
-        logger.warning("mcp.read_file.network_error", extra={"boto_code": e.code})
-        raise McpError("S3_NETWORK_ERROR", str(e), {"boto_code": e.code})
-    except CredentialsExpiredError as e:
-        error_code = "CREDENTIALS_EXPIRED"
-        logger.warning("mcp.read_file.credentials_expired", extra={"boto_code": e.code})
-        raise McpError("CREDENTIALS_EXPIRED", str(e), {"boto_code": e.code})
-    except S3OperationError as e:
-        # Unknown S3 subclass — still better than INTERNAL_ERROR.
-        error_code = "S3_OPERATION_ERROR"
-        logger.warning("mcp.read_file.s3_operation_error", extra={"boto_code": e.code})
-        raise McpError("S3_OPERATION_ERROR", str(e), {"boto_code": e.code})
-    except Exception as error:
-        unexpected = _unexpected_tool_error("read_file", error)
-        error_code = unexpected.code
-        raise unexpected
-    finally:
-        mcp_tool_calls_total.labels(tool="read_file", error_code=error_code).inc()
-        mcp_tool_duration_seconds.labels(tool="read_file").observe(time.perf_counter() - start_t)
 
 
 # ------------------------------------------------------------------
@@ -1637,15 +1274,13 @@ async def copy_object(
     overwrites, retain a final race with writers outside this ASM process. Blocked for
     read-only tokens and when the server disables MCP writes.
     """
-    error_code = "none"
-    start = time.perf_counter()
-    try:
+    with _tool_call("copy_object") as outcome:
         token, user = await authenticate_mcp_request(_get_current_request())
         config = _config_module.load_config(force_reload=False)
         assert_write_allowed(token, "copy_object", config)
         source_path = _checked_object_key(source_path, "copy_object")
         dest_path = _checked_object_key(dest_path, "copy_object")
-        try:
+        with _storage_call("copy_object", role, user, source_bucket, source_path):
             if delete_source:
                 result = await run_in_threadpool(
                     _storage_service.move_object_for_role,
@@ -1673,21 +1308,15 @@ async def copy_object(
                     "source_kept_reason": None,
                     "message": "Copy complete",
                 }
-        except AccessDenied as error:
-            raise _access_error(error, "copy_object", context="move") from None
-        except FileNotFoundError as error:
-            raise McpError("FILE_NOT_FOUND", str(error), {"bucket": source_bucket, "path": source_path}) from None
-        except (PermissionError, RoleNotFoundError) as error:
-            raise McpError(_grant_denial_code(error), str(error)) from None
         source_kept_reason = result["source_kept_reason"]
         moved = result["moved"]
         if source_kept_reason:
-            error_code = source_kept_reason
+            outcome.error_code = source_kept_reason
             if source_kept_reason not in {"SOURCE_CHANGED", "S3_ACCESS_DENIED", "SOURCE_DELETE_FAILED"}:
                 mapped = _access_error(
                     AccessDenied(source_kept_reason, result["message"]), "copy_object", context="copied"
                 )
-                source_kept_reason = error_code = mapped.code
+                source_kept_reason = outcome.error_code = mapped.code
                 result["message"] = mapped.message
         logger.info(
             "mcp.copy_object",
@@ -1715,43 +1344,6 @@ async def copy_object(
                 "source_kept_reason": source_kept_reason,
             },
         )
-    except McpError as e:
-        error_code = e.code
-        raise
-    except MoveError as e:
-        error_code = e.code
-        raise _storage_error_to_mcp(e) from None
-    except S3AccessDeniedError as e:
-        error_code = "S3_ACCESS_DENIED"
-        logger.warning("mcp.copy_object.access_denied", extra={"boto_code": e.code})
-        raise McpError("S3_ACCESS_DENIED", str(e), {"boto_code": e.code})
-    except S3NotFoundError as e:
-        error_code = "S3_NOT_FOUND"
-        logger.warning("mcp.copy_object.not_found", extra={"boto_code": e.code})
-        raise McpError("S3_NOT_FOUND", str(e), {"boto_code": e.code})
-    except S3ConfigError as e:
-        error_code = "S3_CONFIG_ERROR"
-        logger.warning("mcp.copy_object.config_error", extra={"boto_code": e.code})
-        raise McpError("S3_CONFIG_ERROR", str(e), {"boto_code": e.code})
-    except S3NetworkError as e:
-        error_code = "S3_NETWORK_ERROR"
-        logger.warning("mcp.copy_object.network_error", extra={"boto_code": e.code})
-        raise McpError("S3_NETWORK_ERROR", str(e), {"boto_code": e.code})
-    except CredentialsExpiredError as e:
-        error_code = "CREDENTIALS_EXPIRED"
-        logger.warning("mcp.copy_object.credentials_expired", extra={"boto_code": e.code})
-        raise McpError("CREDENTIALS_EXPIRED", str(e), {"boto_code": e.code})
-    except S3OperationError as e:
-        error_code = "S3_OPERATION_ERROR"
-        logger.warning("mcp.copy_object.s3_operation_error", extra={"boto_code": e.code})
-        raise McpError("S3_OPERATION_ERROR", str(e), {"boto_code": e.code})
-    except Exception as error:
-        unexpected = _unexpected_tool_error("copy_object", error)
-        error_code = unexpected.code
-        raise unexpected
-    finally:
-        mcp_tool_calls_total.labels(tool="copy_object", error_code=error_code).inc()
-        mcp_tool_duration_seconds.labels(tool="copy_object").observe(time.perf_counter() - start)
 
 
 # ------------------------------------------------------------------
@@ -1774,58 +1366,16 @@ async def get_object_metadata(
     """Return object metadata (size, last_modified, content_type, etag) without
     downloading it. Read-only — useful to inspect a file before read_file or
     before handing out a presigned_url."""
-    error_code = "none"
-    start = time.perf_counter()
-    try:
+    with _tool_call("get_object_metadata"):
         token, user = await authenticate_mcp_request(_get_current_request())
         path = _checked_object_key(path, "get_object_metadata")
-        try:
+        with _storage_call("get_object_metadata", role, user, bucket, path):
             meta = await run_in_threadpool(_storage_service.get_object_metadata_for_role, role, bucket, path, user)
-        except FileNotFoundError:
-            raise McpError("FILE_NOT_FOUND", "Object not found", {"bucket": bucket, "path": path})
-        except (PermissionError, RoleNotFoundError) as e:
-            if _grant_denial_code(e) == "BUCKET_NOT_ALLOWED":
-                raise McpError("BUCKET_NOT_ALLOWED", str(e), {"bucket": bucket})
-            raise McpError("ROLE_NOT_ALLOWED", str(e), {"role": role, "allowed_roles": user["allowed_roles"]})
         logger.info(
             "mcp.get_object_metadata",
             extra={"user": user["username"], "role": role, "bucket": bucket, "path": path},
         )
         return _observe_response_size("get_object_metadata", token, {"bucket": bucket, "path": path, **meta})
-    except McpError as e:
-        error_code = e.code
-        raise
-    except S3AccessDeniedError as e:
-        error_code = "S3_ACCESS_DENIED"
-        logger.warning("mcp.get_object_metadata.access_denied", extra={"boto_code": e.code})
-        raise McpError("S3_ACCESS_DENIED", str(e), {"boto_code": e.code})
-    except S3NotFoundError as e:
-        error_code = "S3_NOT_FOUND"
-        logger.warning("mcp.get_object_metadata.not_found", extra={"boto_code": e.code})
-        raise McpError("S3_NOT_FOUND", str(e), {"boto_code": e.code})
-    except S3ConfigError as e:
-        error_code = "S3_CONFIG_ERROR"
-        logger.warning("mcp.get_object_metadata.config_error", extra={"boto_code": e.code})
-        raise McpError("S3_CONFIG_ERROR", str(e), {"boto_code": e.code})
-    except S3NetworkError as e:
-        error_code = "S3_NETWORK_ERROR"
-        logger.warning("mcp.get_object_metadata.network_error", extra={"boto_code": e.code})
-        raise McpError("S3_NETWORK_ERROR", str(e), {"boto_code": e.code})
-    except CredentialsExpiredError as e:
-        error_code = "CREDENTIALS_EXPIRED"
-        logger.warning("mcp.get_object_metadata.credentials_expired", extra={"boto_code": e.code})
-        raise McpError("CREDENTIALS_EXPIRED", str(e), {"boto_code": e.code})
-    except S3OperationError as e:
-        error_code = "S3_OPERATION_ERROR"
-        logger.warning("mcp.get_object_metadata.s3_operation_error", extra={"boto_code": e.code})
-        raise McpError("S3_OPERATION_ERROR", str(e), {"boto_code": e.code})
-    except Exception as error:
-        unexpected = _unexpected_tool_error("get_object_metadata", error)
-        error_code = unexpected.code
-        raise unexpected
-    finally:
-        mcp_tool_calls_total.labels(tool="get_object_metadata", error_code=error_code).inc()
-        mcp_tool_duration_seconds.labels(tool="get_object_metadata").observe(time.perf_counter() - start)
 
 
 # ------------------------------------------------------------------
@@ -1860,9 +1410,7 @@ async def presigned_url(
     The path follows the same key rules as upload_file (INVALID_PATH, KEY_TOO_LONG).
     A role that encrypts with a customer key (SSE-C) can't sign links: PRESIGN_UNAVAILABLE —
     use read_file instead."""
-    error_code = "none"
-    start = time.perf_counter()
-    try:
+    with _tool_call("presigned_url"):
         token, user = await authenticate_mcp_request(_get_current_request())
         config = _config_module.load_config(force_reload=False)
         # Same bounds and default as the web route; MCP clamps out-of-range lifetimes (documented above).
@@ -1872,16 +1420,13 @@ async def presigned_url(
         )
         path = _checked_object_key(path, "presigned_url")
         try:
-            # generate_presigned_url_for_role is local crypto, but get_s3_client()
-            # underneath can perform a blocking STS assume_role call or refresh
-            # expired credentials for assume_role/profile-typed roles.
-            url = await run_in_threadpool(
-                _storage_service.generate_presigned_url_for_role, role, bucket, path, user, expires_in=clamped
-            )
-        except (PermissionError, RoleNotFoundError) as e:
-            if _grant_denial_code(e) == "BUCKET_NOT_ALLOWED":
-                raise McpError("BUCKET_NOT_ALLOWED", str(e), {"bucket": bucket})
-            raise McpError("ROLE_NOT_ALLOWED", str(e), {"role": role, "allowed_roles": user["allowed_roles"]})
+            with _storage_call("presigned_url", role, user, bucket):
+                # generate_presigned_url_for_role is local crypto, but get_s3_client()
+                # underneath can perform a blocking STS assume_role call or refresh
+                # expired credentials for assume_role/profile-typed roles.
+                url = await run_in_threadpool(
+                    _storage_service.generate_presigned_url_for_role, role, bucket, path, user, expires_in=clamped
+                )
         except _storage.PresignUnavailable as e:
             # SSE-C roles: agents read the object with read_file instead.
             raise McpError(e.code, str(e), {"role": role}) from None
@@ -1895,40 +1440,6 @@ async def presigned_url(
             token,
             {"url": url, "expires_in": clamped, "expires_at": expires_at, "bucket": bucket, "path": path},
         )
-    except McpError as e:
-        error_code = e.code
-        raise
-    except S3AccessDeniedError as e:
-        error_code = "S3_ACCESS_DENIED"
-        logger.warning("mcp.presigned_url.access_denied", extra={"boto_code": e.code})
-        raise McpError("S3_ACCESS_DENIED", str(e), {"boto_code": e.code})
-    except S3NotFoundError as e:
-        error_code = "S3_NOT_FOUND"
-        logger.warning("mcp.presigned_url.not_found", extra={"boto_code": e.code})
-        raise McpError("S3_NOT_FOUND", str(e), {"boto_code": e.code})
-    except S3ConfigError as e:
-        error_code = "S3_CONFIG_ERROR"
-        logger.warning("mcp.presigned_url.config_error", extra={"boto_code": e.code})
-        raise McpError("S3_CONFIG_ERROR", str(e), {"boto_code": e.code})
-    except S3NetworkError as e:
-        error_code = "S3_NETWORK_ERROR"
-        logger.warning("mcp.presigned_url.network_error", extra={"boto_code": e.code})
-        raise McpError("S3_NETWORK_ERROR", str(e), {"boto_code": e.code})
-    except CredentialsExpiredError as e:
-        error_code = "CREDENTIALS_EXPIRED"
-        logger.warning("mcp.presigned_url.credentials_expired", extra={"boto_code": e.code})
-        raise McpError("CREDENTIALS_EXPIRED", str(e), {"boto_code": e.code})
-    except S3OperationError as e:
-        error_code = "S3_OPERATION_ERROR"
-        logger.warning("mcp.presigned_url.s3_operation_error", extra={"boto_code": e.code})
-        raise McpError("S3_OPERATION_ERROR", str(e), {"boto_code": e.code})
-    except Exception as error:
-        unexpected = _unexpected_tool_error("presigned_url", error)
-        error_code = unexpected.code
-        raise unexpected
-    finally:
-        mcp_tool_calls_total.labels(tool="presigned_url", error_code=error_code).inc()
-        mcp_tool_duration_seconds.labels(tool="presigned_url").observe(time.perf_counter() - start)
 
 
 # ---------------------------------------------------------------------------
