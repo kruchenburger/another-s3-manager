@@ -18,6 +18,8 @@ Checked on 2026-12-12 against s3manager v0.13.0.
 | Prometheus metrics           | ✓   | ✗             |
 | Several S3 accounts          | ✓   | ✓             |
 | Temporary download links     | ✓   | ✓             |
+| Encrypt uploads (SSE)        | ✓ per role | ✓ instance |
+| Serve under a path prefix    | ✓   | ✓             |
 | Create and delete buckets    | ✗   | ✓             |
 | Edit bucket policies         | ✗   | ✓             |
 | ZIP download of a selection  | ✗   | ✓             |

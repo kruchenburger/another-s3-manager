@@ -10,10 +10,11 @@ description: "Set up OpenID Connect single sign-on for Another S3 Manager: Keycl
 Use a dedicated OpenID Connect client. These examples use generic domains;
 they do not change an existing deployment's infrastructure.
 
-1. Set ASM's canonical `PUBLIC_URL=https://s3.example.com` (origin only, no
-   path or trailing slash). ASM derives the callback as
+1. Set ASM's canonical `PUBLIC_URL=https://s3.example.com` (no trailing
+   slash; a path only when ASM is
+   [served under a prefix](path-prefix.md)). ASM derives the callback as
    `https://s3.example.com/api/auth/oidc/callback`, never from Host or
-   X-Forwarded headers. Subpath deployment is unsupported.
+   X-Forwarded headers.
 2. In the Keycloak realm, open its OpenID Endpoint Configuration. Copy the
    discovery document's `issuer` exactly, including the realm path and any
    trailing slash, into `OIDC_ISSUER`. For example,
