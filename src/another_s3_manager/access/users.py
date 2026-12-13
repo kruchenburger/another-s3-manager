@@ -13,7 +13,7 @@ from collections.abc import Collection
 from contextlib import contextmanager, nullcontext
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy import delete, func, select, text, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import joinedload, selectinload
 
 from another_s3_manager.access.policies import effective_allowed_roles as effective_allowed_roles
@@ -24,7 +24,7 @@ from another_s3_manager.constants import (
     PASSWORD_SET_VIA_UI,
     PASSWORD_SET_VIA_UNKNOWN,
 )
-from another_s3_manager.database import session_scope
+from another_s3_manager.database import begin_write, session_scope
 from another_s3_manager.models import Ban, User, UserRole, new_auth_generation
 
 logger = logging.getLogger(__name__)
@@ -37,7 +37,7 @@ role_grants_lock = threading.RLock()
 def write_scope():
     """Lock grants before serializing SQLite writers, including other processes."""
     with role_grants_lock, session_scope() as session:
-        session.execute(text("BEGIN IMMEDIATE"))
+        begin_write(session)
         yield session
 
 

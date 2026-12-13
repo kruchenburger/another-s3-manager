@@ -15,6 +15,16 @@ os.environ.setdefault("AWS_DEFAULT_REGION", "us-east-1")
 # Mirror the local-dev convention: tests run over plain HTTP, so disable Secure.
 os.environ.setdefault("COOKIE_SECURE", "false")
 
+# Some test modules import database during collection, before fixtures run.
+DATABASE_AND_STORAGE_ENV_NAMES = (
+    "DATABASE_URL",
+    "DATABASE_URL_FILE",
+    "ASM_DB_MIGRATE_ON_START",
+    "ASM_ALLOWED_STORAGE_ORIGINS",
+)
+for name in DATABASE_AND_STORAGE_ENV_NAMES:
+    os.environ.pop(name, None)
+
 
 # Every unnumbered s3manager variable plus S3MANAGER_COMPAT (numbered S3_<n>_* are cleared by prefix).
 S3MANAGER_ENV_NAMES = (
@@ -93,6 +103,7 @@ def isolated_environment(monkeypatch, tmp_path):
     # otherwise silently change the behavior of every test in the suite (several tests already
     # delenv this by hand -- this makes the whole suite hermetic, not just the ones that noticed).
     for name in (
+        *DATABASE_AND_STORAGE_ENV_NAMES,
         "OIDC_ISSUER",
         "OIDC_CLIENT_ID",
         "OIDC_CLIENT_SECRET",
@@ -295,6 +306,8 @@ def valid_jwt_token(valid_user_dict):
 @pytest.fixture
 def db_session(monkeypatch, tmp_path):
     """Fresh in-memory SQLite engine + tables. Patches the app's engine to use it."""
+    for name in DATABASE_AND_STORAGE_ENV_NAMES:
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
 
     import importlib
