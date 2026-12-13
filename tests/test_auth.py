@@ -597,22 +597,21 @@ def test_get_current_user_user_not_found(monkeypatch):
     assert exc.value.detail == "User not found"
 
 
-def test_check_ban_removes_expired(monkeypatch):
+def test_check_ban_ignores_expired_without_writing(monkeypatch):
+    # 1.5.0: check_ban is a pure read; expired rows are removed by the next
+    # ban_user/unban_user, never by a check (spec section 3.5).
     auth = reload_auth()
 
     def fake_load_bans():
-        return {"user": {"banned_until": time.time() - 10}}
+        return {}
 
-    saved = {"data": None}
-
-    def fake_save_bans(data):
-        saved["data"] = data
+    def fail_save_bans(data):
+        raise AssertionError("check_ban must not write")
 
     monkeypatch.setattr("another_s3_manager.access.users.load_bans", fake_load_bans)
-    monkeypatch.setattr("another_s3_manager.access.users.save_bans", fake_save_bans)
+    monkeypatch.setattr("another_s3_manager.access.users.save_bans", fail_save_bans)
 
     assert auth.check_ban("user") is False
-    assert saved["data"] == {}
 
 
 def test_verify_csrf_token_missing_header():

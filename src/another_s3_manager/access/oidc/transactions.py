@@ -20,8 +20,7 @@ from urllib.parse import urlencode
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from jose import JWTError, jwt
-from sqlalchemy import delete, select
-from sqlalchemy.dialects.sqlite import insert
+from sqlalchemy import delete, select, update
 
 from another_s3_manager.access.sessions import get_jwt_secret_key
 from another_s3_manager.access.users import write_scope
@@ -160,16 +159,17 @@ def consume_transaction(query, cookies):
 
 
 def _purge(session, now):
-    expired = (
+    expired = session.scalars(
         select(OidcLoginTransaction.state_hash)
         .where(OidcLoginTransaction.expires_at <= now)
         .order_by(OidcLoginTransaction.expires_at)
         .limit(100)
-    )
-    session.execute(
-        delete(OidcLoginTransaction).where(OidcLoginTransaction.state_hash.in_(expired)),
-        execution_options={"synchronize_session": False},
-    )
+    ).all()
+    if expired:
+        session.execute(
+            delete(OidcLoginTransaction).where(OidcLoginTransaction.state_hash.in_(expired)),
+            execution_options={"synchronize_session": False},
+        )
 
 
 def consume_login_transaction(state: str, expires_at: datetime, *, now=None) -> bool:
@@ -179,19 +179,27 @@ def consume_login_transaction(state: str, expires_at: datetime, *, now=None) -> 
     until then, so a replay inside the cookie's lifetime is refused, and a restart keeps
     the record. A row left unconsumed by a start before this release is consumed too.
     """
-    now = now or datetime.now(UTC)
-    if expires_at <= now:
+    if expires_at <= (now or datetime.now(UTC)):
         return False
     state_hash = hashlib.sha256(state.encode()).hexdigest()
     with write_scope() as session:
+        # A cookie can expire while waiting for the writer lock.
+        now = now or datetime.now(UTC)
+        if expires_at <= now:
+            return False
         _purge(session, now)
-        statement = (
-            insert(OidcLoginTransaction)
-            .values(state_hash=state_hash, expires_at=expires_at, consumed_at=now)
-            .on_conflict_do_update(
-                index_elements=[OidcLoginTransaction.state_hash],
-                set_={"consumed_at": now},
-                where=OidcLoginTransaction.consumed_at.is_(None) & (OidcLoginTransaction.expires_at > now),
+        updated = session.execute(
+            update(OidcLoginTransaction)
+            .where(
+                OidcLoginTransaction.state_hash == state_hash,
+                OidcLoginTransaction.consumed_at.is_(None),
+                OidcLoginTransaction.expires_at > now,
             )
+            .values(consumed_at=now)
         )
-        return session.execute(statement).rowcount == 1
+        if updated.rowcount == 1:
+            return True
+        if session.get(OidcLoginTransaction, state_hash) is not None:
+            return False
+        session.add(OidcLoginTransaction(state_hash=state_hash, expires_at=expires_at, consumed_at=now))
+        return True

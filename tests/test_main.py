@@ -1150,6 +1150,16 @@ def test_unban_user_not_banned(app_client):
     assert response.status_code == status.HTTP_404_NOT_FOUND
 
 
+def test_unban_expired_ban_is_not_found(app_client):
+    _, headers = login(app_client)
+    users = reload_users_module()
+    users.create_user("expired", "hash")
+    users.save_bans({"expired": {"banned_until": time.time() - 60}})
+    response = app_client.delete("/api/admin/bans/expired", headers=headers)
+    assert response.status_code == status.HTTP_404_NOT_FOUND
+    assert response.json()["detail"] == "User is not banned"
+
+
 def test_get_config_admin_read_only(app_client, mocker):
     _, headers = login(app_client)
     mocker.patch("another_s3_manager.config.is_config_writable", return_value=False)

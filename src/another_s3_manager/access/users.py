@@ -11,7 +11,7 @@ import threading
 import time
 from collections.abc import Collection
 from contextlib import contextmanager, nullcontext
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import joinedload, selectinload
@@ -84,20 +84,13 @@ def _user_to_dict(user: User) -> Dict[str, Any]:
     }
 
 
-def _seed_default_admin_if_empty(session) -> Optional[User]:
-    """If the users table is empty, create the default admin from ADMIN_PASSWORD env. Returns the new admin or None.
-
-    Caller must commit the session (we use session.flush() to assign an id without committing).
-    """
-    from another_s3_manager.access.passwords import hash_password
-
-    existing = session.execute(select(User).limit(1)).scalar_one_or_none()
-    if existing is not None:
+def _seed_default_admin_if_empty(session, password_hash: str) -> Optional[User]:
+    """Recheck emptiness under the writer lock after hashing outside it."""
+    if session.scalar(select(User.id).limit(1)) is not None:
         return None
-    admin_password = os.getenv("ADMIN_PASSWORD", DEFAULT_ADMIN_PASSWORD)
     admin = User(
         username="admin",
-        password_hash=hash_password(admin_password),
+        password_hash=password_hash,
         is_admin=True,
         theme="auto",
         must_change_password=False,
@@ -380,14 +373,19 @@ def reset_admin_password(new_password_hash: str) -> str:
 
 def load_users() -> Dict[str, Any]:
     """Load all users. If the table is empty, seed a default admin from env."""
-    with session_scope() as session:
+    from another_s3_manager.access.passwords import hash_password
+
+    existing = get_all_users()
+    if existing:
+        return {"users": existing}
+
+    seed_hash = hash_password(os.getenv("ADMIN_PASSWORD", DEFAULT_ADMIN_PASSWORD))
+    with write_scope() as session:
+        admin = _seed_default_admin_if_empty(session, seed_hash)
+        if admin is not None:
+            return {"users": [_user_to_dict(admin)]}
+        # Another writer populated the table while we were hashing.
         users = session.execute(select(User).options(selectinload(User.roles))).scalars().all()
-        if not users:
-            admin = _seed_default_admin_if_empty(session)
-            if admin is not None:
-                return {"users": [_user_to_dict(admin)]}
-            # Race: someone else seeded between our check and now — re-fetch
-            users = session.execute(select(User).options(selectinload(User.roles))).scalars().all()
         return {"users": [_user_to_dict(u) for u in users]}
 
 
@@ -421,7 +419,7 @@ def prune_role_grants(role_names: Collection[str]) -> dict[str, int]:
     names = set(role_names)
     if not names:
         return {}
-    with session_scope() as session:
+    with write_scope() as session:
         counts = dict(
             session.execute(
                 select(UserRole.role_name, func.count())
@@ -729,27 +727,56 @@ def delete_user(username: str) -> None:
 
 
 def load_bans() -> Dict[str, Any]:
-    """Return bans as {username: {banned_until, banned_at, reason}}. Filters and removes expired bans."""
-    current_time = time.time()
+    """Return a snapshot of active bans. Only writers remove expired rows."""
     with session_scope() as session:
-        rows = session.execute(select(Ban, User).join(User, Ban.user_id == User.id)).all()
-        active: Dict[str, Any] = {}
-        for ban, user in rows:
-            if ban.banned_until > current_time:
-                active[user.username] = {
-                    "banned_until": ban.banned_until,
-                    "banned_at": ban.banned_at,
-                    "reason": ban.reason,
-                }
-            else:
-                # Auto-cleanup expired
-                session.delete(ban)
-        return active
+        rows = session.execute(
+            select(Ban, User.username).join(User, Ban.user_id == User.id).where(Ban.banned_until > time.time())
+        )
+        return {
+            username: {"banned_until": ban.banned_until, "banned_at": ban.banned_at, "reason": ban.reason}
+            for ban, username in rows
+        }
+
+
+def _purge_expired_bans(session) -> None:
+    session.execute(delete(Ban).where(Ban.banned_until <= time.time()))
+
+
+def ban_user(
+    username: str, banned_until: float, banned_at: float, reason: str
+) -> Literal["banned", "admin", "missing"]:
+    """Apply a ban to the current non-admin owner of the username."""
+    with write_scope() as session:
+        _purge_expired_bans(session)
+        user = session.execute(select(User.id, User.is_admin).where(User.username == username)).one_or_none()
+        if user is None:
+            return "missing"
+        if user.is_admin:
+            return "admin"
+        ban = session.scalar(select(Ban).where(Ban.user_id == user.id))
+        if ban is None:
+            ban = Ban(user_id=user.id)
+            session.add(ban)
+        ban.banned_until = banned_until
+        ban.banned_at = banned_at
+        ban.reason = reason
+        return "banned"
+
+
+def unban_user(username: str) -> bool:
+    """Return True only when this operation removed an active ban."""
+    with write_scope() as session:
+        _purge_expired_bans(session)
+        user_id = select(User.id).where(User.username == username).scalar_subquery()
+        result = session.execute(
+            delete(Ban).where(Ban.user_id == user_id), execution_options={"synchronize_session": False}
+        )
+        return result.rowcount == 1
 
 
 def save_bans(bans_data: Dict[str, Any]) -> None:
-    """Replace all bans with the given dict. Skips bans for unknown usernames (with warning log)."""
-    with session_scope() as session:
+    """Replace all bans for legacy JSON import and compatibility callers only."""
+    with write_scope() as session:
         # Wipe existing bans
         for b in session.execute(select(Ban)).scalars().all():
             session.delete(b)

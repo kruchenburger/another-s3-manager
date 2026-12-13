@@ -6,6 +6,7 @@ from typing import Optional, Tuple
 
 from sqlalchemy import and_, func, or_, select, update
 
+from another_s3_manager.access import users
 from another_s3_manager.access.errors import TokenError
 
 # Re-exported by the api_tokens compatibility shim under its historical private name.
@@ -46,19 +47,10 @@ def create_token(
     by the application service). Revoked tokens don't block their name — uniqueness
     is a partial index over revoked_at IS NULL.
 
-    Concurrency note: the COUNT-then-INSERT pair is not strictly serializable —
-    two concurrent transactions can both see N<LIMIT and both INSERT, ending
-    up at LIMIT+1 active tokens. Safe in our deployment because:
-      - SQLite enforces a database-level write lock (only one writer at a time)
-      - Default uvicorn config is single-worker, so within-process async tasks
-        are scheduled cooperatively rather than truly concurrent
-      - Per-user limit (10) is a soft cap, not a security boundary; over by 1-2
-        is harmless
-    If we ever move to multi-worker uvicorn or Postgres, revisit with
-    SELECT...FOR UPDATE (unrelated to the name-uniqueness partial index
-    above — no unique index can express a "max N active rows" cap).
+    The writer lock covers both the active count and the insert so concurrent
+    issuers cannot take the same remaining slot.
     """
-    with session_scope() as session:
+    with users.write_scope() as session:
         active = session.execute(
             select(func.count(ApiToken.id)).where(and_(ApiToken.user_id == user_id, ApiToken.revoked_at.is_(None)))
         ).scalar_one()
@@ -132,7 +124,7 @@ def revoke_token(token_id: int, by_user_id: int, by_is_admin: bool) -> None:
     Authorization: token owner OR admin. Raises PermissionError otherwise.
     Raises TokenError if token not found.
     """
-    with session_scope() as session:
+    with users.write_scope() as session:
         token = session.get(ApiToken, token_id)
         if token is None:
             raise TokenError("token_not_found", f"Token {token_id} not found")
@@ -168,7 +160,7 @@ def update_token(
     if max_read_bytes is not None and not read_cap_in_range(max_read_bytes):
         raise TokenError("read_cap_out_of_range", "max_read_bytes out of range")
 
-    with session_scope() as session:
+    with users.write_scope() as session:
         token = session.get(ApiToken, token_id)
         if token is None:
             raise TokenError("token_not_found", f"Token {token_id} not found")
