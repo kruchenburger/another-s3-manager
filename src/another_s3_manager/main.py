@@ -2740,17 +2740,7 @@ async def upload_file(
                 status_code=413, detail=f"File size exceeds maximum allowed size of {size_mb}MB"
             ) from None
 
-        # Check if file extension should have Content-Disposition: inline so it
-        # opens in the browser (instead of downloading) when served via CDN /
-        # presigned URL. Driven by upload_inline_extensions (split from the old
-        # auto_inline_extensions in 1.0.3 — preview is a separate concern now).
-        upload_inline_extensions = config.get("upload_inline_extensions", [])
-        content_disposition: Optional[str] = None
-        if upload_inline_extensions:
-            # Get file extension from key (path)
-            file_ext = Path(key).suffix.lstrip(".").lower()
-            if file_ext in upload_inline_extensions:
-                content_disposition = "inline"
+        content_disposition = storage.upload_content_disposition(key, config.get("upload_inline_extensions", []))
 
         # boto3's upload_fileobj is synchronous — run it off the event loop.
         # The helper increments s3_bytes_total (direction="upload") and

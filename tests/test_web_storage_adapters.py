@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from another_s3_manager import storage
+from another_s3_manager import config, storage
 from tests.test_main import login
 
 
@@ -87,6 +87,26 @@ def test_web_delete_calls_storage_delete_target(app_client, mocker, monkeypatch)
     )
     assert response.status_code == 200
     assert delete.call_args.args[2] == "ruled/dir/"
+
+
+@pytest.mark.parametrize("key, expected", [("docs/readme.Md", "inline"), ("docs/report.pdf", None)])
+def test_web_upload_disposition(app_client, moto_s3, mocker, key, expected):
+    from another_s3_manager import main
+
+    cfg = config.load_config()
+    cfg["upload_inline_extensions"] = ["md"]
+    config.save_config(cfg)
+    _, headers = login(app_client)
+    moto_s3.create_bucket(Bucket="bucket")
+    rule = mocker.spy(storage, "upload_content_disposition")
+    upload = mocker.spy(main, "upload_fileobj_for_role")
+
+    response = _request(app_client, "upload", headers, f" {key} ")
+
+    assert response.status_code == 200
+    rule.assert_called_once_with(key, ["md"])
+    assert upload.call_args.kwargs["content_disposition"] == expected
+    assert moto_s3.head_object(Bucket="bucket", Key=key).get("ContentDisposition") == expected
 
 
 @pytest.mark.parametrize("stage", ["guard", "route"])

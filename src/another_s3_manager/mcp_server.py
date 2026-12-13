@@ -1236,8 +1236,17 @@ async def upload_file(
         except (binascii.Error, ValueError) as e:
             raise McpError("INVALID_INPUT", f"content_base64 is not valid base64: {e}", {"tool": "upload_file"})
         path = _checked_object_key(path, "upload_file")
+        content_disposition = _storage.upload_content_disposition(path, config.get("upload_inline_extensions", []))
         try:
-            await run_in_threadpool(_storage_service.put_object_for_role, role, bucket, path, content, user)
+            await run_in_threadpool(
+                _storage_service.put_object_for_role,
+                role,
+                bucket,
+                path,
+                content,
+                user,
+                content_disposition=content_disposition,
+            )
         except (PermissionError, RoleNotFoundError) as e:
             if _grant_denial_code(e) == "BUCKET_NOT_ALLOWED":
                 raise McpError("BUCKET_NOT_ALLOWED", str(e), {"bucket": bucket})

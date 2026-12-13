@@ -52,6 +52,7 @@ from another_s3_manager.storage.paths import (
     reject_dot_dot,
     search_prefix,
 )
+from another_s3_manager.storage.uploads import upload_content_disposition
 
 __all__ = [
     "Encryption",
@@ -97,4 +98,5 @@ __all__ = [
     "PageContinuation",
     "page_continuation",
     "remaining_page_size",
+    "upload_content_disposition",
 ]

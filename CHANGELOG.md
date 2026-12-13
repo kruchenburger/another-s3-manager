@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- MCP `upload_file` now stores the same `Content-Disposition` as the web upload
+  for extensions in `upload_inline_extensions`.
 - MCP `list_files` with `recursive=true` no longer skips keys when a listing spans
   several pages: each S3 request now asks only for what is left of `max_keys`, so
   following `next_continuation_token` returns every key exactly once (before, 2 200
