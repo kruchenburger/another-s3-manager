@@ -58,6 +58,9 @@ def test_existing_contracts_are_retained_without_new_broad_ignores():
     config = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     contracts = {c["id"]: c for c in config["tool"]["importlinter"]["contracts"]}
     assert {"adapters-independent", "access-no-adapters", "storage-no-adapters"} <= contracts.keys()
+    assert {"another_s3_manager.cli", "another_s3_manager.schema"} <= set(_contract()["source_modules"])
+    for name in ("access-no-adapters", "mcp-errors-no-adapters"):
+        assert "another_s3_manager.cli" in contracts[name]["forbidden_modules"]
     assert not _contract().get("ignore_imports")
 
 

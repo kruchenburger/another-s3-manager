@@ -1725,7 +1725,7 @@ def test_startup_runs_migrations_and_json_import(monkeypatch, tmp_path):
     assert get_user_by_username("imported") is not None
 
 
-def test_run_alembic_upgrade_preserves_the_alembic_ini_section(monkeypatch):
+def test_run_alembic_upgrade_preserves_the_alembic_ini_section(monkeypatch, tmp_path):
     """Regression test for the `_ = cfg.file_config` no-op in `_run_alembic_upgrade`.
 
     `Config.file_config` is a `@util.memoized_property`: its FIRST access parses alembic.ini
@@ -1747,6 +1747,8 @@ def test_run_alembic_upgrade_preserves_the_alembic_ini_section(monkeypatch):
         captured["cfg"] = cfg
 
     monkeypatch.setattr(main.command, "upgrade", _fake_upgrade)
+    # The metadata-only fixture has ASM tables but no revision. Use a fresh target.
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'ini.db'}")
 
     main._run_alembic_upgrade()
 

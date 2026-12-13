@@ -7,9 +7,10 @@ The engine is module-level (lazy-initialized) so callers don't pass it around.
 import logging
 import os
 import re
+import sqlite3
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from functools import partial
 from pathlib import Path
 from typing import Generator, Optional
@@ -19,7 +20,7 @@ from sqlalchemy import URL, Connection, Engine, create_engine, event, make_url, 
 from sqlalchemy.exc import ArgumentError
 from sqlalchemy.orm import Session, sessionmaker
 
-from another_s3_manager.constants import SQLITE_JOURNAL_MODE, get_db_path
+from another_s3_manager.constants import SQLITE_JOURNAL_MODE, get_db_path, peek_db_path
 
 logger = logging.getLogger(__name__)
 
@@ -170,11 +171,11 @@ def _server_environment(backend: str) -> None:
                 )
 
 
-def resolve_database_url() -> URL:
+def resolve_database_url(*, read_only: bool = False) -> URL:
     """Resolve exactly one target. Never fall back after a configured URL fails."""
     raw = _database_setting()
     if not raw:
-        return URL.create("sqlite", database=str(get_db_path()))
+        return URL.create("sqlite", database=str(peek_db_path() if read_only else get_db_path()))
     body, _, query = raw.partition("?")
     scheme, sep, rest = body.partition("://")
     if not sep or not re.fullmatch(r"[a-zA-Z][\w.-]*(?:\+[\w.-]+)?", scheme) or not raw.isprintable():
@@ -246,14 +247,14 @@ class _ConnectionFailed(DatabaseError):
         super().__init__(f"Cannot connect to the database ({self.kind}).")
 
 
-def _startup_url() -> URL:
-    url = resolve_database_url()
+def startup_url(*, read_only: bool = False) -> URL:
+    url = resolve_database_url(read_only=read_only)
     if _engine is not None and "DATABASE_URL_FILE" in os.environ and _engine.url != url:
         raise DatabaseError("DATABASE_URL_FILE changed during startup. Restart ASM.")
     return url
 
 
-def _configure_server(cursor, backend: str) -> None:
+def _check_server(cursor, backend: str) -> str:
     """Validate server capabilities before dialect initialization, without any ASM tables."""
     if backend == "postgresql":
         cursor.execute(
@@ -265,8 +266,7 @@ def _configure_server(cursor, backend: str) -> None:
             raise DatabaseError(f"PostgreSQL {version} is not supported. ASM needs PostgreSQL 15 or newer.")
         if encoding != "UTF8":
             raise DatabaseError(f"The PostgreSQL database uses the encoding {encoding}. ASM needs a UTF8 database.")
-        cursor.execute("SET SESSION TIME ZONE 'UTC'")
-        return
+        return version.split()[0]
 
     cursor.execute("SELECT VERSION()")
     (version,) = cursor.fetchone()
@@ -282,6 +282,13 @@ def _configure_server(cursor, backend: str) -> None:
     (page_size,) = cursor.fetchone()
     if int(page_size) < 16384:
         raise DatabaseError(f"MySQL innodb_page_size is {page_size}. ASM needs 16384 or larger.")
+    return parts.group()
+
+
+def _configure_server(cursor, backend: str) -> None:
+    if backend == "postgresql":
+        cursor.execute("SET SESSION TIME ZONE 'UTC'")
+        return
     cursor.execute("SET SESSION time_zone = '+00:00'")
     cursor.execute(
         "SET SESSION sql_mode = IF(FIND_IN_SET('STRICT_TRANS_TABLES', @@sql_mode), @@sql_mode, "
@@ -292,6 +299,11 @@ def _configure_server(cursor, backend: str) -> None:
 
 
 def _connect_server(dialect, _record, args, params, *, deadline: float | None = None):
+    connection, _ = _open_server(dialect, args, params, deadline, configure=True)
+    return connection
+
+
+def _open_server(dialect, args, params, deadline, *, configure: bool):
     # Redact at the DBAPI boundary, before the pool can log a raw TLS/driver error.
     _server_environment(dialect.name)
     connection = None
@@ -302,10 +314,13 @@ def _connect_server(dialect, _record, args, params, *, deadline: float | None = 
             params = {**params, "connect_timeout": min(requested or remaining, remaining)}
         connection = dialect.connect(*args, **params)
         with connection.cursor() as cursor:
-            _configure_server(cursor, dialect.name)
-        # PostgreSQL SET must survive SQLAlchemy's initial rollback.
-        connection.commit()
-        return connection
+            version = _check_server(cursor, dialect.name)
+            if configure:
+                _configure_server(cursor, dialect.name)
+        if configure:
+            # PostgreSQL SET must survive SQLAlchemy's initial rollback.
+            connection.commit()
+        return connection, version
     except Exception as error:
         if connection is not None:
             try:
@@ -345,17 +360,20 @@ def _make_engine(url: URL, *, migration_deadline: float | None = None) -> Engine
     return engine
 
 
-def migration_connection() -> Connection:
+def migration_connection(*, url: URL | None = None) -> Connection:
     """Open a dedicated connection so migration PRAGMAs never reach the runtime pool."""
-    url = _startup_url()
+    url = url or startup_url()
     deadline = time.monotonic() + 30
     engine = _make_engine(url, migration_deadline=deadline)
     if engine.dialect.name == "sqlite":
         return engine.connect()
+    return _retry_connection(url, deadline, engine.connect)
 
+
+def _retry_connection(url: URL, deadline: float, connect):
     while True:
         try:
-            return engine.connect()
+            return connect()
         except _ConnectionFailed as error:
             kind = error.kind
         except DatabaseError:
@@ -368,6 +386,59 @@ def migration_connection() -> Connection:
         if time.monotonic() >= deadline:
             target = database_target(url).split("://", 1)[1]
             raise DatabaseError(f"Cannot connect to the database at {target} after 30 s ({kind}).") from None
+
+
+@contextmanager
+def server_reader(url: URL):
+    """Use the same dialect and capability checks without session setup or reflection."""
+    deadline = time.monotonic() + 30
+    dialect = _make_engine(url, migration_deadline=deadline).dialect
+
+    def connect():
+        args, params = dialect.create_connect_args(url)
+        return _open_server(dialect, args, params, deadline, configure=False)
+
+    connection, version = _retry_connection(url, deadline, connect)
+    with closing(connection), connection.cursor() as cursor:
+        yield cursor, version
+
+
+@contextmanager
+def sqlite_reader(path: Path):
+    """Read one snapshot, including committed frames of an active WAL."""
+    path = path.resolve()
+    try:
+        before = path.stat()
+    except FileNotFoundError:
+        yield None
+        return
+    uri = path.as_uri() + "?mode=ro"
+    wal = Path(f"{path}-wal")
+    cold_wal = False
+    if wal.exists():
+        if not Path(f"{path}-shm").exists():
+            raise DatabaseError(
+                f"Cannot open {path} read-only (missing WAL index). Stop ASM and check file permissions."
+            )
+    else:
+        # Even mode=ro creates -wal and -shm on a cleanly closed WAL database.
+        # Only use the main file alone for that case, and reject a concurrent change.
+        with path.open("rb") as stream:
+            cold_wal = stream.read(20)[18:20] == b"\x02\x02"
+        if cold_wal:
+            uri += "&immutable=1"
+    with closing(sqlite3.connect(uri, uri=True)) as connection:
+        connection.execute("BEGIN")
+        yield connection.cursor()
+    if cold_wal:
+        after = path.stat()
+        if (
+            wal.exists()
+            or before.st_ino != after.st_ino
+            or before.st_mtime_ns != after.st_mtime_ns
+            or before.st_size != after.st_size
+        ):
+            raise DatabaseError("The SQLite database changed during inspection. Run asm db status again.")
 
 
 def begin_write(session: Session) -> None:
@@ -387,7 +458,7 @@ def get_engine(*, for_startup: bool = False) -> Engine:
     """Lazy-initialize the module-level engine. Thread-safe via double-checked locking."""
     global _engine, _SessionLocal
     # Initialize with the exact URL checked before Access runs, without reopening the secret file.
-    checked = _startup_url() if for_startup else None
+    checked = startup_url() if for_startup else None
     if _engine is None:
         with _init_lock:
             if _engine is None:  # double-checked locking — re-check after acquiring lock

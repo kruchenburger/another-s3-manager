@@ -2,6 +2,7 @@
 Application constants and configuration
 """
 
+import json
 import logging
 import os
 from pathlib import Path
@@ -72,6 +73,10 @@ def get_data_dir() -> Path:
     except (ImportError, Exception):
         pass
 
+    return _default_data_dir(create=True)
+
+
+def _default_data_dir(*, create: bool) -> Path:
     # An explicitly placed config file marks the data location: keep the DB next
     # to it. The image sets S3_FILE_MANAGER_CONFIG=/app/data/config.json, so a
     # plain `docker run -v ...:/app/data` persists everything (ASM-67). DATA_DIR
@@ -82,9 +87,10 @@ def get_data_dir() -> Path:
     configured = os.getenv("S3_FILE_MANAGER_CONFIG")
     if configured:
         candidates = [Path(configured).parent, IMAGE_DATA_DIR, BASE_DIR]
+        usable = _usable_dir if create else _can_use_dir
         for candidate in candidates:
-            if _usable_dir(candidate):
-                if candidate != candidates[0]:
+            if usable(candidate):
+                if create and candidate != candidates[0]:
                     logger.warning(
                         "Data directory %s (next to S3_FILE_MANAGER_CONFIG) is not writable; using %s. "
                         "Set DATA_DIR to a writable, persistent directory.",
@@ -92,7 +98,8 @@ def get_data_dir() -> Path:
                         candidate,
                     )
                 return candidate
-        logger.error("No writable data directory found; set DATA_DIR to a writable, persistent directory.")
+        if create:
+            logger.error("No writable data directory found; set DATA_DIR to a writable, persistent directory.")
         return candidates[0]
 
     # Default to BASE_DIR
@@ -101,6 +108,13 @@ def get_data_dir() -> Path:
 
 # The image's writable data dir (Dockerfile: chown app /app/data).
 IMAGE_DATA_DIR = Path("/app/data")
+
+
+def _can_use_dir(path: Path) -> bool:
+    """Check the closest existing parent without creating a directory."""
+    while not path.exists() and path.parent != path:
+        path = path.parent
+    return path.is_dir() and os.access(path, os.W_OK)
 
 
 def _usable_dir(path: Path) -> bool:
@@ -122,9 +136,26 @@ def get_bans_file() -> Path:
     return get_data_dir() / "bans.json"
 
 
+_DB_FILENAME = "another_s3_manager.db"
+
+
+def peek_db_path() -> Path:
+    """Resolve the default SQLite file without publishing config or creating directories."""
+    if directory := os.getenv("DATA_DIR"):
+        return Path(directory) / _DB_FILENAME
+    try:
+        with CONFIG_FILE.open(encoding="utf-8") as stream:
+            config = json.load(stream)
+    except (OSError, ValueError):
+        config = {}
+    if isinstance(config, dict) and isinstance(directory := config.get("data_dir"), str) and directory:
+        return Path(directory) / _DB_FILENAME
+    return _default_data_dir(create=False) / _DB_FILENAME
+
+
 def get_db_path() -> Path:
     """Get the SQLite DB file path. Lives next to users.json/bans.json under DATA_DIR."""
-    return get_data_dir() / "another_s3_manager.db"
+    return get_data_dir() / _DB_FILENAME
 
 
 # SQLite journal mode (see database.py's connect listener for where this is applied).

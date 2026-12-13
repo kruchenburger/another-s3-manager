@@ -18,6 +18,7 @@ def _covered(children, consumers, contract):
 
 def test_every_storage_child_and_consumer_is_covered():
     contract = _contracts()["storage-api-only"]
+    assert {"another_s3_manager.cli", "another_s3_manager.schema"} <= set(contract["source_modules"])
     children = {
         "another_s3_manager.storage." + p.stem for p in (PACKAGE / "storage").glob("*.py") if p.name != "__init__.py"
     }
@@ -61,6 +62,9 @@ def test_adapters_reach_the_s3_client_only_through_the_storage_service():
     contracts = _contracts()
     contract = contracts["adapters-use-storage-service"]
     adapters = set(contracts["adapters-independent"]["modules"])
+    assert "another_s3_manager.cli" in adapters
+    for name in ("storage-package-pure", "storage-no-adapters"):
+        assert "another_s3_manager.cli" in contracts[name]["forbidden_modules"]
     assert set(contract["source_modules"]) == adapters
     assert contract["forbidden_modules"] == ["another_s3_manager.s3_client"]
     assert not contract.get("ignore_imports")

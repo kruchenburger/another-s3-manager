@@ -18,6 +18,7 @@ def _covered(children, consumers, contract):
 
 def test_every_accounts_child_and_consumer_is_covered():
     contract = _contracts()["accounts-api-only"]
+    assert {"another_s3_manager.cli", "another_s3_manager.schema"} <= set(contract["source_modules"])
     children = {
         "another_s3_manager.accounts." + p.stem for p in (PACKAGE / "accounts").glob("*.py") if p.name != "__init__.py"
     }
@@ -39,6 +40,7 @@ def test_accounts_package_stays_pure_and_other_contexts_never_import_it():
         "another_s3_manager.storage",
         "another_s3_manager.s3_client",
         "another_s3_manager.main",
+        "another_s3_manager.cli",
         "another_s3_manager.mcp_server",
         "fastapi",
         "boto3",

@@ -217,7 +217,7 @@ call it and translate its error.
   Moves still reach S3 through `move_jobs`.
 - Boundaries are enforced by import-linter (`[tool.importlinter]` in `pyproject.toml`,
   `uv run lint-imports`, also in CI): adapters (`main`, `mcp_server`,
-  `reset_admin_password`) do not import each other, `access` imports no adapter, no
+  `reset_admin_password`, `cli`) do not import each other, `access` imports no adapter, no
   storage module and no web/MCP framework, and code outside `access` imports only its
   package root (`from another_s3_manager import access`), never `access.service` /
   `access.policies` / `access.errors`. Likewise code outside `storage` imports only its
@@ -267,7 +267,8 @@ call it and translate its error.
 - SQLite remains the default. PostgreSQL 15+ (UTF8) and MySQL 8.4+ (InnoDB,
   page size at least 16384) are opt-in. MariaDB is unsupported. Run one
   instance per database. Config and the generated JWT secret stay in DATA_DIR.
-- `schema.ensure_schema()` upgrades SQLite through Alembic. Server startup
+- Startup and `asm db migrate` share `schema.ensure_schema()`. By default it
+  upgrades SQLite through Alembic. Server startup
   uses a dedicated NullPool connection and a 60-second migration lock.
   It creates tables from the models only on a fresh database, checks the
   catalog and stamps `c131a001`. Partial schemas require operator intervention.
@@ -304,6 +305,21 @@ call it and translate its error.
 - WAL journal mode + `busy_timeout=5000` set on every connection (readers no longer block on writers — matters with the ~40 concurrent boto3 worker threads); escape hatch `SQLITE_JOURNAL_MODE=delete` for network-mounted `DATA_DIR`. Backing up the DB file requires either `sqlite3 .backup` / the online backup API, or stopping the app first — copying `another_s3_manager.db` alone while the app is running can produce a torn snapshot (the `-wal` file holds uncommitted-to-main-file pages). No such backup tooling exists in this repo yet.
 
 ## Migration commands
+
+`asm db status` reads the schema and reports row counts at head. An empty
+database or missing SQLite file reports `not initialised` with exit code 0.
+With `ASM_DB_MIGRATE_ON_START=false`, startup requires a complete schema at
+head on every engine. Stop ASM before running `asm db migrate`, which ignores
+this variable. Exit codes are 0 for success, 1 for refusal or failure and
+2 for usage errors. In a source checkout, prefix the commands with `uv run`.
+
+```bash
+asm --version
+asm db status
+asm db migrate
+```
+
+SQLite development commands:
 
 ```bash
 # Generate a new migration from model changes
@@ -528,6 +544,7 @@ a release's docs, run the Docs workflow manually with its tag.
 | `DATA_DIR`                        | No       | `./data` (native), `/app/data` (Docker) | Data dir (SQLite DB + runtime data)                                                                                                                                                                     |
 | `DATABASE_URL`                    | No       | unset                                   | SQLite file, PostgreSQL 15+ or MySQL 8.4+ URL. Unset or empty uses SQLite at `<DATA_DIR>/another_s3_manager.db`. An invalid URL stops startup.                                                          |
 | `DATABASE_URL_FILE`               | No       | unset                                   | Path of a file holding the URL (Docker/Kubernetes secret). Wins over `DATABASE_URL`. Trailing newline removed. An empty or unreadable file stops startup.                                               |
+| `ASM_DB_MIGRATE_ON_START`         | No       | `true`                                  | `false`: startup never creates or upgrades the schema, on any engine. It checks the schema and refuses to start unless it is up to date. Only `true` and `false` are accepted.                          |
 | `SQLITE_JOURNAL_MODE`             | No       | `wal`                                   | SQLite journal mode (`wal`/`delete`). WAL removes reader/writer blocking but needs real POSIX locking + mmap; set `delete` if `DATA_DIR` is on NFS/SMB or a Docker Desktop bind mount on Windows/macOS  |
 | `COOKIE_SECURE`                   | No       | `true`                                  | `Secure` flag on auth cookie. MUST be `false` on local HTTP, else browser drops the cookie                                                                                                              |
 | `LOG_FORMAT`                      | No       | `text`                                  | Log output format: `text` or `json` (structured, for log aggregators)                                                                                                                                   |
