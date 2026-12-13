@@ -308,3 +308,40 @@ def test_compat_off_after_saves_gives_default_and_grants_back(app_client, monkey
     roles = {role["name"]: role for role in config.load_config(force_reload=True)["roles"]}
     assert roles["Default"] == config._DEFAULT_ROLE_PLACEHOLDER
     assert users.get_user_by_username("member")["allowed_roles"] == ["Default"]
+
+
+def test_startup_keeps_long_env_role_on_sqlite(monkeypatch, tmp_path):
+    main = _fresh_main(monkeypatch, tmp_path)
+    name = "r" * 300
+    set_env(monkeypatch, {**LOCAL, "S3_1_NAME": name})
+    main.run_startup_tasks()
+    assert config.load_config()["roles"][0]["name"] == name
+
+
+@pytest.mark.parametrize("source", ["file", "env", "issuer"])
+def test_startup_refuses_unstorable_names_on_server(monkeypatch, tmp_path, main_log, source):
+    from another_s3_manager import database
+
+    main = _fresh_main(monkeypatch, tmp_path)
+    monkeypatch.setattr(database.get_engine().dialect, "name", "mysql")
+    name = "x" * 300
+    if source == "env":
+        set_env(monkeypatch, {**LOCAL, "S3_1_NAME": name})
+    elif source == "file":
+        config.save_config({"roles": [{"type": "default", "name": name}]})
+    else:
+        set_env(
+            monkeypatch,
+            {
+                "OIDC_ISSUER": "https://issuer.example/" + name,
+                "PUBLIC_URL": "https://asm.example",
+                "OIDC_CLIENT_ID": "asm",
+                "COOKIE_SECURE": "true",
+            },
+        )
+    with main_log.at_level(logging.INFO), pytest.raises(SystemExit) as caught:
+        main.run_startup_tasks()
+    assert caught.value.code == 1
+    assert "on PostgreSQL and MySQL the limit is 255." in main_log.text
+    assert ("OIDC_ISSUER" if source == "issuer" else "Role name") in main_log.text
+    assert name not in main_log.text

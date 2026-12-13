@@ -381,11 +381,59 @@ jobs:
       - uses: docker/build-push-action@v6
         with:
           push: false
+          load: true
+          tags: asm:pr-check
           platforms: linux/amd64
           build-args: |
             BUILD_VERSION=pr-check
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Verify SQLite rollback to 1.4.2
+        shell: bash
+        run: |
+          set -euo pipefail
+          volume=$(docker volume create)
+          jar=$(mktemp)
+          cleanup() {
+            docker rm -f asm-rollback >/dev/null 2>&1 || true
+            docker volume rm "$volume" >/dev/null
+            rm -f "$jar"
+          }
+          trap cleanup EXIT
+          ADMIN_PASSWORD="Admin-$(openssl rand -hex 18)-1"
+          export ADMIN_PASSWORD
+          password="Member-$(openssl rand -hex 18)-1"
+          base=http://127.0.0.1:8080
+          start_image() {
+            docker run -d --name asm-rollback -p 127.0.0.1:8080:8080 \
+              -v "$volume:/app/data" -e ADMIN_PASSWORD -e COOKIE_SECURE=false "$1"
+            curl -fsS --retry 30 --retry-delay 1 --retry-all-errors --max-time 5 "$base/health" |
+              jq -e '.status == "ok"' >/dev/null
+          }
+          login() {
+            curl -fsS -c "$jar" --data-urlencode "username=$1" --data-urlencode "password=$2" \
+              "$base/api/login" >/dev/null
+            curl -fsS -b "$jar" "$base/api/me" |
+              jq -er --arg user "$1" 'select(.username == $user) | .csrf_token'
+          }
+
+          start_image asm:pr-check
+          csrf=$(login admin "$ADMIN_PASSWORD")
+          curl -fsS -b "$jar" -H "X-CSRF-Token: $csrf" --data-urlencode username=member \
+            --data-urlencode "password=$password" --data-urlencode must_change_password=false \
+            "$base/api/admin/users" >/dev/null
+          csrf=$(login member "$password")
+          curl -fsS -b "$jar" -H "X-CSRF-Token: $csrf" --json '{"name":"rollback"}' \
+            "$base/api/me/tokens" | jq -e '.token_plaintext | startswith("as3m_")' >/dev/null
+          docker stop asm-rollback
+          docker rm asm-rollback
+
+          start_image ghcr.io/kruchenburger/another-s3-manager:1.4.2
+          login admin "$ADMIN_PASSWORD" >/dev/null
+          login member "$password" >/dev/null
+          curl -fsS -b "$jar" "$base/api/me/tokens" |
+            jq -e '[.tokens[].name] == ["rollback"]' >/dev/null
 
   build:
     needs: [test-backend]

@@ -144,7 +144,11 @@ def test_api_token_unique_active_user_name_partial_index():
     from another_s3_manager.models import ApiToken
 
     idx = next(
-        (i for i in ApiToken.__table__.indexes if i.name == "uq_api_token_user_name_active"),
+        (
+            i
+            for i in ApiToken.__table__.indexes
+            if i.name == "uq_api_token_user_name_active" and i.dialect_options["sqlite"]["where"] is not None
+        ),
         None,
     )
     assert idx is not None

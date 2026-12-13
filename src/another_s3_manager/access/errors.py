@@ -11,6 +11,10 @@ class AccessDenied(PermissionError):
         super().__init__(message)
 
 
+class InvalidUsername(ValueError):
+    """A new username cannot be stored on all supported databases."""
+
+
 class TokenError(ValueError):
     """A PAT management refusal, compatible with the repository's ValueError API."""
 
