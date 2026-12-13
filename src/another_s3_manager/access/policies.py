@@ -42,7 +42,7 @@ def role_is_granted(role: str, user: dict, config: dict) -> bool:
 
 def bucket_is_allowed(role_config: dict, bucket: str) -> bool:
     allowed = role_config.get("allowed_buckets")
-    return not allowed or bucket in allowed
+    return allowed is None or (isinstance(allowed, list) and (not allowed or bucket in allowed))
 
 
 def deletion_disabled(config: dict) -> bool:

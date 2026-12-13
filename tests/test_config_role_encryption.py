@@ -204,7 +204,7 @@ def test_web_can_edit_description_buckets_and_delete_of_a_managed_role(app_clien
         "verify_ssl": True,
         "addressing_style": "auto",
         "description": "new",
-        "allowed_buckets": ["b1"],
+        "allowed_buckets": ["reports"],
         "allow_delete": False,
         "sse_key_from_env": True,
     }
@@ -212,6 +212,7 @@ def test_web_can_edit_description_buckets_and_delete_of_a_managed_role(app_clien
     assert response.status_code == 200, response.text
     saved = _saved_role(config)
     assert saved["description"] == "new" and saved["allow_delete"] is False
+    assert saved["allowed_buckets"] == ["reports"]
     assert saved["secret_access_key"] == SECRET
     assert "sse_key_from_env" not in saved
 
