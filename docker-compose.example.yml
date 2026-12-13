@@ -19,11 +19,16 @@ services:
       # REQUIRED. Generate with: python -c 'import secrets; print(secrets.token_urlsafe(32))'
       JWT_SECRET_KEY: change-me-to-a-long-random-secret
 
-      # Initial admin password (created on first boot if no users exist).
+      # Initial admin password (seeded on first use if no users exist).
       ADMIN_PASSWORD: change_me_pls
 
       # Where the SQLite database, config.json, and any legacy users.json/bans.json live.
       DATA_DIR: /app/data
+
+      # External PostgreSQL or MySQL. Uncomment all three database_url blocks.
+      # To move existing users, follow the copy steps before starting ASM.
+      # https://kruchenburger.github.io/another-s3-manager/database/
+      # DATABASE_URL_FILE: /run/secrets/database_url
 
       # Path to the role/bucket configuration. The app creates this file automatically
       # if missing — you can also edit roles via the admin UI.
@@ -41,6 +46,8 @@ services:
       # AWS_ACCESS_KEY_ID: ...
       # AWS_SECRET_ACCESS_KEY: ...
       # AWS_REGION: eu-central-1
+    # secrets:
+    #   - database_url
     volumes:
       # Persist SQLite + config across container restarts.
       # Named volume (recommended): Docker initializes it with image-layer ownership,
@@ -61,3 +68,7 @@ services:
 
 volumes:
   app-data:
+
+# secrets:
+#   database_url:
+#     file: ../asm-secrets/database-url

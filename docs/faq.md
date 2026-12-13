@@ -13,6 +13,12 @@ description: "Troubleshoot missing buckets, failed sign-ins and broken download 
 
 See [provider setup](providers.md).
 
+## Why does ASM report ENDPOINT_NOT_ALLOWED?
+
+The [storage endpoint policy](endpoint-policy.md) blocked the destination.
+Check the role's endpoint and any proxy. In strict mode the operator must
+explicitly allow private and proxied origins.
+
 ## Why does login fail on local HTTP?
 
 Set `COOKIE_SECURE=false` and recreate the container. Keep it `true` on HTTPS.
@@ -34,14 +40,17 @@ Yes, through signed links. See the [MCP threat model](mcp.md#threat-model).
 
 ## Can I run multiple replicas on Kubernetes?
 
-No. ASM uses SQLite and keeps [move jobs](folders-and-move.md) in memory. Put
-`DATA_DIR` on a volume. No Helm chart is published.
+No. ASM keeps [move jobs](folders-and-move.md) in memory even with
+[PostgreSQL or MySQL](database.md). Run one instance and keep `DATA_DIR`
+on a volume. No Helm chart is published.
 
 ## How do I back up ASM?
 
 - Wait for moves to finish, stop ASM, and copy `DATA_DIR` and any separate
   `S3_FILE_MANAGER_CONFIG` file.
-- Live: use `sqlite3 .backup`. Copying the running database file can miss
+- For a [server database](database.md#backups), also take a dump with
+  `pg_dump` or `mysqldump`.
+- For live SQLite, use `sqlite3 .backup`. Copying the running database file can miss
   changes in the WAL.
 - Backups contain credentials. Objects are backed up through your provider.
 

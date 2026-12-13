@@ -1,0 +1,41 @@
+# Use with docker-compose.yml. Prepare the secrets in docs/database.md first.
+services:
+  app:
+    environment:
+      DATABASE_URL_FILE: /run/secrets/database_url
+    secrets:
+      - database_url
+    depends_on:
+      db:
+        condition: service_healthy
+
+  db:
+    image: mysql:8.4@sha256:32e5836cf9530d670b55a27114f647c7d6bca27efacb87b47f83b41e7362c378
+    environment:
+      MYSQL_DATABASE: asm
+      MYSQL_USER: asm
+      MYSQL_PASSWORD_FILE: /run/secrets/db_password
+      MYSQL_ROOT_HOST: localhost
+      MYSQL_ROOT_PASSWORD_FILE: /run/secrets/db_root_password
+    secrets:
+      - db_password
+      - db_root_password
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: [CMD, mysqladmin, ping, -h, 127.0.0.1, --silent]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+secrets:
+  database_url:
+    file: ../asm-secrets/mysql-url
+  db_password:
+    file: ../asm-secrets/mysql-password
+  db_root_password:
+    file: ../asm-secrets/mysql-root-password
+
+volumes:
+  mysql-data:

@@ -300,7 +300,7 @@ call it and translate its error.
 - Generation storage stays nullable for N-1-shaped inserts. New users get a random generation; a legacy NULL is materialized atomically before a Principal is returned.
 - Identity links have unique issuer/subject and user/issuer constraints with user-delete cascade. The login ledger stores only SHA-256 hashes of consumed states and timestamps. Under the writer lock, consumption rechecks expiry, purges at most 100 expired hashes, and accepts a state once by updating an unconsumed legacy row or inserting an absent hash. Starts write no row.
 - Access uses `write_scope()` for dependent writes, including token creation, edits and revocation, grant pruning and the lazy admin seed (hash first, recheck emptiness under lock). `touch_last_used` remains a single conditional update. The login window lock covers only in-memory changes. `ban_user` checks the current account and admin exemption under the writer lock. It and `unban_user` remove expired rows. `load_bans` and `check_ban` only read active bans. Bulk `save_bans` is for legacy import and compatibility.
-- Migration `c131a001` follows `35173f08b83b`. Downgrade is test/dev-only and loses the new security fields, identities and ledger. A previous image cannot start on this revision; production recovery is a forward fix or restoring a consistent pre-release backup, losing later changes.
+- Migration `c131a001` follows `35173f08b83b`. Downgrade is test/dev-only and loses the new security fields, identities and ledger. Both 1.5.0 and 1.4.2 use `c131a001` on SQLite. Rolling back between these images needs no schema downgrade. After serving users on a server database, restoring old SQLite can restore revoked access. Keep ASM closed to users until access is reviewed.
 - Module: `database.py` (engine + `session_scope()`), `models.py` (ORM)
 - SQLite alone imports `users.json` / `bans.json` on first startup (legacy files renamed to `*.migrated.bak`). Server engines warn and leave the files untouched.
 - WAL journal mode + `busy_timeout=5000` set on every connection (readers no longer block on writers — matters with the ~40 concurrent boto3 worker threads); escape hatch `SQLITE_JOURNAL_MODE=delete` for network-mounted `DATA_DIR`. Backing up the DB file requires either `sqlite3 .backup` / the online backup API, or stopping the app first — copying `another_s3_manager.db` alone while the app is running can produce a torn snapshot (the `-wal` file holds uncommitted-to-main-file pages). No such backup tooling exists in this repo yet.
@@ -332,6 +332,8 @@ six data tables' rows in the same transaction as the verified copy. Schema
 creation is separate, so a failed copy can leave an empty schema.
 Start ASM with the target database selected. Keep the JWT secret, `DATA_DIR`,
 `COOKIE_SECURE` and base path unchanged to retain existing sessions and tokens.
+See [database setup](docs/database.md) for the `docker/docker-compose.postgres.yml`
+and `docker/docker-compose.mysql.yml` overlays, secret files and recovery steps.
 
 SQLite development commands:
 
@@ -566,10 +568,16 @@ a release's docs, run the Docs workflow manually with its tag.
 | `METRICS_PASSWORD`                | No       | —                                       | Optional basic-auth password for `/metrics` (username `metrics`). If unset, endpoint is open                                                                                                            |
 | `S3MANAGER_COMPAT`                | No       | `auto`                                  | `auto` reads cloudlena/s3manager variables as read-only roles when an s3manager-specific one is set; `off` ignores them. Any other value stops startup                                                  |
 | `BASE_PATH`                       | No       | unset (root)                            | Serve under this path prefix, stripped or not by the proxy (`/teamx`). s3manager `ROOT_URL` is an alias while compat is active; both set and different, or an invalid value, stops startup              |
-| `ASM_ALLOWED_STORAGE_ORIGINS`     | No       | unset                                   | Unset or empty keeps compatible mode. For strict saves, list trusted private and loopback origins (`http(s)://host[:port]`, comma-separated) or `none`. Link-local and metadata addresses stay blocked. |
+| `ASM_ALLOWED_STORAGE_ORIGINS`     | No       | unset                                   | Unset or empty keeps compatible mode. Comma-separated origins or `none` enable strict checks on save and use. Proxied requests need a listed origin in strict mode.                                     |
 | `ASM_SSE_KEY_<ROLE>`              | No       | —                                       | SSE-C key (exactly 32 bytes) of the config.json role whose upper-cased name, other characters as `_`, is `<ROLE>`. Never stored or logged; renaming the role changes the variable                       |
 
 ## Features
+
+The [storage endpoint policy](docs/endpoint-policy.md) covers file roles with
+`endpoint_url` even on read-only mounts. Environment roles are exempt.
+Accounts owns the rules. Config validates changes without DNS. The S3 client
+checks direct peers before TLS or request bytes and checks presigned hosts
+before returning links. Proxy and browser DNS decisions are outside ASM.
 
 - Multiple AWS account support (assume_role, profiles, direct credentials)
 - S3-compatible services (MinIO, R2, Wasabi)
@@ -669,7 +677,8 @@ Copy to a server, set `JWT_SECRET_KEY`, run.
 ### Kubernetes
 
 Container is k8s-ready: read-only `config.json` mount via ConfigMap is supported
-(`config.py:is_config_writable()` handles RO gracefully), SQLite DB lives under `DATA_DIR`
-(mount a PVC), secrets via env. s3manager env roles work unchanged with a read-only ConfigMap
+(`config.py:is_config_writable()` handles RO gracefully). Keep a PVC at `DATA_DIR`
+on all engines and run one replica. Use a mounted Secret for `DATABASE_URL_FILE`.
+s3manager env roles work unchanged with a read-only ConfigMap
 (they live in memory only). Helm charts for kruchenburger services live in a separate
 repo: [github.com/kruchenburger/helm](https://github.com/kruchenburger/helm) (in progress).
