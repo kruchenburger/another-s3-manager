@@ -70,7 +70,7 @@ def test_server_skips_legacy_json(server_schema, startup, caplog, monkeypatch):
     assert all(p.read_text() == "invalid JSON must not be read" for p in paths)
 
 
-@pytest.mark.parametrize("kind", ["file", "env", "issuer"])
+@pytest.mark.parametrize("kind", ["file", "env", "issuer", "issuer-invalid-config"])
 def test_stored_name_limits(startup, monkeypatch, kind, caplog):
     import json
     import os
@@ -78,12 +78,19 @@ def test_stored_name_limits(startup, monkeypatch, kind, caplog):
 
     name = "x" * 300
     what = "Role name"
-    if kind == "issuer":
+    if kind.startswith("issuer"):
         what = "OIDC_ISSUER"
         name = "https://op.example/" + name
         monkeypatch.setenv("OIDC_ISSUER", name)
         monkeypatch.setenv("OIDC_CLIENT_ID", "asm")
         monkeypatch.setenv("PUBLIC_URL", "https://asm.example")
+        if kind == "issuer":
+            # HTTPS OIDC needs secure cookies; otherwise config loading fails first.
+            monkeypatch.setenv("COOKIE_SECURE", "true")
+        else:
+            # The env-only issuer check must not depend on a loadable config.json.
+            monkeypatch.setenv("COOKIE_SECURE", "false")
+            Path(os.environ["S3_FILE_MANAGER_CONFIG"]).write_text("invalid JSON")
     elif kind == "env":
         monkeypatch.setenv("S3_1_NAME", name)
         monkeypatch.setenv("S3_1_USE_IAM", "true")

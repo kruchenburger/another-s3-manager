@@ -31,17 +31,27 @@ def check_startup_database() -> None:
 
 
 def _migration_lock(connection: Connection, timeout: int) -> None:
-    # Session locks live until NullPool closes the physical connection.
+    """Take the session lock before the schema transaction and leave no transaction open.
+
+    Session locks survive COMMIT and live until NullPool closes the physical
+    connection. Committing after every attempt keeps a waiting process out of
+    "idle in transaction", so a server idle_in_transaction_session_timeout
+    shorter than the wait cannot kill it.
+    """
     if connection.dialect.name == "mysql":
         result = connection.scalar(text("SELECT GET_LOCK('asm_schema_migration', :timeout)"), {"timeout": timeout})
+        connection.commit()
         if result == 1:
             connection.exec_driver_sql("SET SESSION lock_wait_timeout = 60")
             connection.exec_driver_sql("SET SESSION default_storage_engine = InnoDB")
+            connection.commit()
             return
     else:
         deadline = time.monotonic() + timeout
         while True:
-            if connection.scalar(text("SELECT pg_try_advisory_lock(:key)"), {"key": _MIGRATION_KEY}):
+            acquired = connection.scalar(text("SELECT pg_try_advisory_lock(:key)"), {"key": _MIGRATION_KEY})
+            connection.commit()
+            if acquired:
                 return
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -66,6 +76,11 @@ def _require_innodb(connection: Connection, tables: set | frozenset) -> None:
             )
 
 
+def _any_data(connection: Connection, tables: list[str]) -> bool:
+    # A foreign table may not have any of the modeled columns.
+    return any(connection.scalar(select(1).select_from(Base.metadata.tables[t]).limit(1)) for t in tables)
+
+
 def schema_state(connection: Connection) -> str | None:
     """Return the server revision or None for a fresh database. Never repair remnants."""
     names = set(inspect(connection).get_table_names())
@@ -73,8 +88,7 @@ def schema_state(connection: Connection) -> str | None:
         found = sorted(_TABLES & names)
         if not found:
             return None
-        # A foreign table may not have any of the modeled columns.
-        has_data = any(connection.scalar(select(1).select_from(Base.metadata.tables[t]).limit(1)) for t in found)
+        has_data = _any_data(connection, found)
         advice = (
             "Some hold data: point DATABASE_URL at an empty database or restore a complete ASM backup."
             if has_data
@@ -84,6 +98,13 @@ def schema_state(connection: Connection) -> str | None:
             f"The database has tables with ASM's names ({', '.join(found)}) but no ASM schema version. {advice}"
         )
     rows = connection.exec_driver_sql("SELECT version_num FROM alembic_version").all()
+    # MySQL commits each DDL statement, so a bootstrap interrupted inside the
+    # stamp leaves an empty version table. With no data anywhere, a fresh start loses nothing.
+    if not rows and not _any_data(connection, sorted(_TABLES & names)):
+        raise DatabaseStartupError(
+            "The schema was created incompletely (the schema version table is empty). "
+            "Drop ASM's tables and start again."
+        )
     if len(rows) != 1:
         raise DatabaseStartupError(
             f"The schema version table has {len(rows)} rows; ASM needs exactly one. Restore a complete ASM backup."
@@ -193,8 +214,8 @@ def _verify_schema(connection: Connection) -> None:
 
 
 def _ensure_server(connection: Connection, cfg: Config, lock_timeout: int) -> None:
+    _migration_lock(connection, lock_timeout)
     with connection.begin():
-        _migration_lock(connection, lock_timeout)
         created = schema_state(connection) is None
         if created:
             Base.metadata.create_all(connection, checkfirst=False)

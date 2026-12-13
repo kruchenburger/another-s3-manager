@@ -58,24 +58,47 @@ def test_create_and_restart(disposable_database, mocker, caplog):
             assert re.fullmatch(r"if\((?:\(?revoked_at is null\)?|isnull\(revoked_at\)),\s*1,\s*null\)", expression)
 
 
+_INCOMPLETE_STAMP = (
+    "The schema was created incompletely (the schema version table is empty). Drop ASM's tables and start again."
+)
+
+
 @pytest.mark.parametrize(
-    "case", ["empty-users", "populated-users", "zero", "multiple", "missing", "unknown", "sqlite-revision"]
+    "case",
+    [
+        "empty-users",
+        "populated-users",
+        "zero",
+        "zero-empty-users",
+        "zero-populated-users",
+        "multiple",
+        "missing",
+        "unknown",
+        "sqlite-revision",
+    ],
 )
 def test_broken_state(disposable_database, case):
     engine = disposable_database
+    tables = []
     with engine.begin() as conn:
         if case.endswith("-users"):
             conn.exec_driver_sql("CREATE TABLE users (foreign_column INTEGER)")
+            tables.append("users")
+            if case.endswith("populated-users"):
+                conn.exec_driver_sql("INSERT INTO users VALUES (1)")
+        if case.endswith("-users") and not case.startswith("zero"):
             expected = "The database has tables with ASM's names (users) but no ASM schema version. "
             if case == "populated-users":
-                conn.exec_driver_sql("INSERT INTO users VALUES (1)")
                 expected += "Some hold data: point DATABASE_URL at an empty database or restore a complete ASM backup."
             else:
                 expected += "They are all empty: drop them and start again."
         else:
             conn.exec_driver_sql("CREATE TABLE alembic_version (version_num VARCHAR(32) PRIMARY KEY)")
+            tables.append("alembic_version")
             revisions = {
                 "zero": [],
+                "zero-empty-users": [],
+                "zero-populated-users": [],
                 "multiple": ["a", "b"],
                 "missing": ["c131a001"],
                 "unknown": ["future"],
@@ -83,7 +106,10 @@ def test_broken_state(disposable_database, case):
             }[case]
             for rev in revisions:
                 conn.execute(text("INSERT INTO alembic_version VALUES (:rev)"), {"rev": rev})
-            if len(revisions) != 1:
+            if case in {"zero", "zero-empty-users"}:
+                # An interrupted MySQL stamp: an empty version table and no data anywhere.
+                expected = _INCOMPLETE_STAMP
+            elif len(revisions) != 1:
                 expected = f"The schema version table has {len(revisions)} rows; ASM needs exactly one. Restore a complete ASM backup."
             elif case == "missing":
                 expected = "The database is marked as revision c131a001 but the table api_tokens is missing. Restore a complete ASM backup."
@@ -95,7 +121,32 @@ def test_broken_state(disposable_database, case):
     with pytest.raises(schema.DatabaseStartupError) as caught:
         schema.ensure_schema()
     assert str(caught.value) == expected
-    assert inspect(engine).get_table_names() == (["users"] if case.endswith("-users") else ["alembic_version"])
+    assert sorted(inspect(engine).get_table_names()) == sorted(tables)
+
+
+@pytest.mark.sqlite_only
+@pytest.mark.parametrize("populated", [False, True], ids=["empty", "populated"])
+def test_empty_version_table_advice(populated):
+    """The advice for an empty version table depends only on whether ASM tables hold data."""
+    from sqlalchemy import create_engine
+
+    engine = create_engine("sqlite://")
+    try:
+        with engine.begin() as conn:
+            conn.exec_driver_sql("CREATE TABLE users (foreign_column INTEGER)")
+            conn.exec_driver_sql("CREATE TABLE alembic_version (version_num VARCHAR(32) PRIMARY KEY)")
+            if populated:
+                conn.exec_driver_sql("INSERT INTO users VALUES (1)")
+            with pytest.raises(schema.DatabaseStartupError) as caught:
+                schema.schema_state(conn)
+        if populated:
+            assert str(caught.value) == (
+                "The schema version table has 0 rows; ASM needs exactly one. Restore a complete ASM backup."
+            )
+        else:
+            assert str(caught.value) == _INCOMPLETE_STAMP
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.parametrize("table", sorted(Base.metadata.tables))

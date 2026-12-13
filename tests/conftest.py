@@ -58,7 +58,17 @@ DB_ENGINE_REQUIRED = {
     "tests/test_schema_bootstrap.py::test_create_and_restart",
     *{
         f"tests/test_schema_bootstrap.py::test_broken_state[{case}]"
-        for case in ("empty-users", "populated-users", "zero", "multiple", "missing", "unknown", "sqlite-revision")
+        for case in (
+            "empty-users",
+            "populated-users",
+            "zero",
+            "zero-empty-users",
+            "zero-populated-users",
+            "multiple",
+            "missing",
+            "unknown",
+            "sqlite-revision",
+        )
     },
     "tests/test_schema_migration_lock.py::test_concurrent_bootstrap",
     "tests/test_schema_migration_lock.py::test_held_lock_times_out",
@@ -185,6 +195,8 @@ def _clear_engine_tables(engine):
         if conn.exec_driver_sql("SELECT version_num FROM alembic_version").all() != [("c131a001",)]:
             pytest.fail("Server test database is not at head")
         if not mysql:
+            # A leaked transaction holding a table lock must fail the test, not hang the job.
+            conn.exec_driver_sql("SET LOCAL lock_timeout = '10s'")
             conn.exec_driver_sql(f"TRUNCATE TABLE {', '.join(tables)} RESTART IDENTITY")
             return
         # MySQL refuses TRUNCATE of a referenced parent even with empty children.
@@ -211,7 +223,9 @@ def disposable_database(server_schema, monkeypatch, isolated_environment):
             yield database.get_engine()
         finally:
             database.reset_engine_for_tests()
-            admin.exec_driver_sql(f"DROP DATABASE {name}")
+            # FORCE (PostgreSQL 13+) ends sessions a failed test left open on the database.
+            force = " WITH (FORCE)" if admin.dialect.name == "postgresql" else ""
+            admin.exec_driver_sql(f"DROP DATABASE {name}{force}")
 
 
 # Every unnumbered s3manager variable plus S3MANAGER_COMPAT (numbered S3_<n>_* are cleared by prefix).
