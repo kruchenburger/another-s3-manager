@@ -114,7 +114,7 @@ def get_object_metadata_for_role(*args: Any, **kwargs: Any) -> dict:
 
 
 def read_object_for_role(*args: Any, **kwargs: Any) -> bytes:
-    """Whole object body (``s3_client.read_object_for_role``)."""
+    """Object body; with ``max_bytes`` the read itself is capped (``s3_client.read_object_for_role``)."""
     return s3_client.read_object_for_role(*args, **kwargs)
 
 
