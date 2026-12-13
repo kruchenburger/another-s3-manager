@@ -108,8 +108,8 @@ another-s3-manager/
 │   └── another_s3_manager/
 │       ├── __init__.py
 │       ├── access/          # Access context: authentication, repositories and access policies
-│       ├── storage/          # Storage context: path/prefix rules and upload/TTL checks (pure)
-│       ├── accounts/         # Accounts context: s3manager env → roles (pure)
+│       ├── storage/          # Storage context: path/prefix, upload/TTL/limit, listing-pagination rules (pure)
+│       ├── accounts/         # Accounts context: s3manager env → roles, role-setting validation (pure)
 │       ├── main.py          # FastAPI app, API endpoints
 │       ├── auth.py           # Web auth dependencies and compatibility exports
 │       ├── config.py         # Config management (config.json)
@@ -117,6 +117,8 @@ another-s3-manager/
 │       ├── database.py       # SQLAlchemy engine + session_scope()
 │       ├── models.py         # ORM models (User, Role, Ban)
 │       ├── s3_client.py      # S3 client, role management
+│       ├── storage_service.py # Storage application service: the adapters' only S3 boundary
+│       ├── errors.py         # Typed S3 errors and the one boto error classifier
 │       ├── users.py          # Import-only compatibility shim for access/users.py
 │       ├── utils.py          # Bucket/role name validation, base-path syntax, boto error and header formatting
 │       ├── web_base.py       # Sub-path hosting: BasePathMiddleware, <base> injection (web adapter)
@@ -190,7 +192,29 @@ call it and translate its error.
   `config` → `storage` is an allowed import (ignored edge in `access-no-adapters`). Limit values are resolved only by
   `config.py` (`resolve_max_file_size`, `resolve_presigned_ttls`,
   `resolve_max_client_load`, `resolve_global_read_cap`, `resolve_move_max_objects`).
-  The MCP read cap is `access.effective_read_cap`.
+  The MCP read cap is `access.effective_read_cap`; `read_file` checks it on the HEAD size and
+  again on the read itself (`read_object_for_role(max_bytes=...)` sends a `Range` and reads at
+  most `max_bytes + 1` bytes, so a replaced or range-ignoring object cannot exceed it).
+  Settings validators sit with their rules: `storage/limits.py` (lazy loading, max file size,
+  move/client-load limits, TTL pair, MCP limits; raises `InvalidLimitSetting`) and
+  `access/passwords.py` (`validate_policy_settings`); the web route only maps the error.
+- `storage/pagination.py` is the one listing-pagination rule: each ListObjectsV2 request asks
+  only for the remaining budget (`remaining_page_size`) and `page_continuation` returns S3's
+  own continuation token, so chunked listings (MCP recursive `list_files`, client-load) skip
+  no key and report `is_truncated` only when S3 does. `storage/uploads.py`
+  (`upload_content_disposition`) is the one `upload_inline_extensions` rule; web uploads and
+  MCP `upload_file` both use it.
+- `storage_service.py` is the Storage application service: web routes, MCP tools and the
+  console CLI never import `s3_client` (import-linter `adapters-use-storage-service`); they call
+  the `*_for_role` operations in its `__all__`, each a thin synchronous facade over the
+  `s3_client` function of the same name (adapters keep their own threadpool offload). It is
+  also the one place raw SDK errors are classified: a botocore `ClientError`, `BotoCoreError`
+  or response-parser error becomes a typed `S3OperationError` through
+  `errors.classify_boto_error`; other exceptions pass through. An error without a parsed S3
+  error response gets a fixed message, never `str(error)`, because a parser error embeds the
+  raw body of whatever the role's `endpoint_url` returned; KMS key IDs are redacted. Both
+  adapters therefore answer one failure alike (a missing bucket is `S3_NOT_FOUND` in MCP too).
+  Moves still reach S3 through `move_jobs`.
 - Boundaries are enforced by import-linter (`[tool.importlinter]` in `pyproject.toml`,
   `uv run lint-imports`, also in CI): adapters (`main`, `mcp_server`,
   `reset_admin_password`) do not import each other, `access` imports no adapter, no
@@ -200,7 +224,16 @@ call it and translate its error.
   package root (`from another_s3_manager import storage`); Storage imports no adapter,
   config, Access, S3 client or framework. Accounts follows the same two contracts
   (`accounts-package-pure`, `accounts-api-only`); Access never imports it directly (only
-  through config's overlay).
+  through config's overlay). Nine contracts in all: `adapters-independent`, `access-no-adapters`,
+  `access-api-only`, `storage-no-adapters`, `adapters-use-storage-service`, `storage-package-pure`,
+  `storage-api-only`, `accounts-package-pure`, `accounts-api-only`.
+- Config update has one entry point, `config.prepare_config_update(new, old)`: it validates a
+  POST against one snapshot and raises `ConfigUpdateError(status, message)`; `apply_config_update`
+  runs it under `access.role_grants_lock` with grant pruning, save and client-cache clearing.
+  The web route only maps the error. Role-name rules, `validate_role_definition` and
+  `validate_allowed_buckets` live in `accounts/roles.py`. A role's `allowed_buckets` must be a
+  list of bucket names or `null` (names trimmed and lowercased; duplicates and invalid names
+  refused): 422 on save, `ConfigInvalid` (503) when `config.json` holds a bad value.
 - `accounts/` owns the s3manager environment parser (`s3manager_env.py`, ASM-62): the
   cloudlena/s3manager `S3_<n>_*` / unnumbered variables become role dicts plus startup
   warnings and refusals (exit 1, CRITICAL naming the variable). `SSE_TYPE`/`SSE_KEY` map onto
