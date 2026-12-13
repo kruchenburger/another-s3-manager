@@ -6,6 +6,10 @@ from tests.test_oidc_login_integration import begin
 from another_s3_manager import access
 
 
+def _utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
 @pytest.mark.parametrize("event", ["pat", "local", "config", "enable", "request", "bad_token", "mapping_denied"])
 def test_only_successful_sso_renews_exact_seven_day_deadline(oidc, event):
     import asyncio
@@ -16,8 +20,8 @@ def test_only_successful_sso_renews_exact_seven_day_deadline(oidc, event):
     query, cookies = begin(oidc)
     result = asyncio.run(access.complete_oidc_login(query, cookies))
     before = users.get_user_by_username("reader")
-    now = datetime.now(UTC).replace(tzinfo=None)
-    assert timedelta(days=7) - timedelta(seconds=2) < before["sso_authz_valid_until"] - now <= timedelta(days=7)
+    now = datetime.now(UTC)
+    assert timedelta(days=7) - timedelta(seconds=2) < _utc(before["sso_authz_valid_until"]) - now <= timedelta(days=7)
     if event == "pat":
         _, pat = tokens.create_token(before["id"], "test", True, 1024)
         access.authenticate_bearer("Bearer " + pat, config.load_config)
@@ -162,6 +166,8 @@ def test_mode_switch_transition_table(applied, current, event):
         assert token and error is None
         assert after["mapping_mode_applied"] == current
         assert after["is_admin"] is (current == "initial")
-        assert after["sso_authz_valid_until"] == (
-            None if current == "initial" else (now + timedelta(days=7)).replace(tzinfo=None)
-        )
+        deadline = after["sso_authz_valid_until"]
+        if current == "initial":
+            assert deadline is None
+        else:
+            assert _utc(deadline) == now + timedelta(days=7)

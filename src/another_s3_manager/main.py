@@ -49,7 +49,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 
 import another_s3_manager.config as config_module
-from another_s3_manager import move_jobs, storage, web_base
+from another_s3_manager import move_jobs, schema, storage, web_base
 from another_s3_manager import users as users_module
 from another_s3_manager.auth import (
     apply_oidc_cookie_operations,
@@ -281,11 +281,12 @@ def run_startup_tasks() -> None:
     refuse_invalid_s3manager_env()  # already passed at import; repeated for a changed environment
     compat = config_module.env_bootstrap()
     try:
+        schema.check_startup_database()
         # Refuses stored names a server engine cannot hold; roles are re-read below.
         access_service.startup_roles()
-    except config_module.StoredNameInvalid as error:
+    except (schema.DatabaseStartupError, config_module.StoredNameInvalid) as error:
         logger.critical("%s", str(error))
-        sys.exit(1)
+        raise SystemExit(1) from None
     except (config_module.ConfigInvalid, ValueError):
         pass  # Other invalid content retains the normal ConfigInvalid handling.
     if compat.active:
@@ -310,6 +311,9 @@ def run_startup_tasks() -> None:
     # 1. DB migrations — must complete before any request hits a model
     try:
         _run_alembic_upgrade()
+    except schema.DatabaseStartupError as error:
+        logger.critical("%s", str(error))
+        raise SystemExit(1) from None
     except Exception:
         logger.critical("alembic upgrade failed", exc_info=True)
         raise
