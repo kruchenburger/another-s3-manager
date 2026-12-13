@@ -115,3 +115,9 @@ def test_numbered_variables_beside_unnumbered_instance_warn():
 def test_read_instance_variables_do_not_warn():
     env = {"S3_1_NAME": "one", **keys("S3_1_"), "S3_1_REGION": "eu-west-1", "S3_2_NAME": "two", **keys("S3_2_")}
     assert parse_s3manager_env(env).warnings == ()
+
+
+def test_existing_long_env_name_is_preserved():
+    report = parse_s3manager_env({"S3_1_NAME": "r" * 300, **keys("S3_1_")})
+    assert not report.errors
+    assert names(report) == ["r" * 300]

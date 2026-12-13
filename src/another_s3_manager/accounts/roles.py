@@ -33,10 +33,17 @@ def validate_role_names(roles: list[dict], old_names: set[str]) -> set[str]:
     names = set()
     for role in roles:
         name = role.get("name")
-        if not isinstance(name, str) or (name not in old_names and not is_valid_new_role_name(name)):
+        if not isinstance(name, str):
             raise ValueError(f"Invalid role name: {name!r}")
-        if name not in old_names and name in names:
-            raise ValueError(f"Duplicate role name: {name!r}")
+        if name not in old_names:
+            if "\0" in name:
+                raise ValueError("Role name must not contain a NUL character.")
+            if len(name) > 255:
+                raise ValueError(f"Role name must be at most 255 characters: '{name[:40]}…'")
+            if not is_valid_new_role_name(name):
+                raise ValueError(f"Invalid role name: {name!r}")
+            if name in names:
+                raise ValueError(f"Duplicate role name: {name!r}")
         names.add(name)
     return names
 

@@ -1,5 +1,6 @@
 """Tests for the per-user default role feature (Phase 6a-4)."""
 
+import pytest
 from sqlalchemy import inspect
 
 from another_s3_manager.database import get_engine
@@ -408,3 +409,50 @@ def test_save_users_preserves_default_role_when_still_allowed(app_client):
 
     me = users.get_user_by_username("keeper")
     assert me["default_role"] == "RoleB", me
+
+
+@pytest.mark.parametrize(
+    ("inserted", "expected"),
+    [(["z", "a", "b"], ["a", "b", "z"]), (["é", "a", "B"], ["B", "a", "é"])],
+)
+def test_grant_order_on_migrated_sqlite(app_client, tmp_path, monkeypatch, inserted, expected):
+    from another_s3_manager import config, database, schema, users
+
+    # The autouse fixture created tables from metadata. Start with an empty file instead.
+    database.reset_engine_for_tests()
+    monkeypatch.setenv("DATA_DIR", str(tmp_path / "migrated"))
+    schema.ensure_schema()
+    cfg = config.load_config(force_reload=True)
+    cfg["roles"] = [{"name": name, "type": "default"} for name in inserted]
+    config.save_config(cfg)
+    password_hash = _test_password_hash()
+    user = users.create_user("member", password_hash, allowed_roles=inserted, must_change_password=False)
+    assert user["default_role"] is None
+    assert users.get_user_by_username("member")["allowed_roles"] == expected
+    assert users.get_user_by_id(user["id"])["allowed_roles"] == expected
+    assert users.load_users()["users"][0]["allowed_roles"] == expected
+    assert users.get_users_for_admin()[0]["allowed_roles"] == expected
+
+    _login_as(app_client, "member")
+    me = app_client.get("/api/me").json()
+    assert me["allowed_roles"] == expected
+    assert me["default_role"] == expected[0]
+
+    users.create_user("operator", password_hash, is_admin=True, must_change_password=False)
+    _login_as(app_client, "operator")
+    assert app_client.get("/api/me").json()["allowed_roles"] == inserted
+    rows = app_client.get("/api/admin/users").json()["users"]
+    assert next(row for row in rows if row["username"] == "member")["allowed_roles"] == expected
+
+
+def test_grant_order_is_independent_of_database_iteration():
+    from another_s3_manager import users
+
+    # Deliberately reverse SQLite's unordered reads to exercise both projections
+    # without relying on the normal query plan of the unique index.
+    with get_engine().connect() as connection:
+        connection.exec_driver_sql("PRAGMA reverse_unordered_selects = ON")
+    member = users.create_user("member", "hash", allowed_roles=["é", "a", "B"])
+    assert member["allowed_roles"] == ["B", "a", "é"]
+    assert users.get_user_by_id(member["id"])["allowed_roles"] == ["B", "a", "é"]
+    assert users.get_users_for_admin()[0]["allowed_roles"] == ["B", "a", "é"]

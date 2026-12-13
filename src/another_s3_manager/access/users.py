@@ -16,6 +16,8 @@ from typing import Any, Dict, List, Literal, Optional
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import joinedload, selectinload
 
+from another_s3_manager import database
+from another_s3_manager.access.errors import InvalidUsername
 from another_s3_manager.access.policies import effective_allowed_roles as effective_allowed_roles
 from another_s3_manager.constants import (
     DEFAULT_ADMIN_PASSWORD,
@@ -62,6 +64,47 @@ def write_password(user, new_hash, provenance):
         user.password_set_via = provenance
 
 
+def _grant_names(user: User) -> list[str]:
+    """Preserve SQLite BINARY order, including the implicit first grant, on every dialect."""
+    return sorted(role.role_name for role in user.roles)
+
+
+def validate_new_username(username: str) -> None:
+    if "\0" in username:
+        raise InvalidUsername("Username must not contain a NUL character.")
+    if len(username) > 255:
+        raise InvalidUsername("Username must be at most 255 characters.")
+
+
+def stored_name_problem(name: str) -> str | None:
+    """Return a diagnostic suffix for an existing role or issuer on a server database."""
+    # Resolving the default SQLite path can itself load config. Never initialize
+    # the engine from inside that load. Startup rechecks the effective names.
+    engine = database._engine
+    if engine is None or engine.dialect.name == "sqlite":
+        return None
+    if "\0" in name:
+        return "contains a NUL character, which the database cannot store."
+    if len(name) > 255:
+        return f"'{name[:40]}…' is {len(name)} characters; on PostgreSQL and MySQL the limit is 255."
+    return None
+
+
+def startup_roles() -> list[dict]:
+    """Resolve the dialect outside publication locks, then check the effective startup snapshot."""
+    from another_s3_manager.config import StoredNameInvalid, load_config
+
+    database.get_engine()
+    roles = load_config(force_reload=True).get("roles", [])
+    for role in roles:
+        name = role.get("name")
+        if isinstance(name, str) and (problem := stored_name_problem(name)):
+            raise StoredNameInvalid(f"Role name {problem}")
+    if problem := stored_name_problem(os.environ.get("OIDC_ISSUER", "")):
+        raise StoredNameInvalid(f"OIDC_ISSUER {problem}")
+    return roles
+
+
 def _user_to_dict(user: User) -> Dict[str, Any]:
     """Render a User row to the dict shape that the rest of the app expects."""
     return {
@@ -75,7 +118,7 @@ def _user_to_dict(user: User) -> Dict[str, Any]:
         "session_epoch": user.session_epoch,
         "sso_authz_valid_until": user.sso_authz_valid_until,
         "mapping_mode_applied": user.mapping_mode_applied,
-        "allowed_roles": [r.role_name for r in user.roles],
+        "allowed_roles": _grant_names(user),
         "theme": user.theme,
         "default_role": user.default_role,
         "must_change_password": user.must_change_password,
@@ -600,7 +643,7 @@ def get_users_for_admin() -> List[Dict[str, Any]]:
                 "is_disabled": u.is_disabled,
                 "mapping_mode_applied": u.mapping_mode_applied,
                 "created_at": u.created_at.isoformat() if u.created_at else None,
-                "allowed_roles": [r.role_name for r in u.roles],
+                "allowed_roles": _grant_names(u),
             }
             for u in users
         ]
@@ -626,6 +669,7 @@ def create_user(
     the UserDrawer checkbox or by passing False explicitly. The seed admin
     bootstrap path (_seed_default_admin_if_empty) bypasses this with False.
     """
+    validate_new_username(username)
     with write_scope() as session:
         existing = session.execute(select(User).where(User.username == username)).scalar_one_or_none()
         if existing:

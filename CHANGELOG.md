@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- New usernames and new role names saved through the web API can contain up to
+  255 characters. These names and new or renamed MCP token names cannot contain
+  a NUL character. Existing SQLite names and environment roles keep working.
+
 ### Fixed
 
 - Concurrent token requests now respect the ten-token limit. Role pruning and

@@ -207,6 +207,7 @@ def test_save_load_bans_roundtrip(db_session):
     bans = load_bans()
     assert "alice" in bans
     assert bans["alice"]["banned_until"] == pytest.approx(now + 3600)
+    assert bans["alice"]["banned_until"] == pytest.approx(now + 3600, abs=0.5, rel=0)
 
 
 def test_load_bans_filters_expired(db_session):

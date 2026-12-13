@@ -5,6 +5,7 @@ from another_s3_manager.access.errors import (
     CURRENT_ACCOUNT_DENIALS,
     AccessDenied,
     AuthenticationError,
+    InvalidUsername,
     TokenError,
 )
 from another_s3_manager.access.oidc import (
@@ -95,7 +96,10 @@ from another_s3_manager.access.users import (
     prune_role_grants,
     reset_admin_password,
     role_grants_lock,
+    startup_roles,
+    stored_name_problem,
     unban_user,
+    validate_new_username,
 )
 
 
@@ -105,6 +109,10 @@ def require_delete(role_name: str | None, config: dict) -> None:
 
 
 __all__ = [
+    "InvalidUsername",
+    "stored_name_problem",
+    "validate_new_username",
+    "startup_roles",
     "TokenError",
     "count_active_tokens",
     "create_account_token",
