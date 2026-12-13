@@ -140,6 +140,10 @@ Uploads stream to S3 via managed multipart, so files larger than 5 GB are
 supported up to `max_file_size` (S3's per-object maximum is 5 TB). The MCP
 `upload_file` tool uses a separate base64 path and keeps a 5 GB ceiling.
 
+Every other request body (JSON and form routes, sign-in included) is capped at
+1 MiB before the route reads it and answers `413` above that; a declared
+`Content-Length` above the cap is refused without reading the body.
+
 ## Environment Variables
 
 | Variable                          | Description                                                                                                                                                      | Default              |

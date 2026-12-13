@@ -7,11 +7,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- MCP `list_files` with `recursive=true` no longer skips keys when a listing spans
+  several pages: each S3 request now asks only for what is left of `max_keys`, so
+  following `next_continuation_token` returns every key exactly once (before, 2 200
+  keys at `max_keys=1500` came back as 1 700). A last page that is exactly full now
+  reports `is_truncated: false` instead of `true` without a token.
+- Storage errors are classified in one place for the web UI and MCP: a missing bucket
+  is `S3_NOT_FOUND` in MCP too (was `INTERNAL_ERROR`), and MCP tells a bucket refusal
+  from a role refusal by the access check's code, not by the word "bucket" in the text
+  (a role named like a bucket was reported as `BUCKET_NOT_ALLOWED`).
+- `GET /api/buckets/{bucket}/presigned` with an empty `path` answers 400 instead of 500.
+- Downloading an SSE-C object through a role without its customer key answers 409 with
+  a message naming the cause instead of 500.
+
 ### Security
+
+- A role's `allowed_buckets` must be a JSON list of bucket names (or `null`/`[]` for every
+  bucket). A string such as `"prod-data"` used to match any bucket whose name is a substring
+  of it; now it is refused with HTTP 422 on save, and a `config.json` with one returns 503
+  until fixed. Names are trimmed and lowercased; duplicates and invalid names are refused.
 
 - The console password recovery (`reset-admin-password`, legacy and `--local` modes) now
   enforces a password policy even when `config.json` can't be read: it falls back to the
   default policy (8 characters, upper, lower, digit) instead of skipping the check.
+- Every request body is now capped before the route parses it. JSON and form routes,
+  login included, answer 413 above 1 MiB (declared `Content-Length` refused without
+  reading, chunked bodies counted on the wire); before, an anonymous client could push an
+  unbounded body into memory or the temp directory. Uploads, `/mcp` and the move routes
+  keep their own limits.
+- Requests that match no route (anonymous `GET`/`DELETE /mcp/<anything>`, unknown paths)
+  are labelled `path_template="/mcp"` or `"<unmatched>"` in the HTTP metrics instead of
+  their concrete path, so they can no longer mint unbounded Prometheus series.
+
+- MCP `read_file` enforces the token's read cap (`max_read_bytes`, capped by
+  `mcp_global_max_read_bytes`) on the read itself, not only on the size a HEAD
+  reported: the GET asks for the first cap+1 bytes and ASM reads no more than that
+  from the stream, so an object that grows or is replaced between the HEAD and the GET
+  is refused with `FILE_TOO_LARGE` instead of being loaded into memory in full. The
+  binary-detection sample read is bounded the same way.
+
+- A storage endpoint that answers with something other than S3 XML (for example a
+  role whose `endpoint_url` points at an internal HTTP service) no longer has that
+  response echoed back in web or MCP errors: the answer is a fixed "could not read"
+  message (HTTP 502), and only the error class is logged. Connection errors name the
+  endpoint's scheme, host and port, never the request path.
 - A banned account now gets the same 401 "Incorrect username or password" as a wrong
   password, after the same hashing work, so the sign-in page no longer reveals which
   usernames exist. The in-memory failed-attempt tracker is bounded (10,000 usernames).

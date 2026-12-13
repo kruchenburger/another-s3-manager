@@ -179,6 +179,23 @@ def _checked_object_key(raw: str, tool: str) -> str:
     return _checked_path(_storage.object_key, raw, tool, allow_folder_key=False)
 
 
+def _file_too_large(error: _storage.ReadTooLarge) -> McpError:
+    """read_file's FILE_TOO_LARGE for a Storage read-cap refusal, from the HEAD or from the read itself."""
+    mcp_reads_refused_total.labels(tool="read_file", reason="file_too_large").inc()
+    return McpError(
+        "FILE_TOO_LARGE",
+        f"File size {error.size} exceeds limit {error.limit}",
+        {
+            "size": error.size,
+            "max_read_bytes": error.limit,
+            "hint": (
+                "Use the presigned_url tool for a download link instead, "
+                "or request a token with a higher max_read_bytes."
+            ),
+        },
+    )
+
+
 def _unexpected_tool_error(tool: str, error: Exception) -> McpError:
     """Translate a tool's catch-all once: an invalid config is CONFIG_INVALID, anything else INTERNAL_ERROR."""
     if isinstance(error, _config_module.ConfigInvalid):
@@ -257,6 +274,18 @@ def _access_error(error: AccessDenied, tool: str, *, context: str = "gate") -> M
             "" if code in {"DELETION_DISABLED", "DELETION_DISABLED_FOR_ROLE"} else f". {message}"
         )
     return McpError(code, message, details)
+
+
+def _grant_denial_code(error: Exception) -> str:
+    """BUCKET_NOT_ALLOWED or ROLE_NOT_ALLOWED from Access's structured code, never from message text.
+
+    Only Access's ``bucket_not_allowed`` is a bucket refusal; every other role-grant failure
+    (``role_not_allowed``, ``role_required``, ``role_not_found``, ``RoleNotFoundError``) is a
+    role refusal, whatever the role or bucket happens to be called.
+    """
+    if isinstance(error, AccessDenied) and error.code == "bucket_not_allowed":
+        return "BUCKET_NOT_ALLOWED"
+    return "ROLE_NOT_ALLOWED"
 
 
 _STORAGE_ERROR_MAPPINGS = {
@@ -870,9 +899,9 @@ async def list_files(
             # bound the non-recursive branch too — see the module comment
             # above): floors of 1 on both keys; the ceiling wins over the
             # default page size; an agent-supplied max_keys is clamped to
-            # the ceiling, never rejected. Per-S3-request MaxKeys stays
-            # min(effective, 1000) inside the recursive helper — S3's own
-            # limit, not configurable.
+            # the ceiling, never rejected. Per-S3-request MaxKeys is the
+            # remaining budget capped at 1000 inside the recursive helper
+            # (storage.remaining_page_size) — S3's own limit, not configurable.
             page_size = max(1, int(config.get("mcp_list_page_size", 1000)))
             ceiling = max(1, int(config.get("mcp_list_max_page_size", 10_000)))
             # Floor of 1 on the RESULT too, not just the two config inputs: an
@@ -939,8 +968,7 @@ async def list_files(
                         "every key."
                     )
         except (PermissionError, RoleNotFoundError) as e:
-            msg = str(e).lower()
-            if "bucket" in msg:
+            if _grant_denial_code(e) == "BUCKET_NOT_ALLOWED":
                 raise McpError("BUCKET_NOT_ALLOWED", str(e), {"bucket": bucket})
             raise McpError("ROLE_NOT_ALLOWED", str(e), {"role": role, "allowed_roles": user["allowed_roles"]})
         logger.info(
@@ -1052,8 +1080,7 @@ async def bucket_summary(
                 prefix_scan_pages=prefix_scan_pages,
             )
         except (PermissionError, RoleNotFoundError) as e:
-            msg = str(e).lower()
-            if "bucket" in msg:
+            if _grant_denial_code(e) == "BUCKET_NOT_ALLOWED":
                 raise McpError("BUCKET_NOT_ALLOWED", str(e), {"bucket": bucket})
             raise McpError("ROLE_NOT_ALLOWED", str(e), {"role": role, "allowed_roles": user["allowed_roles"]})
         logger.info(
@@ -1212,8 +1239,7 @@ async def upload_file(
         try:
             await run_in_threadpool(_storage_service.put_object_for_role, role, bucket, path, content, user)
         except (PermissionError, RoleNotFoundError) as e:
-            msg = str(e).lower()
-            if "bucket" in msg:
+            if _grant_denial_code(e) == "BUCKET_NOT_ALLOWED":
                 raise McpError("BUCKET_NOT_ALLOWED", str(e), {"bucket": bucket})
             raise McpError("ROLE_NOT_ALLOWED", str(e), {"role": role, "allowed_roles": user["allowed_roles"]})
         logger.info(
@@ -1312,8 +1338,7 @@ async def delete_file(
         except AccessDenied as error:
             raise _access_error(error, "delete_file", context="delete") from None
         except (PermissionError, RoleNotFoundError) as e:
-            msg = str(e).lower()
-            if "bucket" in msg:
+            if _grant_denial_code(e) == "BUCKET_NOT_ALLOWED":
                 raise McpError("BUCKET_NOT_ALLOWED", str(e), {"bucket": bucket})
             raise McpError("ROLE_NOT_ALLOWED", str(e), {"role": role, "allowed_roles": user["allowed_roles"]})
         logger.info(
@@ -1394,24 +1419,15 @@ async def read_file(
         except FileNotFoundError:
             raise McpError("FILE_NOT_FOUND", "Object not found", {"bucket": bucket, "path": path})
         except (PermissionError, RoleNotFoundError) as e:
-            if "bucket" in str(e).lower():
+            if _grant_denial_code(e) == "BUCKET_NOT_ALLOWED":
                 raise McpError("BUCKET_NOT_ALLOWED", str(e), {"bucket": bucket})
             raise McpError("ROLE_NOT_ALLOWED", str(e), {"role": role, "allowed_roles": user["allowed_roles"]})
 
-        if size > effective_max:
-            mcp_reads_refused_total.labels(tool="read_file", reason="file_too_large").inc()
-            raise McpError(
-                "FILE_TOO_LARGE",
-                f"File size {size} exceeds limit {effective_max}",
-                {
-                    "size": size,
-                    "max_read_bytes": effective_max,
-                    "hint": (
-                        "Use the presigned_url tool for a download link instead, "
-                        "or request a token with a higher max_read_bytes."
-                    ),
-                },
-            )
+        # Early refusal on the HEAD size; the read below enforces the same cap on the bytes it gets.
+        try:
+            _storage.check_read_size(size, effective_max)
+        except _storage.ReadTooLarge as error:
+            raise _file_too_large(error) from None
 
         ext: str | None = None
         if force_text:
@@ -1455,7 +1471,13 @@ async def read_file(
                         },
                     )
 
-        raw = await run_in_threadpool(_storage_service.read_object_for_role, role, bucket, path, user)
+        try:
+            raw = await run_in_threadpool(
+                _storage_service.read_object_for_role, role, bucket, path, user, max_bytes=effective_max
+            )
+        except _storage.ReadTooLarge as error:
+            # The object grew (or was replaced) between the HEAD and the GET.
+            raise _file_too_large(error) from None
         mcp_bytes_read_total.labels(bucket=bucket).inc(len(raw))
 
         # Strip UTF-8 BOM silently if present.
@@ -1647,8 +1669,7 @@ async def copy_object(
         except FileNotFoundError as error:
             raise McpError("FILE_NOT_FOUND", str(error), {"bucket": source_bucket, "path": source_path}) from None
         except (PermissionError, RoleNotFoundError) as error:
-            code = "BUCKET_NOT_ALLOWED" if "bucket" in str(error).lower() else "ROLE_NOT_ALLOWED"
-            raise McpError(code, str(error)) from None
+            raise McpError(_grant_denial_code(error), str(error)) from None
         source_kept_reason = result["source_kept_reason"]
         moved = result["moved"]
         if source_kept_reason:
@@ -1754,7 +1775,7 @@ async def get_object_metadata(
         except FileNotFoundError:
             raise McpError("FILE_NOT_FOUND", "Object not found", {"bucket": bucket, "path": path})
         except (PermissionError, RoleNotFoundError) as e:
-            if "bucket" in str(e).lower():
+            if _grant_denial_code(e) == "BUCKET_NOT_ALLOWED":
                 raise McpError("BUCKET_NOT_ALLOWED", str(e), {"bucket": bucket})
             raise McpError("ROLE_NOT_ALLOWED", str(e), {"role": role, "allowed_roles": user["allowed_roles"]})
         logger.info(
@@ -1849,7 +1870,7 @@ async def presigned_url(
                 _storage_service.generate_presigned_url_for_role, role, bucket, path, user, expires_in=clamped
             )
         except (PermissionError, RoleNotFoundError) as e:
-            if "bucket" in str(e).lower():
+            if _grant_denial_code(e) == "BUCKET_NOT_ALLOWED":
                 raise McpError("BUCKET_NOT_ALLOWED", str(e), {"bucket": bucket})
             raise McpError("ROLE_NOT_ALLOWED", str(e), {"role": role, "allowed_roles": user["allowed_roles"]})
         except _storage.PresignUnavailable as e:

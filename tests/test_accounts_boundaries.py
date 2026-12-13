@@ -60,6 +60,6 @@ def test_accounts_package_stays_pure_and_other_contexts_never_import_it():
 def test_accounts_public_api_declares_its_exports():
     from another_s3_manager import accounts
 
-    assert accounts.__all__ == ["EnvBootstrap", "parse_s3manager_env"]
+    assert accounts.__all__ == ["EnvBootstrap", "parse_s3manager_env", "validate_allowed_buckets"]
     for name in accounts.__all__:
         assert hasattr(accounts, name), name

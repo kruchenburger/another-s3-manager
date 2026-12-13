@@ -46,6 +46,50 @@ def test_load_config_creates_default_when_missing(tmp_path):
     assert "current_role" not in data  # current_role is no longer stored in config
 
 
+def test_invalid_allowlist_rejected_on_reload_before_publication():
+    config = reload_config()
+    previous = config.load_config(force_reload=True)
+    raw = '{"roles":[{"name":"Reports","type":"default","allowed_buckets":"team-data"}]}'
+    config.CONFIG_FILE.write_text(raw, encoding="utf-8")
+
+    with pytest.raises(config.ConfigInvalid, match="Reports.*allowed_buckets"):
+        config.load_config(force_reload=True)
+    assert config._config_cache == previous
+    assert config.CONFIG_FILE.read_text(encoding="utf-8") == raw
+
+
+def test_invalid_allowlist_rejected_on_direct_save():
+    config = reload_config()
+    candidate = config.load_config(force_reload=True)
+    before = config.CONFIG_FILE.read_bytes()
+    candidate["roles"][0]["allowed_buckets"] = ["team-data", " team-data "]
+
+    with pytest.raises(ValueError, match="Default.*allowed_buckets"):
+        config.save_config(candidate)
+    assert config.CONFIG_FILE.read_bytes() == before
+    assert "allowed_buckets" not in config.load_config()["roles"][0]
+
+
+@pytest.mark.parametrize("fields", [{}, {"allowed_buckets": None}, {"allowed_buckets": []}])
+def test_unrestricted_allowlist_round_trip_preserves_field(fields):
+    config = reload_config()
+    role = {"name": "Reports", "type": "default", **fields}
+    config.save_config({"roles": [role]})
+    assert config.load_config(force_reload=True)["roles"] == [role]
+
+
+def test_allowlist_normalized_on_reload_and_save():
+    config = reload_config()
+    role = {"name": "Reports", "type": "default", "allowed_buckets": [" Team-Data "]}
+    config.CONFIG_FILE.write_text(json.dumps({"roles": [role]}), encoding="utf-8")
+    assert config.load_config(force_reload=True)["roles"][0]["allowed_buckets"] == ["team-data"]
+
+    config.save_config({"roles": [role]})
+    saved = json.loads(config.CONFIG_FILE.read_text(encoding="utf-8"))
+    assert saved["roles"][0]["allowed_buckets"] == ["team-data"]
+    assert role["allowed_buckets"] == [" Team-Data "]
+
+
 def test_load_config_uses_cache(monkeypatch):
     config = reload_config()
     config.CONFIG_FILE = Path(os.environ["S3_FILE_MANAGER_CONFIG"])

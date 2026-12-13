@@ -7,12 +7,17 @@ from botocore.exceptions import (
     ClientError,
     ConnectTimeoutError,
     EndpointConnectionError,
+    NoCredentialsError,
+    ParamValidationError,
 )
+from botocore.parsers import ResponseParserError
 
 from another_s3_manager.errors import (
     CredentialsExpiredError,
     S3AccessDeniedError,
     S3ConfigError,
+    S3CustomerKeyRequiredError,
+    S3InvalidRequestError,
     S3NetworkError,
     S3NotFoundError,
     S3OperationError,
@@ -166,12 +171,65 @@ def test_classify_unknown_client_error_falls_back_to_base():
     # Note: 418 is unusual but valid — classifier shouldn't override.
 
 
-def test_classify_arbitrary_exception_falls_back():
-    err = RuntimeError("totally unexpected")
+def test_classify_arbitrary_exception_falls_back_without_its_text():
+    """An unclassified exception may carry anything: its text never reaches a response."""
+    err = RuntimeError("totally unexpected SECRET-MARKER")
     out = classify_boto_error(err)
     assert isinstance(out, S3OperationError)
     assert out.code == "Unknown"
-    assert "totally unexpected" in str(out)
+    assert out.http_status == 500
+    assert "SECRET-MARKER" not in str(out)
+
+
+def test_classify_response_parser_error_never_echoes_the_body():
+    """C-01: a non-XML body from an arbitrary endpoint_url (IMDS JSON) is not echoed."""
+    err = ResponseParserError(
+        "Unable to parse response (not well-formed), invalid XML received:\n"
+        'b\'{"AccessKeyId":"ASIA","SecretAccessKey":"SECRET-MARKER"}\''
+    )
+    out = classify_boto_error(err)
+    assert out.code == "UnreadableResponse"
+    assert out.http_status == 502
+    assert "SECRET-MARKER" not in str(out)
+    assert "AccessKeyId" not in str(out)
+
+
+def test_classify_network_error_drops_the_url_path():
+    err = EndpointConnectionError(endpoint_url="http://169.254.169.254/latest/meta-data/iam/bucket/key")
+    out = classify_boto_error(err)
+    assert isinstance(out, S3NetworkError)
+    assert "http://169.254.169.254" in str(out)
+    assert "meta-data" not in str(out)
+
+
+def test_classify_param_validation_is_a_400_invalid_request():
+    out = classify_boto_error(ParamValidationError(report="Invalid length for parameter Key, value: 0"))
+    assert isinstance(out, S3InvalidRequestError)
+    assert out.http_status == 400
+
+
+def test_classify_local_credential_error_keeps_its_fixed_text():
+    out = classify_boto_error(NoCredentialsError())
+    assert isinstance(out, S3ConfigError)
+    assert str(out) == "Unable to locate credentials"
+
+
+@pytest.mark.parametrize(
+    ("status", "message", "expected"),
+    [
+        (
+            400,
+            "The object was stored using a form of Server Side Encryption. "
+            "The correct parameters must be provided to retrieve the object.",
+            S3CustomerKeyRequiredError,
+        ),
+        (400, "The encryption parameters are not applicable to this object.", S3OperationError),
+    ],
+)
+def test_classify_sse_c_object_without_key(status, message, expected):
+    out = classify_boto_error(_client_error("InvalidRequest", message, http_status=status))
+    assert type(out) is expected
+    assert out.http_status == (409 if expected is S3CustomerKeyRequiredError else 400)
 
 
 def _client_error_minimal(code: str, status: int = 500):

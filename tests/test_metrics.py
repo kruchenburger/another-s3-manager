@@ -729,3 +729,20 @@ def test_seed_zero_series_covers_mcp_guard_counters():
         REGISTRY.get_sample_value("as3m_mcp_reads_refused_total", {"tool": "read_file", "reason": "file_too_large"})
         is not None
     )
+
+
+def test_unrouted_requests_never_label_the_concrete_path(app_client):
+    """C-05: anonymous GET/DELETE under /mcp and unrouted methods collapse to fixed labels."""
+    import uuid
+
+    mcp_paths = [f"/mcp/{uuid.uuid4().hex}" for _ in range(3)]
+    for path in mcp_paths:
+        app_client.get(path)
+        app_client.delete(path)
+    other_paths = [f"/{uuid.uuid4().hex}" for _ in range(3)]
+    for path in other_paths:
+        app_client.request("PATCH", path)
+    body = app_client.get("/metrics").text
+    for path in mcp_paths + other_paths:
+        assert path not in body
+    assert 'path_template="/mcp"' in body
