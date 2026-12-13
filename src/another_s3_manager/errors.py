@@ -16,8 +16,13 @@ import logging
 import re
 from contextvars import ContextVar
 from typing import ClassVar
+from urllib.parse import urlsplit
+
+from botocore.parsers import ResponseParserError
 
 from another_s3_manager import storage
+
+logger = logging.getLogger(__name__)
 
 safe_storage_logging = ContextVar("safe_storage_logging", default=False)
 
@@ -187,6 +192,18 @@ class S3ThrottledError(S3OperationError):
     default_http_status: ClassVar[int] = 503
 
 
+class S3InvalidRequestError(S3OperationError):
+    """The SDK refused the request parameters before sending (botocore ParamValidationError)."""
+
+    default_http_status: ClassVar[int] = 400
+
+
+class S3CustomerKeyRequiredError(S3OperationError):
+    """The object is encrypted with a customer-provided key (SSE-C) this role doesn't send."""
+
+    default_http_status: ClassVar[int] = 409
+
+
 class RoleNotFoundError(ValueError):
     """The requested role does not exist in the configuration.
 
@@ -250,8 +267,65 @@ _THROTTLED_CODES = {
 }
 
 
+# botocore errors raised from local configuration, never from a response body: their
+# text is a fixed template plus local names (profile, region), safe to show.
+_LOCAL_SDK_ERRORS = {
+    "NoCredentialsError",
+    "PartialCredentialsError",
+    "NoRegionError",
+    "ProfileNotFound",
+    "UnauthorizedSSOTokenError",
+    "SSOTokenLoadError",
+}
+
+# Network-layer errors carry no response; botocore's text embeds the full request URL
+# (bucket, key and any endpoint path), so the message is rebuilt from the origin only.
+_NETWORK_MESSAGES = {
+    "EndpointConnectionError": "Could not connect to the storage endpoint",
+    "ConnectTimeoutError": "Timed out connecting to the storage endpoint",
+    "ReadTimeoutError": "Timed out waiting for the storage endpoint",
+    "ConnectionClosedError": "The storage endpoint closed the connection",
+    "DnsResolveError": "Could not resolve the storage endpoint host",
+}
+
+# AWS and MinIO answer a GET of an SSE-C object sent without its key with 400
+# InvalidRequest and this fixed sentence; no dedicated error code exists.
+_SSE_C_REQUIRED_PHRASE = "stored using a form of server side encryption"
+
+UNREADABLE_RESPONSE_MESSAGE = "The storage endpoint returned a response ASM could not read."
+UNEXPECTED_STORAGE_MESSAGE = "The storage operation failed unexpectedly; see the server logs."
+INVALID_REQUEST_MESSAGE = "The storage request has a missing or invalid value (for example an empty object key)."
+CUSTOMER_KEY_REQUIRED_MESSAGE = (
+    "This object is encrypted with a customer-provided key (SSE-C) that this role doesn't have. "
+    "Open it through the role that holds that key."
+)
+
+
+def _endpoint_origin(error: BaseException) -> str | None:
+    """scheme://host[:port] of a botocore network error's endpoint, never its path or query."""
+    kwargs = getattr(error, "kwargs", None)
+    raw = kwargs.get("endpoint_url") if isinstance(kwargs, dict) else None
+    if not isinstance(raw, str):
+        return None
+    try:
+        parts = urlsplit(raw)
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        return None
+    if not parts.scheme or not host:
+        return None
+    if ":" in host:
+        host = f"[{host}]"
+    return f"{parts.scheme}://{host}" + (f":{port}" if port else "")
+
+
 def classify_boto_error(error: BaseException) -> S3OperationError:
     """Convert a boto / arbitrary exception into the right typed S3 error.
+
+    The one home for S3 error classification: the Storage service translates every raw
+    SDK error through it, so the web routes and the MCP tools answer the same failure
+    with the same typed error.
 
     Inspects ClientError's `Error.Code` and `ResponseMetadata.HTTPStatusCode`
     when available. Falls back to checking exception class name for the
@@ -264,26 +338,28 @@ def classify_boto_error(error: BaseException) -> S3OperationError:
     ensuring that e.g. an AccessDenied response with HTTP 503 still classifies
     as S3AccessDeniedError, not S3ThrottledError.
 
-    For an unknown error code or a non-boto exception, returns a base
-    `S3OperationError` with `code="Unknown"` and `http_status=500`.
+    The message of an error without a parsed S3 error response is never ``str(error)``:
+    a response parser error embeds the raw body of whatever the endpoint returned (a
+    role's ``endpoint_url`` may point anywhere), and other exceptions may carry anything.
+    Those get a fixed message and only their class name is logged.
     """
     # Already typed — pass through (idempotent).
     if isinstance(error, S3OperationError):
         return error
 
+    error_type = type(error).__name__
+
     # Network-layer errors don't have response dicts; classify by class name.
-    network_class_names = {
-        "EndpointConnectionError",
-        "ConnectTimeoutError",
-        "ReadTimeoutError",
-        "ConnectionClosedError",
-        "DnsResolveError",
-    }
-    if type(error).__name__ in network_class_names:
-        return S3NetworkError(
-            code=type(error).__name__,
-            message=str(error) or "Network error talking to S3 endpoint",
-        )
+    if error_type in _NETWORK_MESSAGES:
+        origin = _endpoint_origin(error)
+        message = _NETWORK_MESSAGES[error_type] + (f" ({origin})" if origin else "")
+        return S3NetworkError(code=error_type, message=message)
+
+    if error_type == "ParamValidationError":
+        return S3InvalidRequestError("InvalidRequest", INVALID_REQUEST_MESSAGE)
+
+    if error_type in _LOCAL_SDK_ERRORS:
+        return S3ConfigError(error_type, str(error) or error_type)
 
     # ClientError with response dict.
     response = getattr(error, "response", None)
@@ -308,6 +384,8 @@ def classify_boto_error(error: BaseException) -> S3OperationError:
             return S3NotFoundError(code, message)
         if code in _CONFIG_ERROR_CODES:
             return S3ConfigError(code, message)
+        if code == "InvalidRequest" and _SSE_C_REQUIRED_PHRASE in message.lower():
+            return S3CustomerKeyRequiredError("SSE_C_KEY_REQUIRED", CUSTOMER_KEY_REQUIRED_MESSAGE)
         # A 503 is throttling even when the code is unfamiliar (S3-compatible
         # providers invent their own). Check the code set first so a 400
         # `Throttling` is still caught.
@@ -317,8 +395,14 @@ def classify_boto_error(error: BaseException) -> S3OperationError:
         # Unknown code: keep the boto status if it's a real HTTP code, else 500.
         return S3OperationError(code, message, http_status=http_status if http_status >= 400 else 500)
 
+    if isinstance(error, ResponseParserError):
+        # The text carries the raw response body: log the class only.
+        logger.warning("Storage endpoint response could not be parsed", extra={"error_type": error_type})
+        return S3OperationError("UnreadableResponse", UNREADABLE_RESPONSE_MESSAGE, http_status=502)
+
     # Arbitrary Exception — last resort.
-    return S3OperationError("Unknown", str(error) or repr(error))
+    logger.warning("Unclassified storage error", extra={"error_type": error_type})
+    return S3OperationError("Unknown", UNEXPECTED_STORAGE_MESSAGE)
 
 
 # ----- Metric label taxonomy -------------------------------------------------

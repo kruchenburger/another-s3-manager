@@ -48,6 +48,11 @@ A role in the `roles` array of `config.json`:
 - An empty or omitted `allowed_buckets` allows every bucket the credentials
   can access.
 - Keep `use_ssl` and `verify_ssl` on for an HTTPS endpoint.
+- `endpoint_url` may carry a path when the provider needs one (Supabase Storage
+  serves S3 at `https://<project>.supabase.co/storage/v1/s3`). ASM never shows
+  what the endpoint returned when it isn't an S3 answer: such a failure reads
+  "The storage endpoint returned a response ASM could not read" and the details
+  stay in the server log.
 - The config file holds secrets. Protect it and its backups.
 
 ## AWS IAM policy for browsing and downloading

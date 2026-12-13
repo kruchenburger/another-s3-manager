@@ -12,6 +12,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The console password recovery (`reset-admin-password`, legacy and `--local` modes) now
   enforces a password policy even when `config.json` can't be read: it falls back to the
   default policy (8 characters, upper, lower, digit) instead of skipping the check.
+- A storage endpoint that answers with something other than S3 XML (for example a
+  role whose `endpoint_url` points at an internal HTTP service) no longer has that
+  response echoed back in web or MCP errors: the answer is a fixed "could not read"
+  message (HTTP 502), and only the error class is logged. Connection errors name the
+  endpoint's scheme, host and port, never the request path.
+
+### Fixed
+
+- Storage errors are classified in one place for the web UI and MCP: a missing bucket
+  is `S3_NOT_FOUND` in MCP too (was `INTERNAL_ERROR`), and MCP tells a bucket refusal
+  from a role refusal by the access check's code, not by the word "bucket" in the text
+  (a role named like a bucket was reported as `BUCKET_NOT_ALLOWED`).
+- `GET /api/buckets/{bucket}/presigned` with an empty `path` answers 400 instead of 500.
+- Downloading an SSE-C object through a role without its customer key answers 409 with
+  a message naming the cause instead of 500.
 
 ## [1.4.1] - 2026-12-13
 
