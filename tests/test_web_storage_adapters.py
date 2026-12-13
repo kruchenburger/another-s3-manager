@@ -292,3 +292,20 @@ def test_web_never_echoes_an_unparseable_storage_response(app_client):
         assert response.json()["detail"]["code"] == "UnreadableResponse"
     finally:
         server.shutdown()
+
+
+def test_web_endpoint_refusal_is_structured_403(app_client, monkeypatch):
+    from botocore.exceptions import HTTPClientError
+
+    from another_s3_manager.errors import S3EndpointNotAllowedError
+
+    _, headers = login(app_client)
+    failure = S3EndpointNotAllowedError("Storage endpoint refused by policy.")
+    monkeypatch.setattr(
+        "another_s3_manager.s3_client.list_buckets_for_role", Mock(side_effect=HTTPClientError(error=failure))
+    )
+    response = app_client.get("/api/buckets", params={"role": "Default"}, headers=headers)
+    assert response.status_code == 403
+    assert response.json() == {
+        "detail": {"code": "ENDPOINT_NOT_ALLOWED", "message": "Storage endpoint refused by policy."}
+    }

@@ -80,7 +80,17 @@ def test_invalid_list_entry(value, bad):
     )
 
 
-@pytest.mark.parametrize("entry", ["http://169.254.1.1", "http://[::ffff:169.254.170.2]", "https://[fd00:ec2::23]"])
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "http://169.254.1.1",
+        "http://[::ffff:169.254.170.2]",
+        "https://[fd00:ec2::23]",
+        "https://[fd20:ce::254]",
+        "http://[64:ff9b::a9fe:a9fe]",
+        "http://[2002:a9fe:a9fe::1]",
+    ],
+)
 def test_forbidden_list_entry(entry):
     with pytest.raises(ValueError) as caught:
         accounts.parse_endpoint_policy("https://store," + entry)
@@ -135,6 +145,34 @@ def test_listing_belongs_to_role_origin(target, inherits):
         ("240.0.0.1", "internal"),
         ("8.8.8.8", "public"),
         ("2606:4700:4700::1111", "public"),
+        # Cloud metadata over IPv6: GCP and OCI.
+        ("fd20:ce::254", "never-storage"),
+        ("fd00:c1::a9fe:a9fe", "never-storage"),
+        ("fd20:ce::255", "internal"),
+        # Deprecated site-local.
+        ("fec0::1", "internal"),
+        ("feff::1", "internal"),
+        # NAT64 well-known prefix (RFC 6052): IPv4 in the last 32 bits.
+        ("64:ff9b::a9fe:a9fe", "never-storage"),
+        ("64:ff9b::6464:64c8", "never-storage"),
+        ("64:ff9b::a00:1", "internal"),
+        ("64:ff9b::7f00:1", "internal"),
+        ("64:ff9b::808:808", "public"),
+        # NAT64 local-use prefix (RFC 8215).
+        ("64:ff9b:1::a9fe:a9fe", "never-storage"),
+        ("64:ff9b:1::808:808", "internal"),
+        # Deprecated IPv4-compatible form; :: and ::1 keep their own class above.
+        ("::a9fe:a9fe", "never-storage"),
+        ("::a00:1", "internal"),
+        ("::808:808", "public"),
+        # 6to4 (2002::/16).
+        ("2002:a9fe:a9fe::1", "never-storage"),
+        ("2002:a00:1::1", "internal"),
+        ("2002:808:808::1", "internal"),
+        # Teredo (2001::/32): server in bits 32-63, client inverted in the last 32 bits.
+        ("2001:0:808:808::5601:5601", "never-storage"),
+        ("2001:0:a9fe:a9fe::f7f7:f7f7", "never-storage"),
+        ("2001:0:808:808::f7f7:f7f7", "internal"),
     ],
 )
 def test_address_classes(ip, expected):
