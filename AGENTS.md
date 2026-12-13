@@ -473,6 +473,11 @@ URL, `storageKey` for local/session storage). `import.meta.env.BASE_URL` stays u
 
 Version is derived from git tag via `APP_VERSION` env var. In local development — `dev`.
 
+The documentation site (GitHub Pages) is published only with a release: after the Release workflow
+succeeds for a `vX.Y.Z` tag, `docs.yml` builds the docs from that tag's commit and deploys them.
+Docs merged to `main` wait for the next release; PRs still get a strict build check. To republish
+a release's docs, run the Docs workflow manually with its tag.
+
 ## Environment Variables
 
 | Variable                          | Required | Default                                 | Description                                                                                                                                                                                             |
