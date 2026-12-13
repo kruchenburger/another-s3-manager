@@ -64,6 +64,16 @@ def test_existing_contracts_are_retained_without_new_broad_ignores():
     assert not _contract().get("ignore_imports")
 
 
+def test_database_copy_is_only_available_to_cli():
+    config = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    contracts = {c["id"]: c for c in config["tool"]["importlinter"]["contracts"]}
+    copy = contracts["database-copy-cli-only"]
+    assert copy["type"] == "protected"
+    assert copy["protected_modules"] == ["another_s3_manager.database_copy"]
+    assert copy["allowed_importers"] == ["another_s3_manager.cli"]
+    assert not copy.get("ignore_imports")
+
+
 def test_oidc_repositories_are_covered_and_exposed_through_public_api():
     from another_s3_manager import access
 

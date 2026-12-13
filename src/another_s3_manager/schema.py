@@ -11,9 +11,9 @@ from urllib.parse import quote, quote_plus
 from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
-from sqlalchemy import Connection, UniqueConstraint, inspect, text
+from sqlalchemy import URL, Connection, UniqueConstraint, inspect, text
 
-from another_s3_manager import database
+from another_s3_manager import constants, database
 from another_s3_manager.models import Base
 
 logger = logging.getLogger(__name__)
@@ -183,10 +183,10 @@ def _sqlite_status(path: str, *, count: bool) -> DatabaseStatus:
         return _read_status(cursor, "sqlite", f"sqlite at {path}", count=count)
 
 
-def database_status() -> DatabaseStatus:
+def database_status(*, url: URL | None = None) -> DatabaseStatus:
     """Inspect one resolved destination without starting the application or migrating."""
     try:
-        url = database.resolve_database_url(read_only=True)
+        url = url or database.resolve_database_url(read_only=True)
         backend = url.get_backend_name()
         if backend == "sqlite":
             return _sqlite_status(url.database, count=True)
@@ -347,11 +347,13 @@ def _alembic_config() -> Config:
     return cfg
 
 
-def ensure_schema(*, lock_timeout: int = 60, explicit: bool = False) -> str | None:
+def ensure_schema(*, lock_timeout: int = 60, explicit: bool = False, url: URL | None = None) -> str | None:
     """Check or migrate the schema and return its previous revision (None for a new database)."""
     migrate = explicit or _migrate_on_start()
+    # Copy pins its destination and must never display a driver exception's text.
+    pinned_target = url is not None
     try:
-        url = database.startup_url(read_only=not migrate)
+        url = url or database.startup_url(read_only=not migrate)
         if not migrate and url.get_backend_name() == "sqlite":
             status = _sqlite_status(url.database, count=False)
             if status.revision != database.SCHEMA_HEAD:
@@ -376,8 +378,20 @@ def ensure_schema(*, lock_timeout: int = 60, explicit: bool = False) -> str | No
                 command.upgrade(cfg, "head")
                 logger.info("database: sqlite at %s", connection.engine.url.database)
                 return previous
-            return _ensure_server(connection, cfg, lock_timeout, migrate)
+            previous = _ensure_server(connection, cfg, lock_timeout, migrate)
+            if previous is None and not explicit:
+                path = constants.peek_db_path()
+                if path.is_file():
+                    logger.warning(
+                        "DATABASE_URL selects %s; the SQLite database at %s is not used. "
+                        "To move its users, tokens and bans into the new database, stop ASM and run: asm db copy --replace",
+                        connection.dialect.name,
+                        path,
+                    )
+            return previous
         except DatabaseStartupError:
             raise
         except Exception as error:
+            if pinned_target:
+                raise DatabaseStartupError(f"Database schema operation failed ({type(error).__name__}).") from None
             raise DatabaseStartupError(_schema_diagnostic(connection, error)) from None

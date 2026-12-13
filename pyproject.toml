@@ -99,6 +99,13 @@ include_external_packages = true
 exclude_type_checking_imports = true
 
 [[tool.importlinter.contracts]]
+id = "database-copy-cli-only"
+name = "Only the CLI imports the database copy service"
+type = "protected"
+protected_modules = ["another_s3_manager.database_copy"]
+allowed_importers = ["another_s3_manager.cli"]
+
+[[tool.importlinter.contracts]]
 id = "adapters-independent"
 name = "Adapters (web, MCP, CLI) do not import each other"
 type = "independence"
@@ -184,6 +191,7 @@ source_modules = [
     "another_s3_manager.reset_admin_password",
     "another_s3_manager.s3_client",
     "another_s3_manager.schema",
+    "another_s3_manager.database_copy",
     "another_s3_manager.storage",
     "another_s3_manager.storage_service",
     "another_s3_manager.utils",
@@ -314,6 +322,7 @@ source_modules = [
     "another_s3_manager.reset_admin_password",
     "another_s3_manager.s3_client",
     "another_s3_manager.schema",
+    "another_s3_manager.database_copy",
     "another_s3_manager.storage_service",
     "another_s3_manager.users",
     "another_s3_manager.utils",
@@ -386,6 +395,7 @@ source_modules = [
     "another_s3_manager.reset_admin_password",
     "another_s3_manager.s3_client",
     "another_s3_manager.schema",
+    "another_s3_manager.database_copy",
     "another_s3_manager.storage",
     "another_s3_manager.storage_service",
     "another_s3_manager.users",

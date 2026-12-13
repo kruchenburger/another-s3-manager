@@ -171,10 +171,12 @@ def _server_environment(backend: str) -> None:
                 )
 
 
-def resolve_database_url(*, read_only: bool = False) -> URL:
+def resolve_database_url(*, read_only: bool = False, override: str | None = None, require_target: bool = False) -> URL:
     """Resolve exactly one target. Never fall back after a configured URL fails."""
-    raw = _database_setting()
+    raw = _database_setting() if override is None else override
     if not raw:
+        if require_target:
+            raise DatabaseError("No target database: set DATABASE_URL or pass --to.")
         return URL.create("sqlite", database=str(peek_db_path() if read_only else get_db_path()))
     body, _, query = raw.partition("?")
     scheme, sep, rest = body.partition("://")
@@ -404,7 +406,7 @@ def server_reader(url: URL):
 
 
 @contextmanager
-def sqlite_reader(path: Path):
+def sqlite_reader(path: Path, *, for_copy: bool = False):
     """Read one snapshot, including committed frames of an active WAL."""
     path = path.resolve()
     try:
@@ -420,7 +422,7 @@ def sqlite_reader(path: Path):
             raise DatabaseError(
                 f"Cannot open {path} read-only (missing WAL index). Stop ASM and check file permissions."
             )
-    else:
+    elif not for_copy:
         # Even mode=ro creates -wal and -shm on a cleanly closed WAL database.
         # Only use the main file alone for that case, and reject a concurrent change.
         with path.open("rb") as stream:

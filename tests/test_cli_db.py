@@ -42,6 +42,7 @@ def run(capsys, action, code=0):
 
 @pytest.mark.sqlite_only
 def test_version_and_usage(monkeypatch, capsys):
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: False)
     monkeypatch.setenv("DATABASE_URL", "invalid")
     monkeypatch.setattr(constants, "APP_VERSION", "1.5.0")
     with pytest.raises(SystemExit) as result:
