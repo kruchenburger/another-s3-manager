@@ -10,7 +10,7 @@ import time
 from contextlib import contextmanager
 from typing import Generator, Optional
 
-from sqlalchemy import Engine, create_engine, event
+from sqlalchemy import Connection, Engine, create_engine, event, pool, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from another_s3_manager.constants import SQLITE_JOURNAL_MODE, get_db_path
@@ -121,16 +121,30 @@ def _register_query_metrics(engine: Engine) -> None:
         db_errors_total.labels(operation=_statement_op(statement)).inc()
 
 
+def resolve_database_url() -> str:
+    """Resolve the current data directory for both runtime and migrations."""
+    return f"sqlite:///{get_db_path()}"
+
+
+def migration_connection() -> Connection:
+    """Open a dedicated connection so migration PRAGMAs never reach the runtime pool."""
+    return create_engine(resolve_database_url(), poolclass=pool.NullPool).connect()
+
+
+def begin_write(session: Session) -> None:
+    """Acquire the SQLite writer lock before the transaction's first read."""
+    session.execute(text("BEGIN IMMEDIATE"))
+
+
 def get_engine() -> Engine:
     """Lazy-initialize the module-level engine. Thread-safe via double-checked locking."""
     global _engine, _SessionLocal
     if _engine is None:
         with _init_lock:
             if _engine is None:  # double-checked locking — re-check after acquiring lock
-                db_path = get_db_path()
                 # check_same_thread=False — FastAPI sync deps run in a threadpool
                 _engine = create_engine(
-                    f"sqlite:///{db_path}",
+                    resolve_database_url(),
                     connect_args={"check_same_thread": False},
                     future=True,
                 )
