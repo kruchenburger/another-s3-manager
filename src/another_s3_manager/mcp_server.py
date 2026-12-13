@@ -270,6 +270,18 @@ def _access_error(error: AccessDenied, tool: str, *, context: str = "gate") -> M
     return McpError(code, message, details)
 
 
+def _grant_denial_code(error: Exception) -> str:
+    """BUCKET_NOT_ALLOWED or ROLE_NOT_ALLOWED from Access's structured code, never from message text.
+
+    Only Access's ``bucket_not_allowed`` is a bucket refusal; every other role-grant failure
+    (``role_not_allowed``, ``role_required``, ``role_not_found``, ``RoleNotFoundError``) is a
+    role refusal, whatever the role or bucket happens to be called.
+    """
+    if isinstance(error, AccessDenied) and error.code == "bucket_not_allowed":
+        return "BUCKET_NOT_ALLOWED"
+    return "ROLE_NOT_ALLOWED"
+
+
 _STORAGE_ERROR_MAPPINGS = {
     MoveError: lambda error: McpError(
         error.code,
@@ -950,8 +962,7 @@ async def list_files(
                         "every key."
                     )
         except (PermissionError, RoleNotFoundError) as e:
-            msg = str(e).lower()
-            if "bucket" in msg:
+            if _grant_denial_code(e) == "BUCKET_NOT_ALLOWED":
                 raise McpError("BUCKET_NOT_ALLOWED", str(e), {"bucket": bucket})
             raise McpError("ROLE_NOT_ALLOWED", str(e), {"role": role, "allowed_roles": user["allowed_roles"]})
         logger.info(
@@ -1063,8 +1074,7 @@ async def bucket_summary(
                 prefix_scan_pages=prefix_scan_pages,
             )
         except (PermissionError, RoleNotFoundError) as e:
-            msg = str(e).lower()
-            if "bucket" in msg:
+            if _grant_denial_code(e) == "BUCKET_NOT_ALLOWED":
                 raise McpError("BUCKET_NOT_ALLOWED", str(e), {"bucket": bucket})
             raise McpError("ROLE_NOT_ALLOWED", str(e), {"role": role, "allowed_roles": user["allowed_roles"]})
         logger.info(
@@ -1223,8 +1233,7 @@ async def upload_file(
         try:
             await run_in_threadpool(_storage_service.put_object_for_role, role, bucket, path, content, user)
         except (PermissionError, RoleNotFoundError) as e:
-            msg = str(e).lower()
-            if "bucket" in msg:
+            if _grant_denial_code(e) == "BUCKET_NOT_ALLOWED":
                 raise McpError("BUCKET_NOT_ALLOWED", str(e), {"bucket": bucket})
             raise McpError("ROLE_NOT_ALLOWED", str(e), {"role": role, "allowed_roles": user["allowed_roles"]})
         logger.info(
@@ -1323,8 +1332,7 @@ async def delete_file(
         except AccessDenied as error:
             raise _access_error(error, "delete_file", context="delete") from None
         except (PermissionError, RoleNotFoundError) as e:
-            msg = str(e).lower()
-            if "bucket" in msg:
+            if _grant_denial_code(e) == "BUCKET_NOT_ALLOWED":
                 raise McpError("BUCKET_NOT_ALLOWED", str(e), {"bucket": bucket})
             raise McpError("ROLE_NOT_ALLOWED", str(e), {"role": role, "allowed_roles": user["allowed_roles"]})
         logger.info(
@@ -1405,7 +1413,7 @@ async def read_file(
         except FileNotFoundError:
             raise McpError("FILE_NOT_FOUND", "Object not found", {"bucket": bucket, "path": path})
         except (PermissionError, RoleNotFoundError) as e:
-            if "bucket" in str(e).lower():
+            if _grant_denial_code(e) == "BUCKET_NOT_ALLOWED":
                 raise McpError("BUCKET_NOT_ALLOWED", str(e), {"bucket": bucket})
             raise McpError("ROLE_NOT_ALLOWED", str(e), {"role": role, "allowed_roles": user["allowed_roles"]})
 
@@ -1655,8 +1663,7 @@ async def copy_object(
         except FileNotFoundError as error:
             raise McpError("FILE_NOT_FOUND", str(error), {"bucket": source_bucket, "path": source_path}) from None
         except (PermissionError, RoleNotFoundError) as error:
-            code = "BUCKET_NOT_ALLOWED" if "bucket" in str(error).lower() else "ROLE_NOT_ALLOWED"
-            raise McpError(code, str(error)) from None
+            raise McpError(_grant_denial_code(error), str(error)) from None
         source_kept_reason = result["source_kept_reason"]
         moved = result["moved"]
         if source_kept_reason:
@@ -1762,7 +1769,7 @@ async def get_object_metadata(
         except FileNotFoundError:
             raise McpError("FILE_NOT_FOUND", "Object not found", {"bucket": bucket, "path": path})
         except (PermissionError, RoleNotFoundError) as e:
-            if "bucket" in str(e).lower():
+            if _grant_denial_code(e) == "BUCKET_NOT_ALLOWED":
                 raise McpError("BUCKET_NOT_ALLOWED", str(e), {"bucket": bucket})
             raise McpError("ROLE_NOT_ALLOWED", str(e), {"role": role, "allowed_roles": user["allowed_roles"]})
         logger.info(
@@ -1857,7 +1864,7 @@ async def presigned_url(
                 _storage_service.generate_presigned_url_for_role, role, bucket, path, user, expires_in=clamped
             )
         except (PermissionError, RoleNotFoundError) as e:
-            if "bucket" in str(e).lower():
+            if _grant_denial_code(e) == "BUCKET_NOT_ALLOWED":
                 raise McpError("BUCKET_NOT_ALLOWED", str(e), {"bucket": bucket})
             raise McpError("ROLE_NOT_ALLOWED", str(e), {"role": role, "allowed_roles": user["allowed_roles"]})
         except _storage.PresignUnavailable as e:

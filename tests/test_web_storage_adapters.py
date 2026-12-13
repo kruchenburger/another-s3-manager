@@ -191,3 +191,84 @@ def test_web_delete_folder_signal_is_the_last_character(app_client, mocker, raw,
     response = app_client.delete("/api/buckets/bucket/files", params={"path": raw, "role": "Default"}, headers=headers)
     assert response.status_code == 200
     assert delete.call_args.args[2] == expected
+
+
+# Storage error mapping: the routes answer the typed error the Storage service raised.
+def _raise_in_s3_client(mocker, name, error):
+    return mocker.patch(f"another_s3_manager.s3_client.{name}", side_effect=error)
+
+
+def test_web_presigned_empty_key_is_a_400_not_a_500(app_client, mocker):
+    from botocore.exceptions import ParamValidationError
+
+    _, headers = login(app_client)
+    _raise_in_s3_client(
+        mocker, "generate_presigned_url_for_role", ParamValidationError(report="Invalid length for parameter Key")
+    )
+    response = app_client.get("/api/buckets/bucket/presigned", params={"path": "", "role": "Default"}, headers=headers)
+    assert response.status_code == 400
+    assert response.json()["detail"]["code"] == "InvalidRequest"
+
+
+def test_web_download_sse_c_object_without_key_is_a_409(app_client, mocker):
+    from botocore.exceptions import ClientError
+
+    _, headers = login(app_client)
+    sse_c = ClientError(
+        {
+            "Error": {
+                "Code": "InvalidRequest",
+                "Message": "The object was stored using a form of Server Side Encryption. "
+                "The correct parameters must be provided to retrieve the object.",
+            },
+            "ResponseMetadata": {"HTTPStatusCode": 400},
+        },
+        "GetObject",
+    )
+    _raise_in_s3_client(mocker, "iter_object_for_role", sse_c)
+    response = app_client.get(
+        "/api/buckets/bucket/download", params={"path": "secret.bin", "role": "Default"}, headers=headers
+    )
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "SSE_C_KEY_REQUIRED"
+
+
+def test_web_never_echoes_an_unparseable_storage_response(app_client):
+    """C-01: a role endpoint answering non-XML (IMDS JSON) must not come back in the API answer."""
+    import http.server
+    import threading
+
+    marker = "SECRET-MARKER-c01"
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            body = ('{"AccessKeyId":"ASIA","SecretAccessKey":"' + marker + '"}').encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        _, headers = login(app_client)
+        roles = [r for r in app_client.get("/api/config").json()["roles"] if not r.get("managed_by_env")]
+        roles.append(
+            {
+                "name": "imds",
+                "type": "s3_compatible",
+                "access_key_id": "k",
+                "secret_access_key": "s",
+                "endpoint_url": f"http://127.0.0.1:{server.server_address[1]}/latest/meta-data/iam/app-role",
+            }
+        )
+        assert app_client.post("/api/config", json={"roles": roles}, headers=headers).status_code == 200
+        response = app_client.get("/api/buckets", params={"role": "imds"}, headers=headers)
+        assert response.status_code == 502
+        assert marker not in response.text
+        assert response.json()["detail"]["code"] == "UnreadableResponse"
+    finally:
+        server.shutdown()

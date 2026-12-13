@@ -10,6 +10,7 @@ from unittest.mock import patch
 import pytest
 
 from another_s3_manager import api_tokens as svc
+from another_s3_manager.access import AccessDenied
 from another_s3_manager.database import session_scope
 from another_s3_manager.errors import (
     CredentialsExpiredError,
@@ -203,7 +204,7 @@ async def test_bucket_summary_bucket_not_allowed(alice_user, tool_registry):
     uid, plaintext = alice_user
     with patch(
         "another_s3_manager.s3_client.summarize_bucket_for_role",
-        side_effect=PermissionError("bucket 'secret' not in allowed_buckets for role 'Default'"),
+        side_effect=AccessDenied("bucket_not_allowed", "bucket 'secret' not in allowed_buckets for role 'Default'"),
     ):
         with pytest.raises(McpError) as exc_info:
             await _call(tool_registry, "bucket_summary", _fake_request(plaintext), role="Default", bucket="secret")
