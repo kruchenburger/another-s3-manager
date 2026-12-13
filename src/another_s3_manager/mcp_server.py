@@ -1312,7 +1312,12 @@ async def copy_object(
         moved = result["moved"]
         if source_kept_reason:
             outcome.error_code = source_kept_reason
-            if source_kept_reason not in {"SOURCE_CHANGED", "S3_ACCESS_DENIED", "SOURCE_DELETE_FAILED"}:
+            if source_kept_reason not in {
+                "SOURCE_CHANGED",
+                "S3_ACCESS_DENIED",
+                "SOURCE_DELETE_FAILED",
+                "ENDPOINT_NOT_ALLOWED",
+            }:
                 mapped = _access_error(
                     AccessDenied(source_kept_reason, result["message"]), "copy_object", context="copied"
                 )
@@ -1421,9 +1426,7 @@ async def presigned_url(
         path = _checked_object_key(path, "presigned_url")
         try:
             with _storage_call("presigned_url", role, user, bucket):
-                # generate_presigned_url_for_role is local crypto, but get_s3_client()
-                # underneath can perform a blocking STS assume_role call or refresh
-                # expired credentials for assume_role/profile-typed roles.
+                # Both the presign DNS check and STS credential refresh can block.
                 url = await run_in_threadpool(
                     _storage_service.generate_presigned_url_for_role, role, bucket, path, user, expires_in=clamped
                 )

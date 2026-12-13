@@ -65,3 +65,22 @@ def test_move_request_guards_precede_access_policy(monkeypatch, role, code, mess
     assert caught.value.http_status == 400
     assert str(caught.value) == message
     policy.assert_not_called()
+
+
+def test_move_endpoint_refusal_keeps_safe_message_and_progress():
+    from botocore.exceptions import HTTPClientError
+
+    from another_s3_manager.errors import S3EndpointNotAllowedError, S3OperationError
+
+    job = move_jobs.Job("job", (1, "generation"), "store", "bucket", "op", "hash", storage_fingerprint="fp", done=2)
+    job.fail(HTTPClientError(error=S3EndpointNotAllowedError("Endpoint refused.")), "copy", "a")
+    job.fail(S3OperationError("ENDPOINT_NOT_ALLOWED", "untrusted SDK text"), "copy", "b")
+    result = job.snapshot()
+    assert result["done"] == 2
+    assert result["failures"][0] == {
+        "code": "ENDPOINT_NOT_ALLOWED",
+        "message": "Endpoint refused.",
+        "phase": "copy",
+        "key": "a",
+    }
+    assert "untrusted" not in result["failures"][1]["message"]

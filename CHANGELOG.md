@@ -22,6 +22,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before the ban is written stays exempt.
 - OIDC callbacks reject transactions that expire while waiting for the writer lock.
 
+### Security
+
+- **Storage endpoint policy (ASM-88).** ASM checks new and changed file-role
+  endpoints on save and checks the actual peer of every new direct S3 connection
+  before TLS or request data. This prevents DNS rebinding on direct connections.
+  File roles pointing to link-local addresses such as `169.254.x.x` or cloud
+  metadata hosts stop working, even if listed. If intentional, define the role
+  through s3manager environment variables. Environment roles and roles without
+  an explicit `endpoint_url` are exempt.
+- **Upgrading to 1.5.0.** Compatible mode keeps private MinIO endpoints,
+  `http://minio:9000`, `http://localhost:9000` and `HTTPS_PROXY` working.
+  A web admin can still send signed requests to private and loopback hosts
+  and receive their well-formed S3 error messages. Review the origins in the
+  startup warning before setting `ASM_ALLOWED_STORAGE_ORIGINS` to a
+  comma-separated list of trusted origins or `none`. In 2.0.0, leaving it
+  unset will block private destinations by default.
+- Proxies resolve destinations themselves. ASM cannot detect rebinding through
+  a proxy. Compatible mode permits proxied requests after checking literals
+  and metadata names. Strict mode requires a listed origin for proxied requests.
+  ASM checks the host of each presigned link before returning it, but the
+  browser resolves it again later.
+- OIDC discovery and the storage endpoint check treat IPv6 addresses that
+  embed an IPv4 address (NAT64 `64:ff9b::/96`, 6to4, Teredo, IPv4-compatible)
+  by the embedded address, so a NAT64 path to a private network is refused.
+
 ## [1.4.2] - 2026-12-13
 
 ### Fixed

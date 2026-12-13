@@ -436,3 +436,43 @@ async def test_mcp_bucket_refusal_is_read_from_the_access_code(
     with pytest.raises(McpError) as caught:
         await _call(tool_registry, tool, _fake_request(alice_user[1]), role="Default", **kwargs)
     assert caught.value.code == "BUCKET_NOT_ALLOWED"
+
+
+@pytest.mark.asyncio
+async def test_mcp_endpoint_refusal(alice_user, tool_registry, monkeypatch):  # noqa: F811
+    from botocore.exceptions import HTTPClientError
+
+    from another_s3_manager.errors import S3EndpointNotAllowedError
+
+    failure = S3EndpointNotAllowedError("Storage endpoint refused by policy.")
+    _raise_in_s3_client(monkeypatch, "list_objects_for_role", HTTPClientError(error=failure))
+    with pytest.raises(McpError) as caught:
+        await _call(tool_registry, "list_files", _fake_request(alice_user[1]), role="Default", bucket="b", path="")
+    assert caught.value.code == "ENDPOINT_NOT_ALLOWED"
+    assert caught.value.message == "Storage endpoint refused by policy."
+
+
+@pytest.mark.asyncio
+async def test_mcp_endpoint_partial_move_keeps_message_once(alice_user, tool_registry, monkeypatch):  # noqa: F811
+    partial = {
+        "ok": True,
+        "copied": True,
+        "moved": False,
+        "source_kept_reason": "ENDPOINT_NOT_ALLOWED",
+        "message": "Copied, source kept. Storage endpoint refused by policy.",
+    }
+    monkeypatch.setattr("another_s3_manager.s3_client.move_object_for_role", Mock(return_value=partial))
+    result = await _call(
+        tool_registry,
+        "copy_object",
+        _fake_request(alice_user[1]),
+        role="Default",
+        source_bucket="source",
+        source_path="a",
+        dest_bucket="dest",
+        dest_path="b",
+        delete_source=True,
+    )
+    assert result["copied"] is True and result["moved"] is False
+    assert result["source_kept_reason"] == "ENDPOINT_NOT_ALLOWED"
+    assert result["message"] == "Copied, source kept. Storage endpoint refused by policy."

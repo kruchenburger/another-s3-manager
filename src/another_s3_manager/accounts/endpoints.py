@@ -6,11 +6,21 @@ from ipaddress import IPv4Address, IPv6Address
 from typing import Literal, NamedTuple
 from urllib.parse import urlsplit
 
-from another_s3_manager.net import normalized_ip
+from another_s3_manager.net import embedded_ipv4, normalized_ip
 
 _DEFAULT_PORTS = {"http": 80, "https": 443}
-_METADATA_IPS = frozenset(normalized_ip(ip) for ip in ("fd00:ec2::254", "fd00:ec2::23", "100.100.100.200"))
+_METADATA_IPS = frozenset(
+    normalized_ip(ip)
+    for ip in (
+        "fd00:ec2::254",  # AWS EC2 instance metadata (IPv6)
+        "fd00:ec2::23",  # AWS EKS Pod Identity agent (IPv6)
+        "100.100.100.200",  # Alibaba Cloud instance metadata
+        "fd20:ce::254",  # Google Cloud metadata server (IPv6)
+        "fd00:c1::a9fe:a9fe",  # Oracle Cloud (OCI) instance metadata (IPv6)
+    )
+)
 AddressClass = Literal["never-storage", "internal", "public"]
+_STRICTNESS: dict[AddressClass, int] = {"public": 0, "internal": 1, "never-storage": 2}
 
 
 class EndpointOrigin(NamedTuple):
@@ -54,12 +64,23 @@ def endpoint_origin(url: str, *, origin_only: bool = False) -> EndpointOrigin:
     return EndpointOrigin(parts.scheme, host, parts.port or _DEFAULT_PORTS[parts.scheme])
 
 
-def classify_address(value: str) -> AddressClass:
-    """Classify a literal IP, including a scoped or IPv4-mapped IPv6 address."""
-    ip = normalized_ip(value)
+def _classify_ip(ip: IPv4Address | IPv6Address) -> AddressClass:
     if ip.is_link_local or ip.is_unspecified or ip.is_multicast or ip in _METADATA_IPS:
         return "never-storage"
+    # Deprecated site-local fec0::/10 is still routed privately on some networks.
+    if getattr(ip, "is_site_local", False):
+        return "internal"
     return "public" if ip.is_global else "internal"
+
+
+def classify_address(value: str) -> AddressClass:
+    """Classify a literal IP, including a scoped or IPv4-mapped IPv6 address.
+
+    NAT64, 6to4, Teredo and IPv4-compatible addresses also reach an embedded IPv4
+    address, so the stricter class of the two wins.
+    """
+    ip = normalized_ip(value)
+    return max((_classify_ip(ip), *map(_classify_ip, embedded_ipv4(ip))), key=_STRICTNESS.__getitem__)
 
 
 def _literal_destination(host: str) -> AddressClass | None:
@@ -105,6 +126,18 @@ class EndpointPolicy:
 
     def allows(self, destination: AddressClass, *, listed: bool) -> bool:
         return destination == "public" or (destination == "internal" and (listed or not self.strict))
+
+    def request_refusal(
+        self, endpoint: EndpointOrigin, target: EndpointOrigin, *, peer: str | None = None, proxied: bool = False
+    ) -> str | None:
+        """Decide from supplied facts only. Unknown names still need a peer check."""
+        listed = self.listed(endpoint, target)
+        if proxied and self.strict and not listed:
+            return "proxy"
+        destination = classify_address(peer) if peer is not None else _known_destination(target.host)
+        if destination is not None and not self.allows(destination, listed=listed):
+            return destination
+        return None
 
     def validate_endpoint(self, name: str, url: str) -> None:
         """Check the facts available at save time without resolving a hostname."""

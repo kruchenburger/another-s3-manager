@@ -390,6 +390,11 @@ def _check_and_log_role_settings() -> None:
             "list those origins in ASM_ALLOWED_STORAGE_ORIGINS.",
             ", ".join(origins),
         )
+        if any(os.getenv(key) for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")):
+            logger.warning(
+                "HTTP(S)_PROXY is set: ASM cannot check where the proxy connects for role endpoints. "
+                "Restrict the proxy's destinations, or set NO_PROXY for the storage hosts."
+            )
     for role in roles:
         summary = config_module.role_encryption_summary(role)
         if summary is not None:
@@ -2597,10 +2602,7 @@ async def get_presigned_url(
     validated_role = role
 
     try:
-        # generate_presigned_url itself is local crypto (no I/O) — but
-        # get_s3_client() underneath can do a blocking STS assume_role call or
-        # refresh expired credentials for assume_role/profile-typed roles, so
-        # the whole (retrying) call is offloaded, same as every other S3 op.
+        # Both the presign DNS check and STS credential refresh can block.
         url = await run_in_threadpool(
             s3_generate_presigned_url_for_role,
             validated_role,

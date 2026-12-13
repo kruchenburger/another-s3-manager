@@ -13,15 +13,18 @@ from contextlib import contextmanager
 from datetime import datetime
 from typing import Any, BinaryIO, Callable, Dict, Iterator, Optional, Tuple, TypeVar
 from typing import Any as AnyType
+from urllib.parse import urlsplit
 
 import boto3
+import botocore.utils
+from botocore.awsrequest import AWSHTTPConnection, AWSHTTPConnectionPool, AWSHTTPSConnection, AWSHTTPSConnectionPool
 from botocore.config import Config
 from botocore.credentials import RefreshableCredentials
 from botocore.exceptions import ClientError, CredentialRetrievalError, MetadataRetrievalError
 from botocore.session import Session as BotocoreSession
 
 from another_s3_manager import access as access_service
-from another_s3_manager import storage
+from another_s3_manager import accounts, net, storage
 from another_s3_manager.access import AccessDenied
 from another_s3_manager.config import load_config
 from another_s3_manager.constants import S3_USE_SSL, S3_VERIFY_SSL
@@ -30,8 +33,12 @@ from another_s3_manager.errors import (
     PartialDeleteError,
     RoleNotFoundError,
     S3AccessDeniedError,
+    S3ConfigError,
+    S3EndpointNotAllowedError,
+    S3NetworkError,
     SafeStorageLogFilter,
     classify_boto_error,
+    typed_storage_error,
 )
 from another_s3_manager.move_reservations import guarded_write
 
@@ -419,6 +426,163 @@ def _new_boto3_session() -> boto3.Session:
     return boto3.Session()
 
 
+_ENDPOINT_REFUSALS = {
+    "never-storage": "the storage endpoint resolves to a link-local or cloud metadata address, which ASM does not connect to.",
+    "internal": (
+        "the storage endpoint resolves to a private or loopback address that the operator has not allowed "
+        "(ASM_ALLOWED_STORAGE_ORIGINS)."
+    ),
+    "proxy": (
+        "requests to this endpoint go through a proxy, so ASM cannot check where they arrive. "
+        "An operator can allow the endpoint with ASM_ALLOWED_STORAGE_ORIGINS."
+    ),
+}
+
+
+class _EndpointGuard:
+    """One role and one immutable routing decision for the lifetime of a client."""
+
+    def __init__(self, name: str, url: str):
+        from another_s3_manager.config import storage_endpoint_policy
+
+        self.name = name
+        self.url = url
+        self.policy = storage_endpoint_policy()
+        try:
+            self.endpoint = accounts.endpoint_origin(url)
+        except ValueError:
+            raise S3EndpointNotAllowedError(accounts.invalid_endpoint_message(name)) from None
+        self.proxies = botocore.utils.get_environ_proxies(url)
+        self.proxied = bool(self.proxies.get(self.endpoint.scheme))
+
+    def _target(self, url: str):
+        # The path and query may contain object names and signatures.
+        try:
+            parts = urlsplit(url)
+            return accounts.endpoint_origin(f"{parts.scheme}://{parts.netloc}")
+        except ValueError:
+            # Never log the URL: its path and query may carry object names and signatures.
+            logger.warning("Storage endpoint refused: role=%s class=invalid", self.name)
+            raise S3EndpointNotAllowedError(accounts.invalid_endpoint_message(self.name)) from None
+
+    def _check(self, target, *, peer: str | None = None, proxied: bool = False):
+        reason = self.policy.request_refusal(self.endpoint, target, peer=peer, proxied=proxied)
+        if reason:
+            logger.warning(
+                "Storage endpoint refused: role=%s origin=%s address=%s class=%s",
+                self.name,
+                target,
+                peer or target.host,
+                reason,
+            )
+            raise S3EndpointNotAllowedError(f"Role '{self.name}': {_ENDPOINT_REFUSALS[reason]}")
+
+    def before_send(self, request, **kwargs):
+        self._check(self._target(request.url), proxied=self.proxied)
+
+    def check_socket(self, conn, sock, scheme):
+        # A proxy's own IP says nothing about where it sends the request.
+        try:
+            if conn.proxy is None:
+                host = f"[{conn.host}]" if ":" in conn.host else conn.host
+                target = self._target(f"{scheme}://{host}:{conn.port}")
+                self._check(target, peer=sock.getpeername()[0])
+            return sock
+        except Exception:
+            sock.close()
+            raise
+
+    def check_presigned(self, url: str):
+        target = self._target(url)
+        self._check(target)
+        try:
+            net.normalized_ip(target.host)
+        except ValueError:
+            pass
+        else:
+            return
+        try:
+            addresses = net.resolve(target.host, target.port, timeout=3.0)
+            if not addresses:
+                raise OSError("No addresses")
+        except OSError:
+            raise S3NetworkError(
+                "EndpointConnectionError", f"Could not connect to the storage endpoint ({target})"
+            ) from None
+        for address in addresses:
+            self._check(target, peer=address)
+
+    def _prove_pools(self, session, guarded):
+        """Ask botocore for the pool it would use, as send() does, without opening a socket."""
+        managers = [session._get_connection_manager(self.url)]
+        proxy_url = session._proxy_config.proxy_url_for(self.url)
+        if proxy_url:
+            # An HTTP target yields the proxy's own pool, an HTTPS target a tunnel pool.
+            managers.append(session._get_connection_manager(self.url, proxy_url))
+        for manager in managers:
+            pool = manager.connection_from_url(self.url)
+            expected = guarded[pool.scheme]
+            if not isinstance(pool, expected) or pool.ConnectionCls is not expected.ConnectionCls:
+                raise TypeError("The SDK ignores the guarded pool classes")
+
+    def install(self, client):
+        guard = self
+
+        # urllib3 calls _new_conn before TLS. Keep the SDK's own connect, SNI,
+        # certificate verification, Host header and keep-alive behaviour.
+        class GuardedHTTPConnection(AWSHTTPConnection):
+            def _new_conn(self):
+                return guard.check_socket(self, super()._new_conn(), "http")
+
+        class GuardedHTTPSConnection(AWSHTTPSConnection):
+            def _new_conn(self):
+                return guard.check_socket(self, super()._new_conn(), "https")
+
+        class HTTPPool(AWSHTTPConnectionPool):
+            ConnectionCls = GuardedHTTPConnection
+
+        class HTTPSPool(AWSHTTPSConnectionPool):
+            ConnectionCls = GuardedHTTPSConnection
+
+        try:
+            session = client._endpoint.http_session
+            manager = session._manager
+            # The direct manager exists already. Future proxy managers copy
+            # the session mapping. Never modify urllib3's global pool classes.
+            if not hasattr(session, "_pool_classes_by_scheme") or not hasattr(manager, "pool_classes_by_scheme"):
+                raise AttributeError("Missing pool mappings")
+            session._pool_classes_by_scheme = {"http": HTTPPool, "https": HTTPSPool}
+            manager.pool_classes_by_scheme = session._pool_classes_by_scheme
+            for pools in (session._pool_classes_by_scheme, manager.pool_classes_by_scheme):
+                if (
+                    pools["http"].ConnectionCls is not GuardedHTTPConnection
+                    or pools["https"].ConnectionCls is not GuardedHTTPSConnection
+                ):
+                    raise AttributeError("Missing guarded connections")
+            self._prove_pools(session, {"http": HTTPPool, "https": HTTPSPool})
+            client.meta.events.register("before-send.s3", self.before_send, unique_id="asm-endpoint-policy")
+            client._asm_endpoint_guard = self
+        except (AttributeError, KeyError, TypeError):
+            raise S3ConfigError(
+                "EndpointProtectionUnavailable", "Storage endpoint protection is not available with this SDK version."
+            ) from None
+
+
+def _build_s3_client(session, role, **kwargs):
+    """Apply endpoint protection only to S3, leaving assume-role STS unchanged."""
+    from another_s3_manager.config import env_role_names
+
+    url = kwargs.get("endpoint_url")
+    name = role.get("name", "")
+    if not url or name in env_role_names():
+        return session.client("s3", **kwargs)
+    guard = _EndpointGuard(name, url)
+    kwargs["config"] = kwargs["config"].merge(Config(proxies=guard.proxies))
+    client = session.client("s3", **kwargs)
+    guard.install(client)
+    return client
+
+
 def _create_s3_client_from_role(role: Dict[str, Any]) -> AnyType:
     """Create S3 client from role configuration."""
     role_type = role.get("type")
@@ -445,7 +609,7 @@ def _create_s3_client_from_role(role: Dict[str, Any]) -> AnyType:
             client_kwargs["region_name"] = region.strip()
         if endpoint_url:
             client_kwargs["endpoint_url"] = endpoint_url
-        return _new_boto3_session().client("s3", **client_kwargs)
+        return _build_s3_client(_new_boto3_session(), role, **client_kwargs)
 
     elif role_type == "profile":
         profile_name = role.get("profile_name")
@@ -459,7 +623,7 @@ def _create_s3_client_from_role(role: Dict[str, Any]) -> AnyType:
         }
         if endpoint_url:
             client_kwargs["endpoint_url"] = endpoint_url
-        return session.client("s3", **client_kwargs)
+        return _build_s3_client(session, role, **client_kwargs)
 
     elif role_type == "assume_role":
         role_arn = role.get("role_arn")
@@ -708,7 +872,7 @@ def _create_s3_client_from_role(role: Dict[str, Any]) -> AnyType:
         # `create_client` lacks them, which broke streaming upload
         # (upload_fileobj_for_role) for every assume_role role. The refreshable
         # credentials live on `botocore_session._credentials` and are preserved.
-        return boto3.Session(botocore_session=botocore_session).client("s3", **client_kwargs)
+        return _build_s3_client(boto3.Session(botocore_session=botocore_session), role, **client_kwargs)
 
     elif role_type == "credentials":
         access_key_id = role.get("access_key_id")
@@ -737,7 +901,7 @@ def _create_s3_client_from_role(role: Dict[str, Any]) -> AnyType:
         if endpoint_url:
             client_kwargs["endpoint_url"] = endpoint_url
 
-        return _new_boto3_session().client("s3", **client_kwargs)
+        return _build_s3_client(_new_boto3_session(), role, **client_kwargs)
 
     elif role_type == "s3_compatible":
         access_key_id = role.get("access_key_id")
@@ -777,7 +941,7 @@ def _create_s3_client_from_role(role: Dict[str, Any]) -> AnyType:
         if region and region.strip():
             client_kwargs["region_name"] = region.strip()
 
-        return _new_boto3_session().client("s3", **client_kwargs)
+        return _build_s3_client(_new_boto3_session(), role, **client_kwargs)
 
     else:
         raise ValueError(f"Unknown role type: {role_type}")
@@ -860,6 +1024,9 @@ def get_s3_client(role_name: Optional[str] = None) -> AnyType:
             client = _create_s3_client_from_role(role)
             _register_delete_handlers(client)
             _register_encryption_handlers(client, encryption)
+        except S3EndpointNotAllowedError:
+            logger.warning("Storage endpoint refused: role=%s class=invalid", role.get("name"))
+            raise
         except Exception:
             logger.error(
                 f"Failed to create S3 client for role '{role_name or 'default'}'",
@@ -882,6 +1049,8 @@ def get_s3_client(role_name: Optional[str] = None) -> AnyType:
             client.list_buckets()
         except Exception as probe_error:
             typed = classify_boto_error(probe_error)
+            if isinstance(typed, S3EndpointNotAllowedError):
+                raise typed from None
             if isinstance(typed, S3AccessDeniedError):
                 allowed_buckets = role.get("allowed_buckets") or []
                 if isinstance(allowed_buckets, list) and allowed_buckets:
@@ -895,7 +1064,10 @@ def get_s3_client(role_name: Optional[str] = None) -> AnyType:
                             client.head_bucket(Bucket=str(bucket_name))
                             break  # success — fall through to cache
                         except Exception as head_error:
-                            head_failures.append((str(bucket_name), classify_boto_error(head_error)))
+                            failure = classify_boto_error(head_error)
+                            if isinstance(failure, S3EndpointNotAllowedError):
+                                raise failure from None
+                            head_failures.append((str(bucket_name), failure))
                     else:
                         # Loop exhausted without break — every allowed bucket failed.
                         # Surface the most-recent typed error with context about which
@@ -963,6 +1135,8 @@ def _execute_with_retry_inner(role_name: Optional[str], callback: Callable[[AnyT
     while attempts < 2:
         try:
             client = get_s3_client(role_name)
+        except S3EndpointNotAllowedError:
+            raise  # The guard already logged the policy decision.
         except Exception as client_error:
             # Check if this is an expired credentials error
             is_expired = _is_expired_credentials_error(client_error)
@@ -1000,6 +1174,8 @@ def _execute_with_retry_inner(role_name: Optional[str], callback: Callable[[AnyT
             # HTTPException should be propagated directly without retry
             raise
         except Exception as exc:  # noqa: BLE001 - propagate precise error later
+            if isinstance(typed_storage_error(exc), S3EndpointNotAllowedError):
+                raise  # A policy refusal needs neither credential refresh nor an SDK traceback.
             last_error = exc
             is_expired = _is_expired_credentials_error(exc)
 
@@ -2253,11 +2429,15 @@ def generate_presigned_url_for_role(
         params["ResponseContentType"] = utf8_content_type
 
     def do_presign(s3_client):
-        return s3_client.generate_presigned_url(
+        url = s3_client.generate_presigned_url(
             "get_object",
             Params=params,
             ExpiresIn=expires_in,
         )
+        guard = getattr(s3_client, "_asm_endpoint_guard", None)
+        if guard is not None:
+            guard.check_presigned(url)
+        return url
 
     from another_s3_manager.metrics import (
         presigned_url_ttl_seconds,
@@ -2711,17 +2891,22 @@ def move_object_for_role(
             raise
         reason = "S3_ACCESS_DENIED"
         denial_message = "Copied, source kept. Access denied by S3 before the source could be deleted."
-    except Exception:
+    except Exception as error:
         # Any other failure after a confirmed copy (5xx, network, credential refresh):
         # never hide that the destination now exists.
         if not copied:
             raise
-        logger.warning("move_object_for_role: failure after copy", exc_info=True)
-        reason = "SOURCE_DELETE_FAILED"
-        denial_message = (
-            "Copied, but removing the source failed before it was confirmed deleted"
-            " — check the source; it may still exist."
-        )
+        typed = typed_storage_error(error)
+        if isinstance(typed, S3EndpointNotAllowedError):
+            reason = typed.code
+            denial_message = f"Copied, source kept. {typed}"
+        else:
+            logger.warning("move_object_for_role: failure after copy", exc_info=True)
+            reason = "SOURCE_DELETE_FAILED"
+            denial_message = (
+                "Copied, but removing the source failed before it was confirmed deleted"
+                " — check the source; it may still exist."
+            )
     return {
         "ok": copied,
         "copied": copied,

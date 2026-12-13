@@ -18,6 +18,7 @@ from contextvars import ContextVar
 from typing import ClassVar
 from urllib.parse import urlsplit
 
+from botocore.exceptions import HTTPClientError
 from botocore.parsers import ResponseParserError
 
 from another_s3_manager import storage
@@ -89,6 +90,15 @@ class S3ConfigError(S3OperationError):
     default_http_status: ClassVar[int] = 400
 
 
+class S3EndpointNotAllowedError(S3OperationError):
+    """ASM refused the destination before S3 could receive the request."""
+
+    default_http_status: ClassVar[int] = 403
+
+    def __init__(self, message: str):
+        super().__init__("ENDPOINT_NOT_ALLOWED", message)
+
+
 class MoveError(S3OperationError):
     """Safe boundary error: no storage messages or untrusted identifiers."""
 
@@ -100,6 +110,7 @@ class MoveError(S3OperationError):
         key: str | None = None,
         *,
         objects: int | None = None,
+        endpoint_refusal: S3EndpointNotAllowedError | None = None,
     ):
         messages = {
             "BUSY": "A move or write is in progress in this folder.",
@@ -137,6 +148,8 @@ class MoveError(S3OperationError):
             "ExpiredToken": "Storage credentials expired and could not be refreshed.",
             "SlowDown": "Storage is throttling requests; try again later.",
             "STORAGE_ERROR": "The storage operation failed.",
+            # A matching code in an arbitrary provider response is not a trusted message.
+            "ENDPOINT_NOT_ALLOWED": str(endpoint_refusal) if endpoint_refusal else "The storage operation failed.",
         }
         if code not in messages and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.]{0,63}", code):
             code = "STORAGE_ERROR"
@@ -159,6 +172,8 @@ def safe_move_error(error: Exception, phase: str, key: str | None = None) -> Mov
     if isinstance(error, ValueError) and str(error) in {"INVALID_NAME", "INVALID_KEY", "KEY_TOO_LONG"}:
         return MoveError(str(error), 400, phase)
     classified = classify_boto_error(error)
+    if isinstance(classified, S3EndpointNotAllowedError):
+        return MoveError(classified.code, classified.http_status, phase, key, endpoint_refusal=classified)
     return MoveError(classified.code, classified.http_status, phase, key)
 
 
@@ -320,6 +335,15 @@ def _endpoint_origin(error: BaseException) -> str | None:
     return f"{parts.scheme}://{host}" + (f":{port}" if port else "")
 
 
+def typed_storage_error(error: BaseException) -> S3OperationError | None:
+    """Recover an existing ASM error, including one wrapped by botocore's HTTP session."""
+    if isinstance(error, S3OperationError):
+        return error
+    if isinstance(error, HTTPClientError) and isinstance(inner := error.kwargs.get("error"), S3OperationError):
+        return inner
+    return None
+
+
 def classify_boto_error(error: BaseException) -> S3OperationError:
     """Convert a boto / arbitrary exception into the right typed S3 error.
 
@@ -343,9 +367,8 @@ def classify_boto_error(error: BaseException) -> S3OperationError:
     role's ``endpoint_url`` may point anywhere), and other exceptions may carry anything.
     Those get a fixed message and only their class name is logged.
     """
-    # Already typed — pass through (idempotent).
-    if isinstance(error, S3OperationError):
-        return error
+    if (typed := typed_storage_error(error)) is not None:
+        return typed
 
     error_type = type(error).__name__
 

@@ -6,7 +6,7 @@ import { useBuckets } from "@/features/files/hooks/useBuckets";
 import { useMe } from "@/features/auth/hooks/useMe";
 import { EmptyState } from "@/components/EmptyState/EmptyState";
 import { QueryErrorState } from "@/components/QueryErrorState/QueryErrorState";
-import { ApiError, getErrorMessage } from "@/utils/apiError";
+import { ApiError, getErrorCode, getErrorMessage } from "@/utils/apiError";
 
 export function RolePage() {
   const params = useParams<{ roleId: string }>();
@@ -34,30 +34,20 @@ export function RolePage() {
 
   if (isLoading) return null;
 
-  // 403 from /api/buckets comes from TWO distinct sources — each needs its own
-  // copy. The previous version conflated both, so a user who simply wasn't
-  // granted the role saw a misleading "ask your admin to configure Allowed
-  // Buckets" hint that had nothing to do with the real cause.
-  //
-  //   A. ROLE-LEVEL DENY — `validate_role_access` rejected the user because
-  //      the role isn't in their `allowed_roles`. Backend message starts with
-  //      "Access denied: You don't have permission to use role 'X'".
-  //      Fix: admin must grant the role to the user; allowed_buckets is
-  //      irrelevant.
-  //
-  //   B. S3-CREDENTIALS-LEVEL DENY — the role's credentials cannot
-  //      `s3:ListAllMyBuckets` (R2, MinIO scoped tokens, AWS IAM with
-  //      bucket-scoped policies). Backend message is the longer
-  //      "Your credentials don't have permission to list all buckets...".
-  //      Fix: admin must populate `allowed_buckets` on the role.
-  //
-  // Discriminator: substring match against the backend message. This is
-  // pragmatic (rather than relying on a typed error code) because the
-  // route still emits both messages as plain strings — see
-  // src/another_s3_manager/main.py around the list_buckets handler.
   if (error instanceof ApiError && error.status === 403) {
     const isAdmin = me?.is_admin === true;
     const message = getErrorMessage(error);
+    if (getErrorCode(error) === "ENDPOINT_NOT_ALLOWED") {
+      return (
+        <EmptyState
+          tone="warning"
+          title="Storage endpoint blocked"
+          description={message}
+        />
+      );
+    }
+
+    // Legacy role and bucket denials still use plain text.
     const isRoleLevel =
       message.includes("don't have permission to use role") ||
       message.startsWith("Access denied:");
