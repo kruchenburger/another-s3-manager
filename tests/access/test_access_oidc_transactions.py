@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from threading import Barrier
 
+import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 from sqlalchemy import func, select
@@ -15,6 +16,7 @@ from another_s3_manager.models import OidcLoginTransaction
 
 
 @given(st.text(max_size=2200))
+@pytest.mark.sqlite_only
 def test_safe_return_property(value):
     result = safe_return_to(value)
     assert result == "/" or (
@@ -25,6 +27,7 @@ def test_safe_return_property(value):
     )
 
 
+@pytest.mark.sqlite_only
 def test_derived_key_cannot_issue_session():
     from jose import jwt
 
@@ -32,6 +35,7 @@ def test_derived_key_cannot_issue_session():
     assert access.decode_session_payload(token) is None
 
 
+@pytest.mark.sqlite_only
 def test_entropy_pkce_and_three_independent_cookie_limit(oidc, monkeypatch):
     import base64
     import hashlib

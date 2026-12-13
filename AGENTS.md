@@ -40,7 +40,7 @@ from the workspace root when shared tooling is required.
   Initial denial preserves manual grants, bumps epoch and does not renew freshness.
   Disabled callbacks and callbacks after console local recovery mutate nothing.
 - All config publishers and callback commits use lock order role_grants_lock →
-  config lock → BEGIN IMMEDIATE. No network/hash work under publication locks.
+  config lock → database writer lock. No external API or password hashing work under publication locks.
   An invalid config file is never applied, and every operation that reads config,
   including sign-in, is refused until it is fixed. Every web route and every `/mcp`
   request answers 503 with the reason; an MCP tool that reads it fails with
@@ -264,8 +264,14 @@ call it and translate its error.
 
 ## Database
 
-- SQLite is still the only runtime engine. The Alembic chain stays at
-  `c131a001`. Model DDL also targets PostgreSQL and MySQL. Keep bounded
+- SQLite remains the default. PostgreSQL 15+ (UTF8) and MySQL 8.4+ (InnoDB,
+  page size at least 16384) are opt-in. MariaDB is unsupported. Run one
+  instance per database. Config and the generated JWT secret stay in DATA_DIR.
+- `schema.ensure_schema()` upgrades SQLite through Alembic. Server startup
+  uses a dedicated NullPool connection and a 60-second migration lock.
+  It creates tables from the models only on a fresh database, checks the
+  catalog and stamps `c131a001`. Partial schemas require operator intervention.
+  Historical revisions are SQLite-only. Keep bounded
   strings, double-precision ban times, microsecond timestamps, and one
   dialect-specific unique index on active token names. The SQLite parity
   test compares the models with the revision chain. PR CI checks rollback
@@ -279,7 +285,14 @@ call it and translate its error.
   for role names and the OIDC issuer at startup and for file roles on reload.
 
 - SQLAlchemy 2.0 (sync) + Alembic for migrations
-- SQLite at `<DATA_DIR>/another_s3_manager.db`
+- Default SQLite path: `<DATA_DIR>/another_s3_manager.db`
+- `database.begin_write()` runs BEGIN IMMEDIATE on SQLite. Server writers lock
+  the single current `alembic_version` row with SELECT FOR UPDATE. The five-second
+  limit applies to database lock waits only, excluding pool and application locks.
+- Only `ASM_TEST_DATABASE_URL` enables server tests. Use an isolated, disposable
+  `asm_test_` database. The `db_engine` job clears its data between tests and
+  creates separate temporary databases for schema and lock checks.
+  Mark pure and SQLite-specific cases in those files with `sqlite_only`.
 - Tables: `users`, `user_roles` (junction), `bans` (FK → users with CASCADE), `api_tokens` (FK CASCADE → users; stores SHA-256 hash of plaintext token, `is_read_only`, `max_read_bytes`, `revoked_at`), `user_identities`, `oidc_login_transactions`
 - Users additionally store `auth_source`, `is_disabled`, `auth_generation`, `session_epoch`, nullable `sso_authz_valid_until` and nullable `mapping_mode_applied` (`sync`/`initial`). Applied-sync freshness and login-applied mode transitions are enforced by Access.
 - Generation storage stays nullable for N-1-shaped inserts. New users get a random generation; a legacy NULL is materialized atomically before a Principal is returned.
@@ -287,7 +300,7 @@ call it and translate its error.
 - Access uses `write_scope()` for dependent writes, including token creation, edits and revocation, grant pruning and the lazy admin seed (hash first, recheck emptiness under lock). `touch_last_used` remains a single conditional update. The login window lock covers only in-memory changes. `ban_user` checks the current account and admin exemption under the writer lock. It and `unban_user` remove expired rows. `load_bans` and `check_ban` only read active bans. Bulk `save_bans` is for legacy import and compatibility.
 - Migration `c131a001` follows `35173f08b83b`. Downgrade is test/dev-only and loses the new security fields, identities and ledger. A previous image cannot start on this revision; production recovery is a forward fix or restoring a consistent pre-release backup, losing later changes.
 - Module: `database.py` (engine + `session_scope()`), `models.py` (ORM)
-- Auto-migration from `users.json` / `bans.json` on first startup (legacy files renamed to `*.migrated.bak`)
+- SQLite alone imports `users.json` / `bans.json` on first startup (legacy files renamed to `*.migrated.bak`). Server engines warn and leave the files untouched.
 - WAL journal mode + `busy_timeout=5000` set on every connection (readers no longer block on writers — matters with the ~40 concurrent boto3 worker threads); escape hatch `SQLITE_JOURNAL_MODE=delete` for network-mounted `DATA_DIR`. Backing up the DB file requires either `sqlite3 .backup` / the online backup API, or stopping the app first — copying `another_s3_manager.db` alone while the app is running can produce a torn snapshot (the `-wal` file holds uncommitted-to-main-file pages). No such backup tooling exists in this repo yet.
 
 ## Migration commands
@@ -513,7 +526,7 @@ a release's docs, run the Docs workflow manually with its tag.
 | `AWS_REGION`                      | No       | from env                                | Default AWS region                                                                                                                                                                                      |
 | `S3_FILE_MANAGER_CONFIG`          | No       | `./data/config.json`                    | Path to config file (under DATA_DIR by convention)                                                                                                                                                      |
 | `DATA_DIR`                        | No       | `./data` (native), `/app/data` (Docker) | Data dir (SQLite DB + runtime data)                                                                                                                                                                     |
-| `DATABASE_URL`                    | No       | unset                                   | Database to use. Unset or empty uses SQLite at `<DATA_DIR>/another_s3_manager.db`. This build still refuses PostgreSQL and MySQL URLs at startup.                                                       |
+| `DATABASE_URL`                    | No       | unset                                   | SQLite file, PostgreSQL 15+ or MySQL 8.4+ URL. Unset or empty uses SQLite at `<DATA_DIR>/another_s3_manager.db`. An invalid URL stops startup.                                                          |
 | `DATABASE_URL_FILE`               | No       | unset                                   | Path of a file holding the URL (Docker/Kubernetes secret). Wins over `DATABASE_URL`. Trailing newline removed. An empty or unreadable file stops startup.                                               |
 | `SQLITE_JOURNAL_MODE`             | No       | `wal`                                   | SQLite journal mode (`wal`/`delete`). WAL removes reader/writer blocking but needs real POSIX locking + mmap; set `delete` if `DATA_DIR` is on NFS/SMB or a Docker Desktop bind mount on Windows/macOS  |
 | `COOKIE_SECURE`                   | No       | `true`                                  | `Secure` flag on auth cookie. MUST be `false` on local HTTP, else browser drops the cookie                                                                                                              |

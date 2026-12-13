@@ -299,24 +299,28 @@ def test_startup_migration_is_idempotent_and_skips_users_with_explicit_default(a
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.sqlite_only
 def test_compute_default_role_returns_explicit_when_still_allowed():
     from another_s3_manager.users import compute_default_role
 
     assert compute_default_role("RoleB", ["RoleA", "RoleB", "RoleC"]) == "RoleB"
 
 
+@pytest.mark.sqlite_only
 def test_compute_default_role_falls_back_to_first_when_explicit_invalid():
     from another_s3_manager.users import compute_default_role
 
     assert compute_default_role("RoleZ", ["RoleA", "RoleB"]) == "RoleA"
 
 
+@pytest.mark.sqlite_only
 def test_compute_default_role_falls_back_to_first_when_no_explicit():
     from another_s3_manager.users import compute_default_role
 
     assert compute_default_role(None, ["RoleA", "RoleB"]) == "RoleA"
 
 
+@pytest.mark.sqlite_only
 def test_compute_default_role_returns_none_when_no_allowed_roles():
     from another_s3_manager.users import compute_default_role
 
@@ -324,6 +328,7 @@ def test_compute_default_role_returns_none_when_no_allowed_roles():
     assert compute_default_role(None, []) is None
 
 
+@pytest.mark.sqlite_only
 def test_validate_default_role_choice_accepts_none_and_in_set():
     from another_s3_manager.users import validate_default_role_choice
 
@@ -332,6 +337,7 @@ def test_validate_default_role_choice_accepts_none_and_in_set():
     validate_default_role_choice("RoleA", ["RoleA", "RoleB"])
 
 
+@pytest.mark.sqlite_only
 def test_validate_default_role_choice_rejects_role_not_in_set():
     import pytest
 
@@ -445,6 +451,7 @@ def test_grant_order_on_migrated_sqlite(app_client, tmp_path, monkeypatch, inser
     assert next(row for row in rows if row["username"] == "member")["allowed_roles"] == expected
 
 
+@pytest.mark.sqlite_only
 def test_grant_order_is_independent_of_database_iteration():
     from another_s3_manager import users
 

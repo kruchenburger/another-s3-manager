@@ -95,13 +95,15 @@ def startup_roles() -> list[dict]:
     from another_s3_manager.config import StoredNameInvalid, load_config
 
     database.get_engine()
+    # OIDC_ISSUER comes from the environment only. Check it before loading
+    # config.json so invalid file content cannot hide the stored-name limit.
+    if problem := stored_name_problem(os.environ.get("OIDC_ISSUER", "")):
+        raise StoredNameInvalid(f"OIDC_ISSUER {problem}")
     roles = load_config(force_reload=True).get("roles", [])
     for role in roles:
         name = role.get("name")
         if isinstance(name, str) and (problem := stored_name_problem(name)):
             raise StoredNameInvalid(f"Role name {problem}")
-    if problem := stored_name_problem(os.environ.get("OIDC_ISSUER", "")):
-        raise StoredNameInvalid(f"OIDC_ISSUER {problem}")
     return roles
 
 

@@ -1,0 +1,112 @@
+"""Drive the real startup adapter without starting a web server."""
+
+import logging
+
+import pytest
+
+from another_s3_manager import constants, database, users
+
+
+@pytest.fixture
+def startup(app_client, monkeypatch, tmp_path):
+    from another_s3_manager import main
+
+    if database.get_engine().dialect.name == "sqlite":
+        # The autouse SQLite database has tables from metadata but no revision.
+        database.reset_engine_for_tests()
+        monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'startup.db'}")
+    return main
+
+
+def test_startup_order_and_lazy_admin(startup, app_client, monkeypatch):
+    from another_s3_manager import migration
+
+    calls = []
+
+    def observe(module, name):
+        original = getattr(module, name)
+
+        def run():
+            calls.append(name)
+            return original()
+
+        monkeypatch.setattr(module, name, run)
+
+    observe(startup, "_run_alembic_upgrade")
+    observe(migration, "migrate_json_if_needed")
+    observe(startup, "_report_dangling_role_grants")
+    observe(startup, "_migrate_legacy_default_role")
+    observe(startup, "sync_admin_password_from_env")
+    startup.run_startup_tasks()
+    assert calls == [
+        "_run_alembic_upgrade",
+        "migrate_json_if_needed",
+        "_report_dangling_role_grants",
+        "_migrate_legacy_default_role",
+        "sync_admin_password_from_env",
+    ]
+    assert users.get_user_by_username("admin") is None
+    response = app_client.post("/api/login", data={"username": "admin", "password": "admin123"})
+    assert response.status_code == 200
+    assert users.get_user_by_username("admin")["is_admin"]
+    assert users.count_users() == 1
+
+
+def test_server_skips_legacy_json(server_schema, startup, caplog, monkeypatch):
+    from another_s3_manager import migration
+
+    paths = [constants.get_users_file(), constants.get_bans_file()]
+    for path in paths:
+        path.write_text("invalid JSON must not be read")
+    monkeypatch.setattr(migration.logger, "handlers", [caplog.handler])
+    monkeypatch.setattr(migration.logger, "propagate", False)
+    monkeypatch.setattr(migration.logger, "disabled", False)
+    startup.run_startup_tasks()
+    assert [r.message for r in caplog.records if r.name == migration.logger.name and r.levelno == logging.WARNING] == [
+        "users.json / bans.json found, but they are imported only into SQLite. "
+        "Start ASM once without DATABASE_URL to import them, then run: asm db copy"
+    ]
+    assert users.count_users() == 0
+    assert all(p.read_text() == "invalid JSON must not be read" for p in paths)
+
+
+@pytest.mark.parametrize("kind", ["file", "env", "issuer", "issuer-invalid-config"])
+def test_stored_name_limits(startup, monkeypatch, kind, caplog):
+    import json
+    import os
+    from pathlib import Path
+
+    name = "x" * 300
+    what = "Role name"
+    if kind.startswith("issuer"):
+        what = "OIDC_ISSUER"
+        name = "https://op.example/" + name
+        monkeypatch.setenv("OIDC_ISSUER", name)
+        monkeypatch.setenv("OIDC_CLIENT_ID", "asm")
+        monkeypatch.setenv("PUBLIC_URL", "https://asm.example")
+        if kind == "issuer":
+            # HTTPS OIDC needs secure cookies; otherwise config loading fails first.
+            monkeypatch.setenv("COOKIE_SECURE", "true")
+        else:
+            # The env-only issuer check must not depend on a loadable config.json.
+            monkeypatch.setenv("COOKIE_SECURE", "false")
+            Path(os.environ["S3_FILE_MANAGER_CONFIG"]).write_text("invalid JSON")
+    elif kind == "env":
+        monkeypatch.setenv("S3_1_NAME", name)
+        monkeypatch.setenv("S3_1_USE_IAM", "true")
+    else:
+        Path(os.environ["S3_FILE_MANAGER_CONFIG"]).write_text(
+            json.dumps({"roles": [{"name": name, "type": "default"}]})
+        )
+    if database.get_engine().dialect.name == "sqlite":
+        startup.run_startup_tasks()
+        return
+    monkeypatch.setattr(startup.logger, "handlers", [caplog.handler])
+    monkeypatch.setattr(startup.logger, "propagate", False)
+    monkeypatch.setattr(startup.logger, "disabled", False)
+    with pytest.raises(SystemExit) as caught:
+        startup.run_startup_tasks()
+    assert caught.value.code == 1
+    assert [r.message for r in caplog.records if r.levelno == logging.CRITICAL] == [
+        f"{what} '{name[:40]}…' is {len(name)} characters; on PostgreSQL and MySQL the limit is 255."
+    ]

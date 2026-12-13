@@ -74,7 +74,10 @@ known-first-party = ["another_s3_manager"]
 testpaths = ["tests"]
 asyncio_mode = "auto"
 addopts = "--tb=short"
-markers = ["db_engine: connection checks for the PostgreSQL and MySQL jobs"]
+markers = [
+    "db_engine: connection, schema, locking and persistence checks for PostgreSQL and MySQL",
+    "sqlite_only: SQLite-specific or database-independent checks excluded from the server jobs",
+]
 
 [tool.coverage.run]
 source = ["another_s3_manager"]

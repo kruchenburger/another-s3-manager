@@ -20,6 +20,7 @@ def alice_user():
         return user.id
 
 
+@pytest.mark.sqlite_only
 def test_generate_token_returns_prefixed_plaintext_and_sha256_hash():
     plaintext, digest = svc.generate_token()
     assert plaintext.startswith("as3m_")
@@ -29,6 +30,7 @@ def test_generate_token_returns_prefixed_plaintext_and_sha256_hash():
     assert len(digest) == 64  # SHA-256 hex
 
 
+@pytest.mark.sqlite_only
 def test_generate_token_produces_unique_values():
     a, _ = svc.generate_token()
     b, _ = svc.generate_token()

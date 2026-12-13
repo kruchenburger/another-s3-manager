@@ -109,6 +109,20 @@ def test_admin_check_precedes_target_lookup_and_actor_lookup_precedes_update(act
     assert (actor.value.code, str(actor.value)) == ("user_not_found", "User not found")
 
 
+def test_rename_after_multiple_revoked_namesakes(actors):
+    owner, _ = actors
+    for _ in range(3):
+        token, _ = issue(owner)
+        access.revoke_account_token(owner, token.id)
+    active, _ = issue(owner, "other")
+    access.update_account_token(owner, active.id, name="agent")
+    rows, _, _ = access.list_account_tokens(owner)
+    assert [(row.id, row.name) for row in rows] == [(active.id, "agent")]
+    with pytest.raises(access.TokenError) as duplicate:
+        issue(owner)
+    assert duplicate.value.code == "name_conflict"
+
+
 def test_limit_precedes_name_conflict_and_revoke_releases_name_and_slot(actors):
     owner, admin = actors
     first, _ = issue(owner)
@@ -182,6 +196,7 @@ def test_admin_update_reads_owner_after_commit(actors, monkeypatch):
 @pytest.mark.parametrize(
     ("code", "text", "status"), [("token_not_found", "out of range", 404), ("no_fields", "gone", 400)]
 )
+@pytest.mark.sqlite_only
 def test_web_token_status_uses_code_even_if_message_changes(code, text, status):
     from another_s3_manager.auth import map_web_token_error
 

@@ -53,6 +53,7 @@ def main_log(caplog, monkeypatch):
 @pytest.mark.parametrize(
     "stored,names,expected", [(["B", "gone", "A"], {"A", "B"}, ["B", "A"]), (["A"], set(), []), ([], {"A"}, [])]
 )
+@pytest.mark.sqlite_only
 def test_effective_roles(stored, names, expected):
     assert users.effective_allowed_roles(stored, names) == expected
 
@@ -147,6 +148,7 @@ def test_prune_counts_and_resets_only_named_roles(app_client):
     assert users.count_grants_by_role() == {"B": 1}
 
 
+@pytest.mark.sqlite_only
 def test_empty_prune_does_not_open_transaction(monkeypatch):
     monkeypatch.setattr("another_s3_manager.access.users.session_scope", lambda: pytest.fail("No transaction"))
     assert users.prune_role_grants(set()) == {}
@@ -327,6 +329,7 @@ def test_report_silent_without_dangling_roles(app_client, main_log):
     assert not main_log.records
 
 
+@pytest.mark.sqlite_only
 def test_report_failure_is_nonfatal(app_client, monkeypatch, main_log):
     from another_s3_manager import main
 

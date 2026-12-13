@@ -8,6 +8,7 @@ from another_s3_manager.access import users
 from another_s3_manager.access.oidc.identities import normalized_username
 
 
+@pytest.mark.sqlite_only
 def test_normalization_bounds():
     assert normalized_username("  ＡＤＭＩＮ  ") == "admin"
     assert len(normalized_username("x" * 100)) == 64
