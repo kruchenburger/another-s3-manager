@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-13
+
+### Added
+
+- **PostgreSQL and MySQL (ASM-87).** Users, grants, bans, tokens and SSO
+  identities can live in PostgreSQL 15+ or MySQL 8.4+ instead of the default
+  SQLite: set `DATABASE_URL` (or `DATABASE_URL_FILE`, which wins). MariaDB is
+  refused. On an empty database ASM creates and verifies the schema under a
+  migration lock; writers are serialized across connections. One image ships
+  both drivers. SQLite stays the default and is unchanged, so rolling back to
+  1.4.2 on SQLite keeps working. See [database setup](https://kruchenburger.github.io/another-s3-manager/database/).
+- **`asm` console command.** `asm db status` shows the target, schema revision
+  and row counts without writing; `asm db migrate` creates or upgrades the
+  schema; `asm db copy` moves a stopped SQLite database to PostgreSQL or MySQL
+  in one verified transaction (`--replace` to overwrite, `--yes` without a TTY)
+  and refuses if the source changes during the copy.
+- `ASM_DB_MIGRATE_ON_START=false` makes startup only check the schema and stop
+  with the command to run.
+- Compose overlays `docker/docker-compose.postgres.yml` and
+  `docker/docker-compose.mysql.yml`, and a [storage endpoint policy](https://kruchenburger.github.io/another-s3-manager/endpoint-policy/)
+  page.
+
 ### Changed
 
 - New usernames and new role names saved through the web API can contain up to
@@ -1227,7 +1249,8 @@ in _s3_clients_cache` before indexing into it — two separate,
 - CSRF protection
 - Login attempt rate limiting
 
-[Unreleased]: https://github.com/kruchenburger/another-s3-manager/compare/v1.4.2...HEAD
+[Unreleased]: https://github.com/kruchenburger/another-s3-manager/compare/v1.5.0...HEAD
+[1.5.0]: https://github.com/kruchenburger/another-s3-manager/compare/v1.4.2...v1.5.0
 [1.4.2]: https://github.com/kruchenburger/another-s3-manager/compare/v1.4.1...v1.4.2
 [1.4.1]: https://github.com/kruchenburger/another-s3-manager/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/kruchenburger/another-s3-manager/compare/v1.3.3...v1.4.0
