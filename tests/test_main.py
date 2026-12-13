@@ -1605,6 +1605,62 @@ def test_delete_file_disabled(app_client, mocker):
     assert response.status_code == status.HTTP_403_FORBIDDEN
 
 
+@pytest.mark.parametrize(
+    ("setting", "with_file_roles", "warns"),
+    [
+        (None, True, True),
+        ("", True, True),
+        ("none", True, False),
+        ("http://minio:9000", True, False),
+        (None, False, False),
+    ],
+)
+def test_startup_endpoint_inventory(monkeypatch, mocker, setting, with_file_roles, warns):
+    from another_s3_manager import config, main
+
+    if setting is not None:
+        monkeypatch.setenv("ASM_ALLOWED_STORAGE_ORIGINS", setting)
+    roles = [{"name": "aws", "type": "default"}]
+    if with_file_roles:
+        roles.extend(
+            [
+                {"name": "local", "type": "default", "endpoint_url": "http://minio:9000"},
+                {"name": "cdn", "type": "default", "endpoint_url": "https://Objects.Example.Org.:443/private-path"},
+                {"name": "legacy", "type": "default", "endpoint_url": "http://user:private-value@store"},
+            ]
+        )
+    config.save_config({"roles": roles})
+    monkeypatch.setenv("S3_1_NAME", "environment")
+    monkeypatch.setenv("S3_1_ENDPOINT", "env-store:9000")
+    monkeypatch.setenv("S3_1_ACCESS_KEY_ID", "id")
+    monkeypatch.setenv("S3_1_SECRET_ACCESS_KEY", "fixture")
+    mocker.patch.object(main, "_run_alembic_upgrade")
+    warning = mocker.spy(main.logger, "warning")
+    main.run_startup_tasks()
+    messages = [call.args[0] % call.args[1:] for call in warning.call_args_list]
+    inventory = [line for line in messages if line.startswith("Storage endpoint policy:")]
+    assert len(inventory) == int(warns)
+    if warns:
+        line = inventory[0]
+        assert "compatible mode" in line and "http://minio:9000, https://objects.example.org" in line
+        assert "ASM_ALLOWED_STORAGE_ORIGINS" in line and "=" not in line
+        assert "env-store" not in line and "private-path" not in line and "private-value" not in line
+
+
+@pytest.mark.parametrize("value", ["not-an-origin", "http://169.254.169.254"])
+def test_startup_refuses_invalid_storage_origins(monkeypatch, mocker, value):
+    from another_s3_manager import main
+
+    monkeypatch.setenv("ASM_ALLOWED_STORAGE_ORIGINS", value)
+    upgrade = mocker.patch.object(main, "_run_alembic_upgrade")
+    critical = mocker.spy(main.logger, "critical")
+    with pytest.raises(SystemExit) as caught:
+        main.run_startup_tasks()
+    assert caught.value.code == 1
+    upgrade.assert_not_called()
+    assert "ASM_ALLOWED_STORAGE_ORIGINS" in str(critical.call_args)
+
+
 def test_startup_runs_migrations_and_json_import(monkeypatch, tmp_path):
     """At startup, app runs alembic upgrade head and migrates JSON if needed."""
     monkeypatch.setenv("DATA_DIR", str(tmp_path))

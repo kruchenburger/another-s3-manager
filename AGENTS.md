@@ -505,6 +505,7 @@ a release's docs, run the Docs workflow manually with its tag.
 | `METRICS_PASSWORD`                | No       | —                                       | Optional basic-auth password for `/metrics` (username `metrics`). If unset, endpoint is open                                                                                                            |
 | `S3MANAGER_COMPAT`                | No       | `auto`                                  | `auto` reads cloudlena/s3manager variables as read-only roles when an s3manager-specific one is set; `off` ignores them. Any other value stops startup                                                  |
 | `BASE_PATH`                       | No       | unset (root)                            | Serve under this path prefix, stripped or not by the proxy (`/teamx`). s3manager `ROOT_URL` is an alias while compat is active; both set and different, or an invalid value, stops startup              |
+| `ASM_ALLOWED_STORAGE_ORIGINS`     | No       | unset                                   | Unset or empty keeps compatible mode. For strict saves, list trusted private and loopback origins (`http(s)://host[:port]`, comma-separated) or `none`. Link-local and metadata addresses stay blocked. |
 | `ASM_SSE_KEY_<ROLE>`              | No       | —                                       | SSE-C key (exactly 32 bytes) of the config.json role whose upper-cased name, other characters as `_`, is `<ROLE>`. Never stored or logged; renaming the role changes the variable                       |
 
 ## Features
