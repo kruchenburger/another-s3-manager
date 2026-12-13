@@ -70,6 +70,31 @@ def test_server_skips_legacy_json(server_schema, startup, caplog, monkeypatch):
     assert all(p.read_text() == "invalid JSON must not be read" for p in paths)
 
 
+@pytest.mark.parametrize("case", ["created", "absent", "explicit"])
+def test_new_server_sqlite_warning(disposable_database, startup, caplog, monkeypatch, case):
+    from another_s3_manager import cli, schema
+
+    path = constants.peek_db_path()
+    if case != "absent":
+        path.write_bytes(b"untouched")
+    monkeypatch.setattr(schema.logger, "handlers", [caplog.handler])
+    monkeypatch.setattr(schema.logger, "propagate", False)
+    monkeypatch.setattr(schema.logger, "disabled", False)
+    if case == "explicit":
+        assert cli.main(["db", "migrate"]) == 0
+    else:
+        startup.run_startup_tasks()
+    startup.run_startup_tasks()
+    expected = (
+        f"DATABASE_URL selects {disposable_database.name}; the SQLite database at {path} is not used. "
+        "To move its users, tokens and bans into the new database, stop ASM and run: asm db copy --replace"
+    )
+    warnings = [r.message for r in caplog.records if r.name == schema.logger.name and r.levelno == logging.WARNING]
+    assert warnings == ([expected] if case == "created" else [])
+    if case != "absent":
+        assert path.read_bytes() == b"untouched"
+
+
 @pytest.mark.parametrize("kind", ["file", "env", "issuer", "issuer-invalid-config"])
 def test_stored_name_limits(startup, monkeypatch, kind, caplog):
     import json

@@ -224,7 +224,8 @@ call it and translate its error.
   package root (`from another_s3_manager import storage`); Storage imports no adapter,
   config, Access, S3 client or framework. Accounts follows the same two contracts
   (`accounts-package-pure`, `accounts-api-only`); Access never imports it directly (only
-  through config's overlay). Nine contracts in all: `adapters-independent`, `access-no-adapters`,
+  through config's overlay). Only `cli` imports `database_copy` (`database-copy-cli-only`).
+  Other contracts include `adapters-independent`, `access-no-adapters`,
   `access-api-only`, `storage-no-adapters`, `adapters-use-storage-service`, `storage-package-pure`,
   `storage-api-only`, `accounts-package-pure`, `accounts-api-only`.
 - Config update has one entry point, `config.prepare_config_update(new, old)`: it validates a
@@ -320,12 +321,19 @@ asm db migrate
 asm db copy [--from <sqlite path>] [--to <URL>] [--replace] [--yes]
 ```
 
-Stop ASM before copying SQLite to PostgreSQL or MySQL. The default source
-is `<DATA_DIR>/another_s3_manager.db`. The target comes from `DATABASE_URL_FILE`
-or `DATABASE_URL`. `--replace` deletes existing target data and `--yes` skips
-confirmation. There is no reverse copy. See [database setup](docs/database.md)
-for the `docker/docker-compose.postgres.yml` and `docker/docker-compose.mysql.yml`
-overlays, secret files and recovery steps.
+Stop ASM before running `asm db copy`. It copies users, grants, bans, tokens,
+SSO identities and unexpired login-ledger rows from SQLite at
+`<DATA_DIR>/another_s3_manager.db` to PostgreSQL or MySQL. The target defaults
+to `DATABASE_URL_FILE` or `DATABASE_URL`. Prefer the file to keep credentials
+out of shell history. The source must be at this version's revision.
+Confirm the destination and counts interactively or pass `--yes` (required
+without a TTY). A nonempty target requires `--replace`, which deletes the
+six data tables' rows in the same transaction as the verified copy. Schema
+creation is separate, so a failed copy can leave an empty schema.
+Start ASM with the target database selected. Keep the JWT secret, `DATA_DIR`,
+`COOKIE_SECURE` and base path unchanged to retain existing sessions and tokens.
+See [database setup](docs/database.md) for the `docker/docker-compose.postgres.yml`
+and `docker/docker-compose.mysql.yml` overlays, secret files and recovery steps.
 
 SQLite development commands:
 
