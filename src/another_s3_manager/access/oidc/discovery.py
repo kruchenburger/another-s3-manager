@@ -1,7 +1,6 @@
 """Bounded OIDC outbound transport and immutable discovery/key snapshots."""
 
 import asyncio
-import ipaddress
 import json
 import logging
 import socket
@@ -17,6 +16,8 @@ from urllib.parse import urlsplit
 import httpcore
 import httpx
 from httpcore._backends.sync import SyncStream
+
+from another_s3_manager.net import normalized_ip
 
 from .settings import InsecureOrigin, outbound_origin
 
@@ -71,11 +72,6 @@ def _is_invalid_client(data):
     except (ValueError, RecursionError):
         return False
     return isinstance(body, dict) and body.get("error") == "invalid_client"
-
-
-def normalized_ip(value):
-    address = ipaddress.ip_address(value.split("%", 1)[0])
-    return address.ipv4_mapped if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped else address
 
 
 def resolve_destination(url, settings):
