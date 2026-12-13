@@ -60,6 +60,11 @@ DB_ENGINE_REQUIRED = {
     "tests/test_cli_db_copy.py::test_target_changed",
     "tests/test_cli_db_copy.py::test_batches",
     "tests/test_cli_db_copy.py::test_write_diagnostic",
+    "tests/test_cli_db_copy.py::test_journal_snapshot[wal]",
+    "tests/test_cli_db_copy.py::test_journal_snapshot[delete]",
+    "tests/test_cli_db_copy.py::test_source_commit_before_target_commit",
+    "tests/test_cli_db_copy.py::test_copy_leaves_data_directory[cold-wal]",
+    "tests/test_cli_db_copy.py::test_copy_leaves_data_directory[delete]",
     "tests/test_cli_db.py::test_database_commands",
     "tests/test_cli_db.py::test_server_rejects_sqlite_history",
     *{

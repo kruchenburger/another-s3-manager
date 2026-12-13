@@ -405,9 +405,57 @@ def server_reader(url: URL):
         yield cursor, version
 
 
+class SQLiteSnapshot:
+    """One read transaction on a SQLite file that can tell whether anyone committed after it began."""
+
+    def __init__(self, path: Path, connection: sqlite3.Connection, before: os.stat_result, cold_wal: bool, track: bool):
+        self.path = path
+        self.cold_wal = cold_wal
+        self.cursor = connection.cursor()
+        self._connection = connection
+        self._before = before
+        # PRAGMA data_version starts the read transaction, so the value belongs to this snapshot.
+        # It changes only for commits made by other connections. An immutable file has no version.
+        self._version = self._data_version() if track and not cold_wal else None
+
+    def _data_version(self) -> int:
+        return self._connection.execute("PRAGMA data_version").fetchone()[0]
+
+    def file_changed(self) -> bool:
+        """Whether a cold WAL file was opened for writing or rewritten since the snapshot."""
+        try:
+            after = self.path.stat()
+        except OSError:
+            return True
+        return (
+            Path(f"{self.path}-wal").exists()
+            or self._before.st_ino != after.st_ino
+            or self._before.st_mtime_ns != after.st_mtime_ns
+            or self._before.st_size != after.st_size
+        )
+
+    def changed(self) -> bool:
+        """End the snapshot and report whether the database changed since it began.
+
+        Call it only after the last read: for a hot WAL or a DELETE journal the read transaction ends here.
+        """
+        if self.cold_wal:
+            return self.file_changed()
+        if self._version is None:
+            raise RuntimeError("Snapshot opened without commit tracking")
+        try:
+            self._connection.commit()
+            return self._data_version() != self._version
+        except sqlite3.Error:
+            return True
+
+
 @contextmanager
-def sqlite_reader(path: Path, *, for_copy: bool = False):
-    """Read one snapshot, including committed frames of an active WAL."""
+def sqlite_snapshot(path: Path, *, track: bool = False) -> Generator[SQLiteSnapshot | None, None, None]:
+    """Open one read-only snapshot, including committed frames of an active WAL. Yield None if no file.
+
+    With track, the snapshot can report commits made after it began (see SQLiteSnapshot.changed).
+    """
     path = path.resolve()
     try:
         before = path.stat()
@@ -415,31 +463,33 @@ def sqlite_reader(path: Path, *, for_copy: bool = False):
         yield None
         return
     uri = path.as_uri() + "?mode=ro"
-    wal = Path(f"{path}-wal")
     cold_wal = False
-    if wal.exists():
+    if Path(f"{path}-wal").exists():
         if not Path(f"{path}-shm").exists():
             raise DatabaseError(
                 f"Cannot open {path} read-only (missing WAL index). Stop ASM and check file permissions."
             )
-    elif not for_copy:
+    else:
         # Even mode=ro creates -wal and -shm on a cleanly closed WAL database.
-        # Only use the main file alone for that case, and reject a concurrent change.
+        # Only use the main file alone for that case; callers reject a concurrent change.
         with path.open("rb") as stream:
             cold_wal = stream.read(20)[18:20] == b"\x02\x02"
         if cold_wal:
             uri += "&immutable=1"
     with closing(sqlite3.connect(uri, uri=True)) as connection:
         connection.execute("BEGIN")
-        yield connection.cursor()
-    if cold_wal:
-        after = path.stat()
-        if (
-            wal.exists()
-            or before.st_ino != after.st_ino
-            or before.st_mtime_ns != after.st_mtime_ns
-            or before.st_size != after.st_size
-        ):
+        yield SQLiteSnapshot(path, connection, before, cold_wal, track)
+
+
+@contextmanager
+def sqlite_reader(path: Path):
+    """Read one snapshot for inspection. Reject a cold WAL file that changed meanwhile."""
+    with sqlite_snapshot(path) as snapshot:
+        if snapshot is None:
+            yield None
+            return
+        yield snapshot.cursor
+        if snapshot.cold_wal and snapshot.file_changed():
             raise DatabaseError("The SQLite database changed during inspection. Run asm db status again.")
 
 

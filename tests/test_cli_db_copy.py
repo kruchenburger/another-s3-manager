@@ -149,7 +149,8 @@ def test_prompt_and_read_only_snapshot(source, capsys, monkeypatch, mode):
     connect = sqlite3.connect
 
     def trace(filename, **kwargs):
-        assert filename == source.as_uri() + "?mode=ro"
+        # A cleanly closed WAL file is read alone, so no -wal/-shm is created.
+        assert filename == source.as_uri() + "?mode=ro" + ("&immutable=1" if mode == "wal" else "")
         assert kwargs["uri"]
         db = connect(filename, **kwargs)
         db.set_trace_callback(statements.append)
@@ -172,7 +173,9 @@ def test_prompt_and_read_only_snapshot(source, capsys, monkeypatch, mode):
         "into postgresql at db:5432/asm? [y/N] "
     ]
     assert statements[0] == "BEGIN" and statements.count("BEGIN") == 1
-    assert not any("PRAGMA" in sql.upper() for sql in statements)
+    # Only the read-only change marker; no PRAGMA that could switch the journal or write.
+    pragmas = [sql for sql in statements if "PRAGMA" in sql.upper()]
+    assert pragmas == ([] if mode == "wal" else ["PRAGMA data_version"])
     assert source.read_bytes() == before
 
 
@@ -209,7 +212,7 @@ def test_verify_rejects_missing_extra_and_changed_rows(source):
     cutoff = datetime(2026, 1, 1, tzinfo=UTC)
     # Exercise the comparison separately from server setup using a second local fixture.
     engine = database.get_engine()
-    with database.sqlite_reader(source, for_copy=True) as cursor, Session(engine) as session:
+    with database.sqlite_reader(source) as cursor, Session(engine) as session:
         assert database_copy._preflight(cursor, cutoff)["oidc_login_transactions"] == 0
         with pytest.raises(database_copy.CopyError, match=r"users \(row 1, column id\)"):
             database_copy._verify(session, cursor, cutoff)
@@ -236,18 +239,159 @@ def test_journal_snapshot(disposable_database, source, capsys, monkeypatch, mode
             assert before == original
 
         def confirm(question):
-            if mode == "wal":
-                writer.execute("UPDATE users SET username='later' WHERE id=1")
-                writer.commit()
+            # A running ASM: WAL lets it commit after the snapshot; DELETE blocks it until the copy ends.
+            writer.execute("UPDATE users SET username='later' WHERE id=1")
+            writer.commit()
+            return "y"
+
+        def blocked(question):
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                confirm(question)
+            writer.rollback()
             return "y"
 
         monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
-        monkeypatch.setattr("builtins.input", confirm)
-        run(capsys, "--from", str(source))
-        assert source.read_bytes() == before
+        monkeypatch.setattr("builtins.input", confirm if mode == "wal" else blocked)
+        writer.execute("PRAGMA busy_timeout=0")
+        if mode == "wal":
+            assert run(capsys, "--from", str(source), code=1) == (
+                f"{database_copy._SOURCE_CHANGED}\nThe newly created target schema remains empty."
+            )
+        else:
+            run(capsys, "--from", str(source))
+            assert source.read_bytes() == before
         assert writer.execute("PRAGMA journal_mode").fetchone() == (mode,)
     with disposable_database.connect() as conn:
-        assert conn.scalar(select(User.username)) == "member1"
+        assert conn.scalars(select(User.username)).all() == ([] if mode == "wal" else ["member1"])
+
+
+def directory_state(directory):
+    return {
+        p.name: (p.stat().st_size, p.stat().st_mtime_ns, p.read_bytes()) if p.is_file() else None
+        for p in directory.iterdir()
+    }
+
+
+def cold_wal(source):
+    with closing(sqlite3.connect(source)) as db:
+        assert db.execute("PRAGMA journal_mode=wal").fetchone() == ("wal",)
+    assert not source.with_name(source.name + "-wal").exists()
+    assert source.read_bytes()[18:20] == b"\x02\x02"
+
+
+@pytest.mark.sqlite_only
+@pytest.mark.parametrize("mode", ["hot-wal", "cold-wal", "delete"])
+def test_snapshot_detects_later_commits(source, mode):
+    seed(source, 1, children=False)
+    if mode == "cold-wal":
+        cold_wal(source)
+    with closing(sqlite3.connect(source, timeout=0)) as writer:
+        if mode != "cold-wal":
+            writer.execute(f"PRAGMA journal_mode={mode.removeprefix('hot-')}")
+        with database.sqlite_snapshot(source, track=True) as snapshot:
+            assert snapshot.cold_wal == (mode == "cold-wal")
+            assert database_copy._preflight(snapshot.cursor, datetime.now(UTC))["users"] == 1
+            # A commit made inside the snapshot window by a writer that is not the reader.
+            writer.execute("UPDATE users SET username='later' WHERE id=1")
+            if mode == "delete":
+                with pytest.raises(sqlite3.OperationalError, match="locked"):
+                    writer.commit()
+                writer.rollback()
+                assert not snapshot.changed()
+            else:
+                writer.commit()
+                assert snapshot.changed()
+
+
+@pytest.mark.sqlite_only
+@pytest.mark.parametrize("mode", ["hot-wal", "delete"])
+def test_snapshot_unchanged_without_commits(source, mode):
+    seed(source, 1, children=False)
+    with closing(sqlite3.connect(source)) as other:
+        other.execute(f"PRAGMA journal_mode={mode.removeprefix('hot-')}")
+        with database.sqlite_snapshot(source, track=True) as snapshot:
+            database_copy._preflight(snapshot.cursor, datetime.now(UTC))
+            assert not snapshot.changed()
+
+
+@pytest.mark.sqlite_only
+@pytest.mark.parametrize("mode", ["cold-wal", "delete"])
+def test_snapshot_leaves_data_directory(source, mode):
+    seed(source, 3)
+    if mode == "cold-wal":
+        cold_wal(source)
+    else:
+        with closing(sqlite3.connect(source)) as db:
+            assert db.execute("PRAGMA journal_mode=delete").fetchone() == ("delete",)
+    before = directory_state(source.parent)
+    with database.sqlite_snapshot(source, track=True) as snapshot:
+        database_copy._preflight(snapshot.cursor, datetime.now(UTC))
+        assert not snapshot.changed()
+    assert directory_state(source.parent) == before
+
+
+@pytest.mark.parametrize("mode", ["cold-wal", "delete"])
+def test_copy_leaves_data_directory(disposable_database, source, capsys, mode):
+    seed(source, 3)
+    if mode == "cold-wal":
+        cold_wal(source)
+    else:
+        with closing(sqlite3.connect(source)) as db:
+            assert db.execute("PRAGMA journal_mode=delete").fetchone() == ("delete",)
+    before = directory_state(source.parent)
+    run(capsys, "--from", str(source), "--yes")
+    assert directory_state(source.parent) == before
+    assert len(snapshot(disposable_database)["users"]) == 3
+
+
+def test_source_commit_before_target_commit(disposable_database, source, capsys, monkeypatch):
+    seed(source, 2)
+    verify = database_copy._verify
+
+    def commit_meanwhile(session, cursor, cutoff):
+        verify(session, cursor, cutoff)
+        # The running ASM commits after the copy has read and verified everything.
+        with closing(sqlite3.connect(source)) as other:
+            other.execute("UPDATE users SET username='later' WHERE id=1")
+            other.commit()
+
+    with closing(sqlite3.connect(source)) as holder:
+        # Keep the WAL hot, as a running ASM does.
+        holder.execute("PRAGMA journal_mode=wal")
+        monkeypatch.setattr(database_copy, "_verify", commit_meanwhile)
+        assert run(capsys, "--from", str(source), "--yes", code=1) == (
+            f"{database_copy._SOURCE_CHANGED}\nThe newly created target schema remains empty."
+        )
+    assert not any(snapshot(disposable_database).values())
+
+
+@pytest.mark.sqlite_only
+def test_read_failure_after_preflight(source, mocker, capsys, caplog):
+    mocker.patch.object(schema, "database_status", return_value=schema.DatabaseStatus("unused", None))
+    mocker.patch.object(schema, "ensure_schema", return_value=None)
+    mocker.patch.object(database, "migration_connection")
+    mocker.patch.object(database_copy, "_transfer", side_effect=sqlite3.OperationalError("MARK_VALUE"))
+    error = run(capsys, "--from", str(source), "--to", TARGET, "--yes", code=1)
+    assert error == (
+        "Copy failed while reading the SQLite database (OperationalError). Nothing was changed.\n"
+        "The newly created target schema remains empty."
+    )
+    assert "MARK_VALUE" not in error + caplog.text
+
+
+@pytest.mark.sqlite_only
+def test_mysql_text_limit(source, capsys, monkeypatch, caplog):
+    seed(source, 2)
+    with closing(sqlite3.connect(source)) as db:
+        # 40,000 characters, 80,000 bytes: the limit counts bytes.
+        db.execute("UPDATE bans SET reason=? WHERE id=2", ("\u00e9" * 40000,))
+        db.commit()
+    with database.sqlite_reader(source) as cursor:
+        assert database_copy._preflight(cursor, datetime.now(UTC))["bans"] == 2
+    monkeypatch.setattr(database, "server_reader", lambda *_: pytest.fail("contacted server before preflight"))
+    error = run(capsys, "--from", str(source), "--yes", "--to", "mysql://db/asm", code=1)
+    assert error == "Cannot copy:\nbans.reason of row 2: text exceeds 65535 bytes (MySQL TEXT limit)"
+    assert "\u00e9" not in error + caplog.text
 
 
 def snapshot(engine):
