@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from another_s3_manager import storage
+from another_s3_manager import config, storage, storage_service
 from another_s3_manager.mcp_server import McpError
 from tests.test_mcp_tools import _call, _fake_request, alice_user, tool_registry  # noqa: F401
 
@@ -108,6 +108,32 @@ async def test_mcp_listing_calls_storage_folder_rules(
         )
     folder.assert_called_once_with("docs/", mode="strict")
     assert captured[0][2] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key, expected", [("docs/readme.Md", "inline"), ("docs/report.pdf", None)])
+async def test_mcp_upload_disposition(alice_user, tool_registry, moto_s3, mocker, key, expected):  # noqa: F811
+    cfg = config.load_config()
+    cfg["upload_inline_extensions"] = ["md"]
+    config.save_config(cfg)
+    moto_s3.create_bucket(Bucket="bucket")
+    rule = mocker.spy(storage, "upload_content_disposition")
+    put = mocker.spy(storage_service, "put_object_for_role")
+
+    result = await _call(
+        tool_registry,
+        "upload_file",
+        _fake_request(alice_user[1]),
+        role="Default",
+        bucket="bucket",
+        path=f" {key} ",
+        content_base64="eA==",
+    )
+
+    assert result["ok"]
+    rule.assert_called_once_with(key, ["md"])
+    assert put.call_args.kwargs["content_disposition"] == expected
+    assert moto_s3.head_object(Bucket="bucket", Key=key).get("ContentDisposition") == expected
 
 
 @pytest.mark.asyncio

@@ -274,6 +274,7 @@ forbidden_modules = [
     "another_s3_manager.storage.limits",
     "another_s3_manager.storage.pagination",
     "another_s3_manager.storage.paths",
+    "another_s3_manager.storage.uploads",
 ]
 # Reaching the internals through the package root is the point of the public API.
 allow_indirect_imports = true
