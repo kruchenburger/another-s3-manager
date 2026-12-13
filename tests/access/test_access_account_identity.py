@@ -29,6 +29,7 @@ def test_recreated_same_id_username_and_created_at_rejects_old_session_and_job()
     assert error.value.code == "ACCESS_DENIED"
 
 
+@pytest.mark.sqlite_only
 def test_principals_require_generation():
     with pytest.raises(ValueError):
         access.Principal({"id": 1, "username": "alice", "auth_generation": ""})

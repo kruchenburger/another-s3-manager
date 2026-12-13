@@ -252,9 +252,9 @@ def test_get_user_by_username_not_found(db_session):
 
 
 def test_get_user_by_username_is_a_single_query(db_session):
-    """get_user_by_username() must stay a single SELECT.
+    """Load the user and roles in one SELECT, separate from the server writer lock.
 
-    Without selectinload(User.roles), _user_to_dict()'s access to
+    Without joinedload(User.roles), _user_to_dict()'s access to
     user.roles would trigger a second, lazy SELECT — and this function
     runs on every authenticated request (auth.get_current_user), so a
     silent regression here would double DB round trips on the hottest
@@ -282,7 +282,11 @@ def test_get_user_by_username_is_a_single_query(db_session):
 
     assert user is not None
     assert sorted(user["allowed_roles"]) == ["r1", "r2"]
-    assert len(select_statements) == 1, f"expected a single SELECT, got {len(select_statements)}: {select_statements}"
+    statements = [" ".join(sql.lower().split()) for sql in select_statements]
+    locks = [sql for sql in statements if "alembic_version" in sql]
+    assert locks == ([] if engine.dialect.name == "sqlite" else ["select version_num from alembic_version for update"])
+    (load,) = [sql for sql in statements if sql not in locks]
+    assert " from users " in load and " join user_roles " in load
 
 
 def test_get_all_users(db_session):
@@ -310,6 +314,7 @@ def test_update_user_not_found(db_session):
         update_user("missing", is_admin=True)
 
 
+@pytest.mark.sqlite_only
 def test_get_available_roles(db_session, monkeypatch):
     config_data = {
         "roles": [
@@ -330,6 +335,7 @@ def test_get_available_roles(db_session, monkeypatch):
     assert roles == ["Default", "ReadOnly"]
 
 
+@pytest.mark.sqlite_only
 def test_get_available_roles_handles_import_error(monkeypatch):
     original_import = builtins.__import__
 

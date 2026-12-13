@@ -3,6 +3,8 @@ import json
 import logging
 import logging.config
 import os
+import re
+import uuid
 from typing import Any, Dict
 
 import pytest
@@ -26,12 +28,88 @@ for name in DATABASE_AND_STORAGE_ENV_NAMES:
     os.environ.pop(name, None)
 
 
-DB_ENGINE_FILES = {"tests/test_database_url.py", "tests/test_db_engine_sanity.py"}
-DB_ENGINE_REQUIRED = {"tests/test_db_engine_sanity.py::test_db_engine_sanity"}
+DB_ENGINE_FILES = {
+    "tests/test_database_url.py",
+    "tests/test_db_engine_sanity.py",
+    "tests/test_schema_bootstrap.py",
+    "tests/test_schema_migration_lock.py",
+    "tests/test_database_write_lock.py",
+    "tests/test_startup_database.py",
+    "tests/access/test_access_account_tokens.py",
+    "tests/access/test_access_identity_exactness.py",
+    "tests/access/test_access_bans.py",
+    "tests/access/test_access_oidc_transactions.py",
+    "tests/access/test_access_oidc_identities.py",
+    "tests/access/test_access_oidc_identity.py",
+    "tests/access/test_access_sso_freshness.py",
+    "tests/access/test_access_authenticate_bearer.py",
+    "tests/access/test_access_authenticate_session.py",
+    "tests/access/test_access_account_identity.py",
+    "tests/test_users.py",
+    "tests/test_api_tokens.py",
+    "tests/test_role_grants.py",
+    "tests/test_web_user_lifecycle.py",
+    "tests/test_default_role.py",
+}
+DB_ENGINE_REQUIRED = {
+    "tests/test_db_engine_sanity.py::test_db_engine_sanity",
+    "tests/access/test_access_oidc_identity.py::test_identity_and_username_races_have_no_ghosts",
+    "tests/access/test_access_oidc_identity.py::test_collision_preserves_case_insensitive_local_admin",
+    "tests/test_schema_bootstrap.py::test_create_and_restart",
+    *{
+        f"tests/test_schema_bootstrap.py::test_broken_state[{case}]"
+        for case in ("empty-users", "populated-users", "zero", "multiple", "missing", "unknown", "sqlite-revision")
+    },
+    "tests/test_schema_migration_lock.py::test_concurrent_bootstrap",
+    "tests/test_schema_migration_lock.py::test_held_lock_times_out",
+    "tests/test_schema_migration_lock.py::test_failure_releases_lock",
+    "tests/test_database_write_lock.py::test_process_writers",
+    "tests/test_database_write_lock.py::test_lock_timeout",
+    *{f"tests/test_database_write_lock.py::test_writer_waits[{case}]" for case in ("commit", "rollback", "disconnect")},
+    *{f"tests/test_database_write_lock.py::test_invalid_head[{case}]" for case in ("zero", "multiple", "wrong")},
+}
+_MYSQL_REQUIRED = {
+    "tests/test_database_write_lock.py::test_metadata_timeout",
+    "tests/test_database_write_lock.py::test_requires_innodb[users]",
+    "tests/test_database_write_lock.py::test_requires_innodb[alembic_version]",
+    "tests/test_schema_migration_lock.py::test_get_lock_refusal[zero]",
+    "tests/test_schema_migration_lock.py::test_get_lock_refusal[null]",
+}
+_engine_url = None
 _engine_passed = set()
 
 
+def _checked_test_url():
+    raw = os.environ.get("ASM_TEST_DATABASE_URL")
+    if raw is None:
+        if "ASM_TEST_EXPECT_DIALECT" in os.environ:
+            raise pytest.UsageError("Expected a server dialect but ASM_TEST_DATABASE_URL is missing")
+        return None
+    from another_s3_manager import database
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.delenv("DATABASE_URL_FILE", raising=False)
+        patch.setenv("DATABASE_URL", raw)
+        try:
+            if not raw:
+                raise pytest.UsageError("Empty ASM_TEST_DATABASE_URL")
+            url = database.resolve_database_url()
+        except database.DatabaseError:
+            raise pytest.UsageError("Invalid ASM_TEST_DATABASE_URL") from None
+    dialect = url.get_backend_name()
+    if dialect not in {"postgresql", "mysql"} or not re.fullmatch(r"asm_test_[a-zA-Z0-9_]+", url.database):
+        raise pytest.UsageError("Engine tests require an asm_test_ server database")
+    if os.environ.get("ASM_TEST_EXPECT_DIALECT", dialect) != dialect:
+        raise pytest.UsageError("Unexpected engine dialect")
+    return url
+
+
+def _required():
+    return DB_ENGINE_REQUIRED | (_MYSQL_REQUIRED if _engine_url.get_backend_name() == "mysql" else set())
+
+
 def pytest_configure(config):
+    global _engine_url
     # A main import (including during collection) can reload a developer's .env.
     # Keep URL selection explicit even across repeated imports in startup tests.
     from dotenv.main import DotEnv
@@ -47,28 +125,93 @@ def pytest_configure(config):
     patch = pytest.MonkeyPatch()
     patch.setattr(DotEnv, "parse", load_isolated)
     config.add_cleanup(patch.undo)
+    _engine_url = _checked_test_url()
     _engine_passed.clear()
 
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(items):
     for item in items:
-        if item.nodeid.partition("::")[0] in DB_ENGINE_FILES:
+        if item.nodeid.partition("::")[0] in DB_ENGINE_FILES and not item.get_closest_marker("sqlite_only"):
             item.add_marker(pytest.mark.db_engine)
 
 
+def pytest_collection_finish(session):
+    if _engine_url is not None:
+        missing = _required() - {item.nodeid for item in session.items if item.get_closest_marker("db_engine")}
+        if missing:
+            pytest.exit(f"Missing or deselected required engine tests: {sorted(missing)}", returncode=1)
+
+
 def pytest_runtest_logreport(report):
-    if report.when == "call" and report.passed and report.nodeid in DB_ENGINE_REQUIRED:
+    if _engine_url is not None and report.when == "call" and report.passed and report.nodeid in _required():
         _engine_passed.add(report.nodeid)
 
 
 def pytest_sessionfinish(session, exitstatus):
     if exitstatus or session.config.option.collectonly:
         return
-    if "ASM_TEST_DATABASE_URL" in os.environ or "ASM_TEST_EXPECT_DIALECT" in os.environ:
-        missing = DB_ENGINE_REQUIRED - _engine_passed
+    if _engine_url is not None:
+        missing = _required() - _engine_passed
         if missing:
             pytest.exit(f"Required engine tests did not pass: {sorted(missing)}", returncode=1)
+
+
+@pytest.fixture(scope="session")
+def server_schema():
+    if _engine_url is None:
+        pytest.skip("No ASM_TEST_DATABASE_URL configured")
+    from another_s3_manager import database, schema
+
+    database.reset_engine_for_tests()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.delenv("DATABASE_URL_FILE", raising=False)
+        patch.setenv("DATABASE_URL", _engine_url.render_as_string(hide_password=False))
+        schema.ensure_schema()
+    return _engine_url
+
+
+def _clear_engine_tables(engine):
+    from another_s3_manager.models import Base
+
+    if engine.url != _engine_url:
+        pytest.fail("Refusing to clear an unexpected database")
+    tables = [t.name for t in reversed(Base.metadata.sorted_tables)]
+    with engine.begin() as conn:
+        mysql = conn.dialect.name == "mysql"
+        actual = conn.exec_driver_sql("SELECT DATABASE()" if mysql else "SELECT current_database()").scalar_one()
+        if actual != _engine_url.database:
+            pytest.fail("Connected to an unexpected database")
+        if conn.exec_driver_sql("SELECT version_num FROM alembic_version").all() != [("c131a001",)]:
+            pytest.fail("Server test database is not at head")
+        if not mysql:
+            conn.exec_driver_sql(f"TRUNCATE TABLE {', '.join(tables)} RESTART IDENTITY")
+            return
+        # MySQL refuses TRUNCATE of a referenced parent even with empty children.
+        conn.exec_driver_sql("SET SESSION FOREIGN_KEY_CHECKS = 0")
+        try:
+            for name in tables:
+                conn.exec_driver_sql(f"TRUNCATE TABLE {name}")
+        finally:
+            conn.exec_driver_sql("SET SESSION FOREIGN_KEY_CHECKS = 1")
+
+
+@pytest.fixture
+def disposable_database(server_schema, monkeypatch, isolated_environment):
+    """DDL and contention tests never modify the shared session schema."""
+    from another_s3_manager import database
+
+    name = "asm_test_" + uuid.uuid4().hex
+    url = server_schema.set(database=name)
+    with database.get_engine().connect().execution_options(isolation_level="AUTOCOMMIT") as admin:
+        admin.exec_driver_sql(f"CREATE DATABASE {name}")
+        try:
+            database.reset_engine_for_tests()
+            monkeypatch.setenv("DATABASE_URL", url.render_as_string(hide_password=False))
+            yield database.get_engine()
+        finally:
+            database.reset_engine_for_tests()
+            admin.exec_driver_sql(f"DROP DATABASE {name}")
 
 
 # Every unnumbered s3manager variable plus S3MANAGER_COMPAT (numbered S3_<n>_* are cleared by prefix).
@@ -108,7 +251,7 @@ def _default_config() -> Dict[str, Any]:
 
 
 @pytest.fixture(autouse=True)
-def isolated_environment(monkeypatch, tmp_path):
+def isolated_environment(monkeypatch, tmp_path, request):
     """
     Prepare isolated environment for each test:
     - Temporary config file and SQLite-backed data directory
@@ -159,6 +302,15 @@ def isolated_environment(monkeypatch, tmp_path):
         "LOCAL_LOGIN",
     ):
         monkeypatch.delenv(name, raising=False)
+    # URL unit tests supply their own synthetic targets and never use a service.
+    server = (
+        _engine_url is not None
+        and request.node.get_closest_marker("db_engine")
+        and request.node.nodeid.partition("::")[0] != "tests/test_database_url.py"
+    )
+    if server:
+        url = request.getfixturevalue("server_schema")
+        monkeypatch.setenv("DATABASE_URL", url.render_as_string(hide_password=False))
     from another_s3_manager.access.oidc import discovery
 
     discovery._discovery = None
@@ -201,11 +353,14 @@ def isolated_environment(monkeypatch, tmp_path):
     config_module._config_mtime = 0
     s3_client_module._s3_clients_cache.clear()
 
-    # Initialize SQLite schema for the isolated DATA_DIR
+    # Only the SQLite fixture builds a fresh schema from metadata per test.
     database_module.reset_engine_for_tests()
     from another_s3_manager.models import Base
 
-    Base.metadata.create_all(database_module.get_engine())
+    if server:
+        _clear_engine_tables(database_module.get_engine())
+    else:
+        Base.metadata.create_all(database_module.get_engine())
 
     restore_logging()
     try:
@@ -349,15 +504,21 @@ def valid_jwt_token(valid_user_dict):
 
 
 @pytest.fixture
-def db_session(monkeypatch, tmp_path):
-    """Fresh in-memory SQLite engine + tables. Patches the app's engine to use it."""
+def db_session(monkeypatch, tmp_path, isolated_environment):
+    """Use the guarded session database or a fresh SQLite database."""
+    from another_s3_manager import database
+
+    if _engine_url is not None and database.get_engine().url == _engine_url:
+        with database.session_scope() as session:
+            yield session
+        return
     for name in DATABASE_AND_STORAGE_ENV_NAMES:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
 
     import importlib
 
-    from another_s3_manager import constants, database
+    from another_s3_manager import constants
 
     importlib.reload(constants)
     importlib.reload(database)

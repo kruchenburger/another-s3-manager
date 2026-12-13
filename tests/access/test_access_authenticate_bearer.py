@@ -6,10 +6,16 @@ from another_s3_manager import access, api_tokens, users
 @pytest.mark.parametrize(
     "header,code,message",
     [
-        ("", "malformed_bearer", "Missing or malformed Bearer token"),
-        ("Basic abc", "malformed_bearer", "Missing or malformed Bearer token"),
-        ("bearer as3m_x", "malformed_bearer", "Missing or malformed Bearer token"),
-        ("Bearer wrong", "wrong_token_prefix", "Token does not start with as3m_"),
+        pytest.param("", "malformed_bearer", "Missing or malformed Bearer token", marks=pytest.mark.sqlite_only),
+        pytest.param(
+            "Basic abc", "malformed_bearer", "Missing or malformed Bearer token", marks=pytest.mark.sqlite_only
+        ),
+        pytest.param(
+            "bearer as3m_x", "malformed_bearer", "Missing or malformed Bearer token", marks=pytest.mark.sqlite_only
+        ),
+        pytest.param(
+            "Bearer wrong", "wrong_token_prefix", "Token does not start with as3m_", marks=pytest.mark.sqlite_only
+        ),
         ("Bearer as3m_unknown", "invalid_token", "Invalid or revoked token"),
     ],
 )
@@ -37,6 +43,7 @@ def test_bearer_hash_lookup_touch_and_raw_admin_grants():
     assert error.value.code == "invalid_token"
 
 
+@pytest.mark.sqlite_only
 def test_orphan_is_not_touched(monkeypatch):
     from types import SimpleNamespace
 

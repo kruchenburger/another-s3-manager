@@ -10,6 +10,7 @@ import re
 import threading
 import time
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from typing import Generator, Optional
 from urllib.parse import parse_qsl
@@ -29,6 +30,7 @@ logger = logging.getLogger(__name__)
 # stuck/deadlocked connection as a request-scoped error within a few seconds
 # rather than hanging indefinitely.
 _BUSY_TIMEOUT_MS = 5000
+SCHEMA_HEAD = "c131a001"
 
 
 @event.listens_for(Engine, "connect")
@@ -236,15 +238,16 @@ def database_target(url: URL) -> str:
     return f"{url.get_backend_name()}://{host}:{url.port}/{url.database}"
 
 
-def _require_sqlite(url: URL) -> None:
-    """Only connection checks may use a server until server bootstrap ships."""
-    if url.drivername != "sqlite":
-        raise DatabaseError("PostgreSQL and MySQL support is not complete in this build.")
+class _ConnectionFailed(DatabaseError):
+    """Only transport failures are retryable, never server capability refusals."""
+
+    def __init__(self, error: Exception):
+        self.kind = type(error).__name__
+        super().__init__(f"Cannot connect to the database ({self.kind}).")
 
 
 def _startup_url() -> URL:
     url = resolve_database_url()
-    _require_sqlite(url)
     if _engine is not None and "DATABASE_URL_FILE" in os.environ and _engine.url != url:
         raise DatabaseError("DATABASE_URL_FILE changed during startup. Restart ASM.")
     return url
@@ -288,11 +291,15 @@ def _configure_server(cursor, backend: str) -> None:
     cursor.execute("SET SESSION lock_wait_timeout = 5")
 
 
-def _connect_server(dialect, _record, args, params):
+def _connect_server(dialect, _record, args, params, *, deadline: float | None = None):
     # Redact at the DBAPI boundary, before the pool can log a raw TLS/driver error.
     _server_environment(dialect.name)
     connection = None
     try:
+        if deadline is not None:
+            remaining = max(1, int(deadline - time.monotonic()))
+            requested = int(params.get("connect_timeout", 0))
+            params = {**params, "connect_timeout": min(requested or remaining, remaining)}
         connection = dialect.connect(*args, **params)
         with connection.cursor() as cursor:
             _configure_server(cursor, dialect.name)
@@ -307,40 +314,73 @@ def _connect_server(dialect, _record, args, params):
                 logger.warning("Failed to close a rejected database connection.")
         if isinstance(error, DatabaseError):
             raise
-        raise DatabaseError(f"Cannot connect to the database ({type(error).__name__}).") from None
+        if isinstance(error, (OSError, dialect.loaded_dbapi.OperationalError, dialect.loaded_dbapi.InterfaceError)):
+            raise _ConnectionFailed(error) from None
+        raise DatabaseError(f"Database connection failed ({type(error).__name__}).") from None
 
 
-def _runtime_engine(url: URL) -> Engine:
+def _make_engine(url: URL, *, migration_deadline: float | None = None) -> Engine:
     if url.drivername == "sqlite":
+        if migration_deadline is not None:
+            return create_engine(url, poolclass=pool.NullPool)
         return create_engine(url, connect_args={"check_same_thread": False})
     if url.get_backend_name() == "postgresql":
         # Psycopg's DEBUG connection attempts include the raw libpq error.
         logging.getLogger("psycopg").setLevel(logging.WARNING)
+    options = (
+        {"poolclass": pool.NullPool}
+        if migration_deadline is not None
+        else {"pool_pre_ping": True, "pool_size": 5, "max_overflow": 10, "pool_recycle": 1800, "pool_timeout": 30}
+    )
     try:
         engine = create_engine(
             url,
-            pool_pre_ping=True,
-            pool_size=5,
-            max_overflow=10,
-            pool_recycle=1800,
-            pool_timeout=30,
             isolation_level="READ COMMITTED",
             hide_parameters=True,
+            **options,
         )
     except (ArgumentError, ValueError, TypeError):
         raise DatabaseError(_INVALID_URL) from None
-    event.listen(engine, "do_connect", _connect_server)
+    event.listen(engine, "do_connect", partial(_connect_server, deadline=migration_deadline))
     return engine
 
 
 def migration_connection() -> Connection:
     """Open a dedicated connection so migration PRAGMAs never reach the runtime pool."""
-    return create_engine(_startup_url(), poolclass=pool.NullPool).connect()
+    url = _startup_url()
+    deadline = time.monotonic() + 30
+    engine = _make_engine(url, migration_deadline=deadline)
+    if engine.dialect.name == "sqlite":
+        return engine.connect()
+
+    while True:
+        try:
+            return engine.connect()
+        except _ConnectionFailed as error:
+            kind = error.kind
+        except DatabaseError:
+            raise
+        except Exception as error:
+            raise DatabaseError(f"Database connection failed ({type(error).__name__}).") from None
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(2, remaining))
+        if time.monotonic() >= deadline:
+            target = database_target(url).split("://", 1)[1]
+            raise DatabaseError(f"Cannot connect to the database at {target} after 30 s ({kind}).") from None
 
 
 def begin_write(session: Session) -> None:
-    """Acquire the SQLite writer lock before the transaction's first read."""
-    session.execute(text("BEGIN IMMEDIATE"))
+    """Serialize writers across connections until commit or rollback."""
+    dialect = session.get_bind().dialect.name
+    if dialect == "sqlite":
+        session.execute(text("BEGIN IMMEDIATE"))
+        return
+    if dialect == "postgresql":
+        session.execute(text("SET LOCAL lock_timeout = '5s'"))
+    versions = session.scalars(text("SELECT version_num FROM alembic_version FOR UPDATE")).all()
+    if versions != [SCHEMA_HEAD]:
+        raise DatabaseError("Cannot acquire the writer lock: expected exactly one schema version at head.")
 
 
 def get_engine(*, for_startup: bool = False) -> Engine:
@@ -351,7 +391,7 @@ def get_engine(*, for_startup: bool = False) -> Engine:
     if _engine is None:
         with _init_lock:
             if _engine is None:  # double-checked locking — re-check after acquiring lock
-                engine = _runtime_engine(checked or resolve_database_url())
+                engine = _make_engine(checked or resolve_database_url())
                 _SessionLocal = sessionmaker(bind=engine, autocommit=False, autoflush=False, future=True)
                 _register_query_metrics(engine)
                 _engine = engine
@@ -376,7 +416,7 @@ def reset_engine_for_tests() -> None:
 @contextmanager
 def session_scope() -> Generator[Session, None, None]:
     """Provide a transactional scope around a series of operations."""
-    _require_sqlite(get_engine().url)
+    get_engine()
     # Invariant: get_engine() always sets _SessionLocal; assert satisfies the type checker
     assert _SessionLocal is not None  # noqa: S101
     session = _SessionLocal()

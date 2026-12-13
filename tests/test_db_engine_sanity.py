@@ -1,26 +1,19 @@
-"""Connection-only checks against a disposable CI service. No ASM schema is needed."""
+"""Confirm the actual runtime connection and the session schema in the server job."""
 
 import os
-
-import pytest
 
 from another_s3_manager import database
 
 
-def test_db_engine_sanity(monkeypatch):
-    if "ASM_TEST_DATABASE_URL" not in os.environ:
-        pytest.skip("No ASM_TEST_DATABASE_URL configured")
+def test_db_engine_sanity(server_schema):
     expected = os.environ.get("ASM_TEST_EXPECT_DIALECT")
     assert expected in {"postgresql", "mysql"}
-    # The autouse fixture created an isolated SQLite engine. Only this test may
-    # switch to a service, and only after checking the actual driver target.
-    database.reset_engine_for_tests()
-    monkeypatch.setenv("DATABASE_URL", os.environ["ASM_TEST_DATABASE_URL"])
     engine = database.get_engine()
     assert engine.dialect.name == expected
-    if not engine.url.database.startswith("asm_test_"):
-        pytest.fail("Engine tests require an asm_test_ database")
+    assert engine.url == server_schema
+    assert engine.url.database.startswith("asm_test_")
     with engine.connect() as conn:
+        assert conn.exec_driver_sql("SELECT version_num FROM alembic_version").all() == [("c131a001",)]
         assert conn.get_isolation_level() == "READ COMMITTED"
         if expected == "postgresql":
             assert conn.exec_driver_sql("SHOW TimeZone").scalar_one() == "UTC"

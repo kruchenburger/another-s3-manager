@@ -9,6 +9,7 @@ from another_s3_manager.access.oidc.identities import find_identity, insert_iden
 from another_s3_manager.database import session_scope
 
 
+@pytest.mark.sqlite_only
 def test_identity_insertion_is_internal():
     for package in (access, oidc):
         assert "insert_identity" not in package.__all__

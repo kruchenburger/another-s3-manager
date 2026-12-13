@@ -53,6 +53,15 @@ def migrate_json_if_needed() -> None:
         logger.info("Migration: no JSON files found, nothing to migrate.")
         return
 
+    from another_s3_manager import database
+
+    if database.get_engine().dialect.name != "sqlite":
+        logger.warning(
+            "users.json / bans.json found, but they are imported only into SQLite. "
+            "Start ASM once without DATABASE_URL to import them, then run: asm db copy"
+        )
+        return
+
     if _has_existing_users():
         logger.info("Migration: DB already has users, skipping JSON import.")
         return

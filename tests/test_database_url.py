@@ -13,7 +13,6 @@ from another_s3_manager import database, schema
 PG = "postgresql://asm:p%40ss%2Fword@db/example"
 MYSQL = "mysql://asm:p%40ss%2Fword@db/example"
 PG_OVERRIDES = ("PGHOSTADDR", "PGSERVICE", "PGSERVICEFILE")
-UNFINISHED = "PostgreSQL and MySQL support is not complete in this build."
 INVALID = "DATABASE_URL is not a valid database URL."
 
 
@@ -203,14 +202,10 @@ def test_libpq_overrides_apply_only_to_postgres(monkeypatch, name):
     assert database.resolve_database_url().drivername == "sqlite"
 
 
-@pytest.mark.parametrize(
-    "raw,reason",
-    [(PG, UNFINISHED), (MYSQL, UNFINISHED), ("invalid:p%40ss%2Fword", INVALID)],
-    ids=["postgresql", "mysql", "malformed"],
-)
-def test_startup_refuses_before_connect_or_migration(monkeypatch, mocker, caplog, raw, reason):
+def test_startup_refuses_before_connect_or_migration(monkeypatch, mocker, caplog):
     from another_s3_manager import main
 
+    raw, reason = "invalid:p%40ss%2Fword", INVALID
     monkeypatch.setenv("DATABASE_URL", raw)
     create = mocker.patch.object(database, "create_engine")
     migrate = mocker.patch.object(main, "_run_alembic_upgrade")
@@ -241,23 +236,54 @@ def test_secret_change_cannot_migrate_a_different_file(monkeypatch, tmp_path):
     assert not second.exists()
 
 
-def test_alembic_cannot_reach_a_server(monkeypatch, mocker):
+@pytest.mark.parametrize("url", [PG, MYSQL], ids=_case_id)
+def test_startup_and_sessions_accept_server_with_separate_migration_pool(monkeypatch, mocker, url):
+    from sqlalchemy.pool import NullPool
+
+    monkeypatch.setenv("DATABASE_URL", url)
+    schema.check_startup_database()
+    runtime = database.get_engine()
+    with database.session_scope() as session:
+        assert session.get_bind() is runtime
+    connect = mocker.patch.object(database.Engine, "connect", autospec=True)
+    assert database.migration_connection() is connect.return_value
+    migration = connect.call_args.args[0]
+    assert migration.url == runtime.url
+    assert migration.hide_parameters and isinstance(migration.pool, NullPool)
+    assert migration.pool is not runtime.pool
+
+
+def test_startup_connection_deadline_is_safe(monkeypatch, mocker):
     monkeypatch.setenv("DATABASE_URL", PG)
-    create = mocker.patch.object(database, "create_engine")
+    dialect = type(database.get_engine().dialect)
+    connect = mocker.patch.object(dialect, "connect", side_effect=OSError(PG))
+    clock = mocker.Mock()
+    clock.monotonic.side_effect = lambda: clock.sleep.call_count * 2
+    monkeypatch.setattr(database, "time", clock)
     with pytest.raises(schema.DatabaseStartupError) as caught:
         schema.ensure_schema()
-    assert str(caught.value) == UNFINISHED
-    with pytest.raises(database.DatabaseError, match=UNFINISHED):
-        database.migration_connection()
-    create.assert_not_called()
+    assert str(caught.value) == "Cannot connect to the database at db:5432/example after 30 s (OSError)."
+    assert clock.sleep.call_args_list == [mocker.call(2)] * 15
+    assert connect.call_count == 15
+    assert connect.call_args_list[0].kwargs["connect_timeout"] == 30
+    assert connect.call_args_list[-1].kwargs["connect_timeout"] == 2
 
 
-def test_sessions_cannot_bypass_startup_refusal(monkeypatch, mocker):
-    monkeypatch.setenv("DATABASE_URL", MYSQL)
-    connect = mocker.patch.object(database.get_engine().dialect, "connect")
-    with pytest.raises(database.DatabaseError, match=UNFINISHED), database.session_scope():
-        pytest.fail("A server session was created before server bootstrap is supported")
-    connect.assert_not_called()
+def test_schema_driver_diagnostic_redacts_credentials(monkeypatch, mocker):
+    monkeypatch.setenv("DATABASE_URL", PG)
+    conn = mocker.MagicMock()
+    conn.engine = database.get_engine()
+    conn.dialect = conn.engine.dialect
+    mocker.patch.object(database, "migration_connection", return_value=conn)
+    error = OSError(
+        f"DDL denied for {PG} p@ss/word p%40ss%2fword {conn.engine.url.render_as_string(hide_password=False)}"
+    )
+    mocker.patch.object(schema, "_ensure_server", side_effect=error)
+    with pytest.raises(schema.DatabaseStartupError) as caught:
+        schema.ensure_schema()
+    assert "OSError" in str(caught.value) and "DDL denied" in str(caught.value)
+    for marker in ("://", "p@ss/word", "p%40ss"):
+        assert marker not in str(caught.value)
 
 
 @pytest.mark.parametrize("url", [PG, MYSQL], ids=_case_id)
@@ -312,3 +338,9 @@ def test_server_refusals_close_connection_before_dialect_init(monkeypatch, mocke
     assert str(caught.value) == reason
     conn.close.assert_called_once()
     conn.commit.assert_not_called()
+    cursor.fetchone.side_effect = answers
+    mocker.patch.object(type(engine.dialect), "connect", return_value=conn)
+    with pytest.raises(schema.DatabaseStartupError) as startup:
+        schema.ensure_schema()
+    assert str(startup.value) == reason
+    assert conn.close.call_count == 2

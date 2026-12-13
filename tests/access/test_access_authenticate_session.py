@@ -15,6 +15,7 @@ def resign(payload, algorithm="HS256"):
 
 
 @pytest.mark.parametrize("claim", ["sub", "csrf_token", "exp", "iat", "uid", "ugen", "sv", "amr", "sid"])
+@pytest.mark.sqlite_only
 def test_required_claims(claim):
     _, token = issued()
     payload = access.decode_session_payload(token)
@@ -44,6 +45,7 @@ def test_required_claims(claim):
         ("csrf_token", 1),
     ],
 )
+@pytest.mark.sqlite_only
 def test_required_claim_types(claim, value):
     _, token = issued()
     payload = access.decode_session_payload(token)
@@ -64,6 +66,7 @@ def test_session_looks_up_current_user_and_preserves_csrf():
         access.authenticate_session(token)
 
 
+@pytest.mark.sqlite_only
 def test_prefilter_is_db_free(monkeypatch):
     _, token = issued()
 
@@ -78,6 +81,7 @@ def test_prefilter_is_db_free(monkeypatch):
     assert not access.session_token_is_wellformed("")
 
 
+@pytest.mark.sqlite_only
 def test_session_signing_defaults_and_hs256_only():
     _, token = issued()
     payload = access.decode_session_payload(token)
@@ -109,17 +113,20 @@ def test_wrong_binding_and_expiry(change, code):
 
 
 @pytest.mark.parametrize("value", [0, 10081, True, "180", 1.5])
+@pytest.mark.sqlite_only
 def test_invalid_session_lifetime(value):
     with pytest.raises(ValueError):
         access.validate_lifetime_minutes(value)
 
 
+@pytest.mark.sqlite_only
 def test_invalid_inherited_lifetime_fails(monkeypatch):
     monkeypatch.setenv("JWT_ACCESS_TOKEN_EXPIRE_MINUTES", "10081")
     with pytest.raises(ValueError):
         access.validate_lifetime_minutes()
 
 
+@pytest.mark.sqlite_only
 def test_empty_inherited_lifetime_means_default(monkeypatch):
     # compose "${VAR:-}" passes an empty string; it counts as unset, like constants.py.
     monkeypatch.setenv("JWT_ACCESS_TOKEN_EXPIRE_MINUTES", "")

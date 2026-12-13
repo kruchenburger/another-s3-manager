@@ -17,8 +17,11 @@ target_metadata = Base.metadata
 
 
 def run_migrations_offline() -> None:
+    url = database.resolve_database_url()
+    if url.get_backend_name() != "sqlite":
+        raise RuntimeError("The historical Alembic revisions are SQLite-only.")
     context.configure(
-        url=database.resolve_database_url(),
+        url=url,
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
@@ -28,6 +31,15 @@ def run_migrations_offline() -> None:
 
 
 def _run_migrations(connection: Connection) -> None:
+    if connection.dialect.name != "sqlite":
+        # Only the verified bootstrap may stamp a server. No portable upgrade
+        # revisions exist yet. The caller owns the lock and transaction.
+        if not config.attributes.get("verified_server_schema"):
+            raise RuntimeError("The historical Alembic revisions are SQLite-only.")
+        context.configure(connection=connection, target_metadata=target_metadata)
+        context.run_migrations()
+        return
+
     # Explicitly force FK enforcement OFF for the migration connection.
     #
     # render_as_batch=True makes Alembic implement drop_column/alter_column on
