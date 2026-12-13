@@ -7,6 +7,23 @@ import pytest
 from botocore.exceptions import ClientError, CredentialRetrievalError
 
 
+@pytest.fixture(autouse=True)
+def _mocked_sessions_skip_endpoint_guard(monkeypatch):
+    """These tests assert client kwargs on mocked boto3 sessions, which have no
+    real HTTP session for the ASM-88 guard to install into. The guard itself is
+    covered against real botocore clients in test_s3_client_endpoint_guard.py.
+    Both patches are undone at teardown."""
+    real_reload = importlib.reload
+
+    def reload_and_skip_guard(module):
+        reloaded = real_reload(module)
+        if module.__name__ == "another_s3_manager.s3_client":
+            monkeypatch.setattr(reloaded._EndpointGuard, "install", lambda self, client: None)
+        return reloaded
+
+    monkeypatch.setattr(importlib, "reload", reload_and_skip_guard)
+
+
 def reload_s3_client():
     import another_s3_manager.s3_client as s3_client
 

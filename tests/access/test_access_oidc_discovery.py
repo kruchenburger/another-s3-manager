@@ -121,7 +121,21 @@ def test_background_backoff_does_not_block_local_policy(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "address", ["127.0.0.1", "169.254.169.254", "10.0.0.1", "::1", "fd00::1", "fe80::1", "::ffff:127.0.0.1"]
+    "address",
+    [
+        "127.0.0.1",
+        "169.254.169.254",
+        "10.0.0.1",
+        "::1",
+        "fd00::1",
+        "fe80::1",
+        "::ffff:127.0.0.1",
+        # IPv6 forms that a NAT64 translator or tunnel maps to a private IPv4.
+        "64:ff9b::a9fe:a9fe",
+        "64:ff9b::a00:1",
+        "::a9fe:a9fe",
+        "2002:a00:1::1",
+    ],
 )
 def test_transport_blocks_private_rebinding_redirects_and_origin_spillover(monkeypatch, address):
     monkeypatch.setattr(

@@ -17,7 +17,7 @@ import httpcore
 import httpx
 from httpcore._backends.sync import SyncStream
 
-from another_s3_manager.net import normalized_ip
+from another_s3_manager.net import embedded_ipv4, normalized_ip
 
 from .settings import InsecureOrigin, outbound_origin
 
@@ -96,11 +96,15 @@ def resolve_destination(url, settings):
             parsed.hostname, parsed.port or (443 if parsed.scheme.lower() == "https" else 80), deadline
         )
         addresses = tuple(dict.fromkeys(str(normalized_ip(row[4][0])) for row in answers))
-    if not addresses or (
-        identity not in settings.private_origins and any(not normalized_ip(ip).is_global for ip in addresses)
-    ):
+    if not addresses or (identity not in settings.private_origins and any(not _is_global(ip) for ip in addresses)):
         raise OidcUnavailable("destination_denied")
     return addresses
+
+
+def _is_global(value: str) -> bool:
+    """Global only if every IPv4 a translator or tunnel could reach is global too."""
+    ip = normalized_ip(value)
+    return ip.is_global and all(inner.is_global for inner in embedded_ipv4(ip))
 
 
 class DeadlineStream(SyncStream):
