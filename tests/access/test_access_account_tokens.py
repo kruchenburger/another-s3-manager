@@ -1,0 +1,160 @@
+import pytest
+
+from another_s3_manager import access
+from another_s3_manager.database import session_scope
+from another_s3_manager.models import User
+
+
+@pytest.fixture
+def actors():
+    with session_scope() as session:
+        owner = User(username="owner", password_hash="x")
+        admin = User(username="admin", password_hash="x", is_admin=True)
+        session.add_all([owner, admin])
+        session.flush()
+        # A legacy account lookup for PAT management must not materialize a generation.
+        owner.auth_generation = None
+        admin.auth_generation = None
+        return {"username": "owner", "id": owner.id}, {"username": "admin", "id": admin.id, "is_admin": True}
+
+
+def issue(actor, name="agent", **kwargs):
+    return access.create_account_token(actor, name=name, is_read_only=True, max_read_bytes=100, **kwargs)
+
+
+def test_lookup_uses_username_and_does_not_change_legacy_generations(actors):
+    owner, admin = actors
+    token, _ = issue({**owner, "id": admin["id"]})
+    assert token.user_id == owner["id"]
+    other, _ = issue(admin, "second", target_user_id=owner["id"])
+    updated, username = access.update_account_token(admin, other.id, as_admin=True, is_read_only=False)
+    assert (updated.user_id, updated.is_read_only, username) == (owner["id"], False, "owner")
+    rows, used, limit = access.list_account_tokens(owner)
+    assert {row.id for row in rows} == {token.id, other.id}
+    assert (used, limit) == (2, 10)
+    with session_scope() as session:
+        for actor in actors:
+            assert session.get(User, actor["id"]).auth_generation is None
+
+
+def test_admin_check_precedes_target_lookup_and_actor_lookup_precedes_update(actors):
+    owner, admin = actors
+    with pytest.raises(access.TokenError) as denied:
+        issue(owner, target_user_id=999)
+    assert denied.value.code == "admin_required"
+    with pytest.raises(access.TokenError) as missing:
+        issue(admin, target_user_id=999)
+    assert (missing.value.code, str(missing.value)) == ("user_not_found", "User with id 999 not found")
+    with pytest.raises(access.TokenError) as actor:
+        access.update_account_token({**admin, "username": "gone"}, 999, as_admin=True)
+    assert (actor.value.code, str(actor.value)) == ("user_not_found", "User not found")
+
+
+def test_limit_precedes_name_conflict_and_revoke_releases_name_and_slot(actors):
+    owner, admin = actors
+    first, _ = issue(owner)
+    with pytest.raises(access.TokenError) as duplicate:
+        issue(admin, target_user_id=owner["id"])
+    assert duplicate.value.code == "name_conflict"
+    for i in range(9):
+        issue(owner, f"agent-{i}")
+    with pytest.raises(access.TokenError) as full:
+        issue(owner)
+    assert (full.value.code, str(full.value)) == (
+        "token_limit",
+        "Token limit reached (10). Revoke unused tokens first.",
+    )
+    access.revoke_account_token(admin, first.id, as_admin=True)
+    replacement, _ = issue(owner)
+    assert replacement.id != first.id
+    assert access.list_account_tokens(owner)[1] == 10
+
+
+@pytest.mark.parametrize(
+    ("fields", "code", "message"),
+    [
+        ({}, "no_fields", "no fields to update"),
+        ({"max_read_bytes": 0}, "read_cap_out_of_range", "max_read_bytes out of range"),
+        ({"name": "x"}, "token_not_found", "Token 999 not found"),
+    ],
+)
+def test_update_validates_fields_before_token_lookup(actors, fields, code, message):
+    with pytest.raises(access.TokenError) as refused:
+        access.update_account_token(actors[0], 999, **fields)
+    assert (refused.value.code, str(refused.value)) == (code, message)
+
+
+def test_self_service_checks_ownership_even_for_admin_before_reporting_revocation(actors):
+    owner, admin = actors
+    token, _ = issue(owner)
+    with pytest.raises(access.TokenError) as denied:
+        access.revoke_account_token(admin, token.id)
+    assert denied.value.code == "revoke_forbidden"
+    access.revoke_account_token(owner, token.id)
+    with pytest.raises(access.TokenError) as denied:
+        access.update_account_token(admin, token.id, name="changed")
+    assert denied.value.code == "update_forbidden"
+    with pytest.raises(access.TokenError) as revoked:
+        access.update_account_token(admin, token.id, as_admin=True, name="changed")
+    assert (revoked.value.code, str(revoked.value)) == ("token_revoked", f"Token {token.id} is revoked")
+
+
+def test_admin_update_reads_owner_after_commit(actors, monkeypatch):
+    from another_s3_manager.access import users
+
+    owner, admin = actors
+    token, _ = issue(owner)
+
+    def vanished(user_id):
+        assert user_id == owner["id"]
+        rows, _, _ = access.list_account_tokens(owner)
+        assert [row.name for row in rows] == ["changed"]
+        return None
+
+    monkeypatch.setattr(users, "username_for_id", vanished)
+    with pytest.raises(access.TokenError) as missing:
+        access.update_account_token(admin, token.id, as_admin=True, name="changed")
+    assert (missing.value.code, str(missing.value)) == (
+        "owner_not_found",
+        f"Owner of token {token.id} no longer exists",
+    )
+
+
+@pytest.mark.parametrize(
+    ("code", "text", "status"), [("token_not_found", "out of range", 404), ("no_fields", "gone", 400)]
+)
+def test_web_token_status_uses_code_even_if_message_changes(code, text, status):
+    from another_s3_manager.auth import map_web_token_error
+
+    error = map_web_token_error(access.TokenError(code, text))
+    assert (error.status_code, error.detail) == (status, text)
+
+
+@pytest.mark.parametrize(
+    ("route", "detail"),
+    [
+        ("me", "Token name 'agent' already exists"),
+        ("admin", "Token name 'agent' already exists for this user"),
+    ],
+)
+def test_web_token_details_depend_on_route_and_operation(app_client, route, detail):
+    from another_s3_manager import auth, users
+
+    actor = users.create_user("operator", "hash", is_admin=True, must_change_password=False)
+    session = access.issue_session(access.Principal(actor), method="pwd", lifetime_minutes=5)
+    app_client.cookies.set(auth.session_cookie_name(), session)
+    headers = {"X-CSRF-Token": access.decode_session_payload(session)["csrf_token"]}
+    issue(actor)
+    other, _ = issue(actor, "other")
+    url = f"/api/{route}/tokens"
+    payload = {"name": "agent"}
+    if route == "admin":
+        payload["user_id"] = actor["id"]
+    duplicate = app_client.post(url, json=payload, headers=headers)
+    rename = app_client.put(f"{url}/{other.id}", json={"name": "agent"}, headers=headers)
+    for response in (duplicate, rename):
+        assert (response.status_code, response.json()) == (409, {"detail": detail})
+    missing = app_client.put(f"{url}/999", json={"name": "other"}, headers=headers)
+    assert (missing.status_code, missing.json()) == (404, {"detail": "Token 999 not found"})
+    revoke = app_client.delete(f"{url}/999", headers=headers)
+    assert (revoke.status_code, revoke.json()) == (404, {"detail": "Token not found"})

@@ -11,6 +11,15 @@ class AccessDenied(PermissionError):
         super().__init__(message)
 
 
+class TokenError(ValueError):
+    """A PAT management refusal, compatible with the repository's ValueError API."""
+
+    def __init__(self, code: str, message: str) -> None:
+        self.code = code
+        self.message = message
+        super().__init__(message)
+
+
 class AuthenticationError(AccessDenied):
     """A credential refusal, translated by the calling transport adapter."""
 

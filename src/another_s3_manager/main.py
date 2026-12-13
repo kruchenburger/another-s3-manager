@@ -52,7 +52,6 @@ from starlette.datastructures import Headers
 import another_s3_manager.config as config_module
 from another_s3_manager import move_jobs, storage, web_base
 from another_s3_manager import users as users_module
-from another_s3_manager.api_tokens import count_active_tokens
 from another_s3_manager.auth import (
     apply_oidc_cookie_operations,
     clear_session_cookie,
@@ -65,6 +64,7 @@ from another_s3_manager.auth import (
     log_cookie_mode,
     map_web_auth_error,
     map_web_oidc_error,
+    map_web_token_error,
     oidc_start_error_page,
     oidc_transaction_cookies,
     require_password_current,
@@ -1018,7 +1018,7 @@ def _check_metrics_auth(request: Request) -> None:
 # mutation) means the gauge can never drift out of sync with its source of truth
 # (the database, or config.json for roles_gauge).
 auth_bans_active.set_function(lambda: float(len(load_bans())))
-mcp_active_tokens.set_function(lambda: float(count_active_tokens()))
+mcp_active_tokens.set_function(lambda: float(access_service.count_active_tokens()))
 users_gauge.set_function(lambda: float(count_users()))
 roles_gauge.set_function(lambda: float(len(load_config(force_reload=False).get("roles", []))))
 
@@ -1292,13 +1292,10 @@ async def list_users(current_user: Dict[str, Any] = Depends(get_current_admin_us
 
 def _validate_role_grants(roles: list[str]) -> None:
     """Validate requested grants while the caller holds role_grants_lock."""
-    names = {r["name"] for r in load_config(force_reload=True).get("roles", []) if r.get("name")}
-    unknown = list(dict.fromkeys(name for name in roles if name not in names))
-    if unknown:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Unknown role(s): {', '.join(unknown)}. Create the role first or remove it from the list.",
-        )
+    try:
+        access_service.validate_role_grants(roles, load_config(force_reload=True))
+    except access_service.AccessDenied as error:
+        raise _account_error(error) from None
 
 
 @app.post("/api/admin/users")
@@ -1517,33 +1514,13 @@ async def update_my_default_role(
 # Token CRUD helpers
 # ---------------------------------------------------------------------------
 
-from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
-
-from another_s3_manager import api_tokens as token_svc
-from another_s3_manager.models import User as UserModel
-
-
-def _get_user_id_by_username(username: str) -> int:
-    """Return the DB primary-key id for the given username.
-
-    Raises HTTPException 404 if the user is not found.
-    """
-    from another_s3_manager.database import session_scope
-
-    with session_scope() as session:
-        row = session.execute(select(UserModel).where(UserModel.username == username)).scalar_one_or_none()
-        if row is None:
-            raise HTTPException(status_code=404, detail="User not found")
-        return row.id
-
 
 def _serialize_token(t, owner_username: Optional[str] = None) -> dict:
     """Serialize an ApiToken ORM row to a plain dict (no token_hash, no plaintext)."""
 
     # SQLite drops tzinfo on storage even though our DateTime columns declare
     # timezone=True; values come back naive. Since we always *write* UTC
-    # (api_tokens._utcnow → datetime.now(UTC)), force a 'Z' suffix on the
+    # (access.tokens._utcnow → datetime.now(UTC)), force a 'Z' suffix on the
     # serialized ISO so the browser parses it as UTC instead of local time.
     # Without this, the React UI showed "Last used 2 hours ago" right after
     # using a token from a UTC+2 browser.
@@ -1579,14 +1556,11 @@ async def get_my_tokens(current_user: Dict[str, Any] = Depends(get_current_user)
 
     Returns tokens, used count, and per-user limit. Never returns token_plaintext.
     """
-    user_id = _get_user_id_by_username(current_user["username"])
-    tokens = token_svc.list_tokens_for_user(user_id, include_revoked=False)
-    used = token_svc.count_active_tokens_for_user(user_id)
-    return {
-        "tokens": [_serialize_token(t) for t in tokens],
-        "used": used,
-        "limit": token_svc.PER_USER_TOKEN_LIMIT,
-    }
+    try:
+        tokens, used, limit = access_service.list_account_tokens(current_user)
+    except access_service.TokenError as error:
+        raise map_web_token_error(error) from None
+    return {"tokens": [_serialize_token(t) for t in tokens], "used": used, "limit": limit}
 
 
 @app.post("/api/me/tokens")
@@ -1600,13 +1574,10 @@ async def create_my_token(
     Returns token metadata + token_plaintext exactly once. Store it immediately —
     it cannot be retrieved again.
     """
-    user_id = _get_user_id_by_username(current_user["username"])
     try:
-        token, plaintext = token_svc.create_token(user_id, payload.name, payload.is_read_only, payload.max_read_bytes)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc))
-    except IntegrityError:
-        raise HTTPException(status_code=409, detail=f"Token name '{payload.name}' already exists")
+        token, plaintext = access_service.create_account_token(current_user, **payload.model_dump())
+    except access_service.TokenError as error:
+        raise map_web_token_error(error) from None
     return {**_serialize_token(token), "token_plaintext": plaintext}
 
 
@@ -1620,13 +1591,10 @@ async def delete_my_token(
 
     Returns 403 if the token belongs to another user, 404 if not found.
     """
-    user_id = _get_user_id_by_username(current_user["username"])
     try:
-        token_svc.revoke_token(token_id, by_user_id=user_id, by_is_admin=False)
-    except PermissionError:
-        raise HTTPException(status_code=403, detail="You can only revoke your own tokens")
-    except ValueError:
-        raise HTTPException(status_code=404, detail="Token not found")
+        access_service.revoke_account_token(current_user, token_id)
+    except access_service.TokenError as error:
+        raise map_web_token_error(error, revoke=True) from None
     return {"ok": True}
 
 
@@ -1642,26 +1610,10 @@ async def update_my_token(
     Returns 400 on empty body or out-of-range max_read_bytes, 403 for non-owner,
     404 for missing or revoked tokens, 409 on name collision.
     """
-    user_id = _get_user_id_by_username(current_user["username"])
     try:
-        updated = token_svc.update_token(
-            token_id=token_id,
-            by_user_id=user_id,
-            by_is_admin=False,
-            name=payload.name,
-            is_read_only=payload.is_read_only,
-            max_read_bytes=payload.max_read_bytes,
-        )
-    except PermissionError:
-        raise HTTPException(status_code=403, detail="You can only update your own tokens")
-    except IntegrityError:
-        raise HTTPException(status_code=409, detail=f"Token name '{payload.name}' already exists")
-    except ValueError as exc:
-        msg = str(exc)
-        if "no fields to update" in msg or "out of range" in msg:
-            raise HTTPException(status_code=400, detail=msg)
-        # "not found" or "is revoked" -> 404 (revoked tokens are treated as gone)
-        raise HTTPException(status_code=404, detail=msg)
+        updated, _ = access_service.update_account_token(current_user, token_id, **payload.model_dump())
+    except access_service.TokenError as error:
+        raise map_web_token_error(error) from None
     return _serialize_token(updated)
 
 
@@ -1676,10 +1628,11 @@ async def admin_list_tokens(current_user: Dict[str, Any] = Depends(get_current_u
 
     Each entry includes owner_username for display in the admin panel.
     """
-    if not current_user.get("is_admin", False):
-        raise HTTPException(status_code=403, detail="Admin access required")
-    rows = token_svc.list_all_tokens(include_revoked=False)
-    return {"tokens": [_serialize_token(t, owner_username=u.username) for t, u in rows]}
+    try:
+        rows = access_service.list_all_account_tokens(current_user)
+    except access_service.TokenError as error:
+        raise map_web_token_error(error) from None
+    return {"tokens": [_serialize_token(t, owner_username=username) for t, username in rows]}
 
 
 @app.post("/api/admin/tokens")
@@ -1693,25 +1646,12 @@ async def admin_create_token(
     Requires user_id (not username) in the request body; the caller (SPA)
     must resolve username→id from the users list before calling this endpoint.
     """
-    if not current_user.get("is_admin", False):
-        raise HTTPException(status_code=403, detail="Admin access required")
-    # Validate that the target user exists before attempting to create the token.
-    # Without this check, a bogus user_id triggers an FK IntegrityError which
-    # the except-block below would incorrectly map to 409 "Token name already exists".
-    from another_s3_manager.database import session_scope
-
-    with session_scope() as _session:
-        user_exists = _session.execute(select(UserModel.id).where(UserModel.id == payload.user_id)).scalar_one_or_none()
-    if user_exists is None:
-        raise HTTPException(status_code=404, detail=f"User with id {payload.user_id} not found")
     try:
-        token, plaintext = token_svc.create_token(
-            payload.user_id, payload.name, payload.is_read_only, payload.max_read_bytes
+        token, plaintext = access_service.create_account_token(
+            current_user, target_user_id=payload.user_id, **payload.model_dump(exclude={"user_id"})
         )
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc))
-    except IntegrityError:
-        raise HTTPException(status_code=409, detail=f"Token name '{payload.name}' already exists for this user")
+    except access_service.TokenError as error:
+        raise map_web_token_error(error, admin=True) from None
     return {**_serialize_token(token), "token_plaintext": plaintext}
 
 
@@ -1722,13 +1662,10 @@ async def admin_delete_token(
     csrf_verified: bool = Depends(verify_csrf_token),
 ):
     """Revoke any token regardless of owner (admin only)."""
-    if not current_user.get("is_admin", False):
-        raise HTTPException(status_code=403, detail="Admin access required")
     try:
-        # by_is_admin=True bypasses owner check; by_user_id is irrelevant when admin.
-        token_svc.revoke_token(token_id, by_user_id=0, by_is_admin=True)
-    except ValueError:
-        raise HTTPException(status_code=404, detail="Token not found")
+        access_service.revoke_account_token(current_user, token_id, as_admin=True)
+    except access_service.TokenError as error:
+        raise map_web_token_error(error, revoke=True) from None
     return {"ok": True}
 
 
@@ -1745,44 +1682,12 @@ async def admin_update_token(
     SPA can patch its cache in place. 400 on bad input, 404 on missing/revoked,
     409 on name collision.
     """
-    if not current_user.get("is_admin", False):
-        raise HTTPException(status_code=403, detail="Admin access required")
-
-    actor_user_id = _get_user_id_by_username(current_user["username"])
     try:
-        updated = token_svc.update_token(
-            token_id=token_id,
-            by_user_id=actor_user_id,
-            by_is_admin=True,
-            name=payload.name,
-            is_read_only=payload.is_read_only,
-            max_read_bytes=payload.max_read_bytes,
+        updated, owner_username = access_service.update_account_token(
+            current_user, token_id, as_admin=True, **payload.model_dump()
         )
-    except IntegrityError:
-        raise HTTPException(status_code=409, detail=f"Token name '{payload.name}' already exists for this user")
-    except ValueError as exc:
-        msg = str(exc)
-        if "no fields to update" in msg or "out of range" in msg:
-            raise HTTPException(status_code=400, detail=msg)
-        # "not found" or "is revoked" -> 404 (revoked tokens are treated as gone)
-        raise HTTPException(status_code=404, detail=msg)
-
-    # Mirror admin_list_tokens shape: include owner_username for the admin SPA.
-    # owner_username is part of the admin response contract — we 404 explicitly
-    # if the user vanished between update and lookup (extremely rare given FK
-    # CASCADE + single-worker SQLite, but the alternative — silently omitting
-    # the key from the JSON — would mislead the SPA cache patch logic).
-    from another_s3_manager.database import session_scope
-
-    with session_scope() as session:
-        owner_username = session.execute(
-            select(UserModel.username).where(UserModel.id == updated.user_id)
-        ).scalar_one_or_none()
-    if owner_username is None:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Owner of token {token_id} no longer exists",
-        )
+    except access_service.TokenError as error:
+        raise map_web_token_error(error, admin=True) from None
     return _serialize_token(updated, owner_username=owner_username)
 
 
