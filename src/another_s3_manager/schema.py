@@ -1,14 +1,17 @@
-"""Run the schema upgrade before application startup."""
+"""Inspect and migrate the database for startup and the console."""
 
 import logging
+import os
 import re
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote, quote_plus
 
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import Connection, UniqueConstraint, inspect, select, text
+from alembic.script import ScriptDirectory
+from sqlalchemy import Connection, UniqueConstraint, inspect, text
 
 from another_s3_manager import database
 from another_s3_manager.models import Base
@@ -16,14 +19,37 @@ from another_s3_manager.models import Base
 logger = logging.getLogger(__name__)
 _MIGRATION_KEY = 0x41534D5F534348
 _TABLES = frozenset(Base.metadata.tables)
+_COUNT_ORDER = ("users", "user_roles", "api_tokens", "bans", "user_identities", "oidc_login_transactions")
+_NEEDS_MIGRATION = (
+    "The database schema is not up to date and ASM_DB_MIGRATE_ON_START is false. Stop ASM and run: asm db migrate"
+)
+
+
+@dataclass(frozen=True)
+class DatabaseStatus:
+    target: str
+    revision: str | None
+    counts: tuple[tuple[str, int], ...] = ()
 
 
 class DatabaseStartupError(RuntimeError):
-    """Safe diagnostic for the startup adapter."""
+    """Safe diagnostic for the startup and console adapters."""
+
+    def __init__(self, message: str, *, cli_message: str | None = None):
+        super().__init__(message)
+        self.cli_message = cli_message or message
+
+
+def _migrate_on_start() -> bool:
+    value = os.getenv("ASM_DB_MIGRATE_ON_START", "true")
+    if value not in ("true", "false"):
+        raise DatabaseStartupError("ASM_DB_MIGRATE_ON_START must be true or false.")
+    return value == "true"
 
 
 def check_startup_database() -> None:
     """Reject unsupported targets before Access initializes its engine."""
+    _migrate_on_start()
     try:
         database.get_engine(for_startup=True)
     except database.DatabaseError as error:
@@ -60,14 +86,8 @@ def _migration_lock(connection: Connection, timeout: int) -> None:
     raise DatabaseStartupError(f"Another ASM process is still migrating the database after {timeout} s.")
 
 
-def _require_innodb(connection: Connection, tables: set | frozenset) -> None:
-    if connection.dialect.name != "mysql":
-        return
-    engines = dict(
-        connection.exec_driver_sql(
-            "SELECT TABLE_NAME, ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()"
-        ).all()
-    )
+def _require_innodb(query, tables: set | frozenset) -> None:
+    engines = dict(query("SELECT TABLE_NAME, ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()"))
     for name in sorted(tables):
         engine = engines.get(name)
         if engine != "InnoDB":
@@ -76,42 +96,51 @@ def _require_innodb(connection: Connection, tables: set | frozenset) -> None:
             )
 
 
-def _any_data(connection: Connection, tables: list[str]) -> bool:
-    # A foreign table may not have any of the modeled columns.
-    return any(connection.scalar(select(1).select_from(Base.metadata.tables[t]).limit(1)) for t in tables)
-
-
 def schema_state(connection: Connection) -> str | None:
-    """Return the server revision or None for a fresh database. Never repair remnants."""
+    """Return the revision or None for a fresh database. Never repair remnants."""
     names = set(inspect(connection).get_table_names())
+    return _classify(connection.dialect.name, names, lambda sql: connection.exec_driver_sql(sql).all())
+
+
+def _classify(backend: str, names: set[str], query) -> str | None:
+    found = sorted(_TABLES & names)
+
+    def any_data() -> bool:
+        # Only model table names enter SQL. A foreign table may lack every modeled column.
+        return any(query(f"SELECT 1 FROM {table} LIMIT 1") for table in found)
+
     if "alembic_version" not in names:
-        found = sorted(_TABLES & names)
         if not found:
             return None
-        has_data = _any_data(connection, found)
         advice = (
             "Some hold data: point DATABASE_URL at an empty database or restore a complete ASM backup."
-            if has_data
+            if any_data()
             else "They are all empty: drop them and start again."
         )
         raise DatabaseStartupError(
             f"The database has tables with ASM's names ({', '.join(found)}) but no ASM schema version. {advice}"
         )
-    rows = connection.exec_driver_sql("SELECT version_num FROM alembic_version").all()
-    # MySQL commits each DDL statement, so a bootstrap interrupted inside the
-    # stamp leaves an empty version table. With no data anywhere, a fresh start loses nothing.
-    if not rows and not _any_data(connection, sorted(_TABLES & names)):
-        raise DatabaseStartupError(
-            "The schema was created incompletely (the schema version table is empty). "
-            "Drop ASM's tables and start again."
-        )
+    rows = query("SELECT version_num FROM alembic_version")
     if len(rows) != 1:
-        raise DatabaseStartupError(
+        message = (
             f"The schema version table has {len(rows)} rows; ASM needs exactly one. Restore a complete ASM backup."
         )
+        # Preserve startup's recovery advice for an interrupted stamp with no data.
+        # Both CLI commands report the exact row count even in this case.
+        if not rows and not any_data():
+            raise DatabaseStartupError(
+                "The schema was created incompletely (the schema version table is empty). "
+                "Drop ASM's tables and start again.",
+                cli_message=message,
+            )
+        raise DatabaseStartupError(message)
     revision = rows[0][0]
     # All earlier revisions are SQLite-only. There is no older server baseline.
     if revision != database.SCHEMA_HEAD:
+        if backend == "sqlite":
+            scripts = ScriptDirectory.from_config(_alembic_config())
+            if any(script.revision == revision for script in scripts.walk_revisions()):
+                return revision
         raise DatabaseStartupError(
             f"The database schema is at revision {revision}, which this ASM version does not know. "
             "A newer ASM created it: run that version or restore a backup."
@@ -122,8 +151,54 @@ def schema_state(connection: Connection) -> str | None:
             f"The database is marked as revision {revision} but the table {min(missing)} is missing. "
             "Restore a complete ASM backup."
         )
-    _require_innodb(connection, _TABLES | {"alembic_version"})
+    if backend == "mysql":
+        _require_innodb(query, _TABLES | {"alembic_version"})
     return revision
+
+
+_TABLE_QUERIES = {
+    "sqlite": "SELECT name FROM sqlite_master WHERE type = 'table'",
+    "postgresql": "SELECT relname FROM pg_catalog.pg_class WHERE relkind IN ('r', 'p') AND pg_catalog.pg_table_is_visible(oid) AND relpersistence <> 't'",
+    "mysql": "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE'",
+}
+
+
+def _read_status(cursor, backend: str, target: str, *, count: bool = True) -> DatabaseStatus:
+    def query(sql):
+        cursor.execute(sql)
+        return cursor.fetchall()
+
+    if cursor is None:
+        return DatabaseStatus(target, None)
+    names = {row[0] for row in query(_TABLE_QUERIES[backend])}
+    revision = _classify(backend, names, query)
+    counts = ()
+    if count and revision == database.SCHEMA_HEAD:
+        counts = tuple((table, query(f"SELECT COUNT(*) FROM {table}")[0][0]) for table in _COUNT_ORDER)
+    return DatabaseStatus(target, revision, counts)
+
+
+def _sqlite_status(path: str, *, count: bool) -> DatabaseStatus:
+    with database.sqlite_reader(Path(path)) as cursor:
+        return _read_status(cursor, "sqlite", f"sqlite at {path}", count=count)
+
+
+def database_status() -> DatabaseStatus:
+    """Inspect one resolved destination without starting the application or migrating."""
+    try:
+        url = database.resolve_database_url(read_only=True)
+        backend = url.get_backend_name()
+        if backend == "sqlite":
+            return _sqlite_status(url.database, count=True)
+        target = database.database_target(url).split("://", 1)[1]
+        with database.server_reader(url) as (cursor, version):
+            return _read_status(cursor, backend, f"{backend} {version} at {target}")
+    except DatabaseStartupError:
+        raise
+    except database.DatabaseError as error:
+        raise DatabaseStartupError(str(error)) from None
+    except Exception as error:
+        raise DatabaseStartupError(f"Database inspection failed ({type(error).__name__}).") from None
 
 
 def _incomplete(obj: str) -> None:
@@ -176,7 +251,8 @@ def _verify_schema(connection: Connection) -> None:
     missing = _TABLES - set(inspector.get_table_names())
     if missing:
         _incomplete(min(missing))
-    _require_innodb(connection, _TABLES)
+    if connection.dialect.name == "mysql":
+        _require_innodb(lambda sql: connection.exec_driver_sql(sql).all(), _TABLES)
     for table in Base.metadata.sorted_tables:
         name = table.name
         actual = {c["name"]: (c["nullable"], getattr(c["type"], "length", None)) for c in inspector.get_columns(name)}
@@ -213,22 +289,25 @@ def _verify_schema(connection: Connection) -> None:
             _incomplete(f"{name} unique keys")
 
 
-def _ensure_server(connection: Connection, cfg: Config, lock_timeout: int) -> None:
+def _ensure_server(connection: Connection, cfg: Config, lock_timeout: int, migrate: bool) -> str | None:
     _migration_lock(connection, lock_timeout)
     with connection.begin():
-        created = schema_state(connection) is None
-        if created:
+        previous = schema_state(connection)
+        if previous is None:
+            if not migrate:
+                raise DatabaseStartupError(_NEEDS_MIGRATION)
             Base.metadata.create_all(connection, checkfirst=False)
             _verify_schema(connection)
             cfg.attributes["verified_server_schema"] = True
             command.stamp(cfg, database.SCHEMA_HEAD)
             if schema_state(connection) != database.SCHEMA_HEAD:
                 _incomplete("alembic_version")
-    if created:
+    if previous is None:
         logger.info("Schema created at %s.", database.SCHEMA_HEAD)
     version = ".".join(map(str, connection.dialect.server_version_info))
     target = database.database_target(connection.engine.url).split("://", 1)[1]
     logger.info("database: %s %s at %s", connection.dialect.name, version, target)
+    return previous
 
 
 def _schema_diagnostic(connection: Connection, error: Exception) -> str:
@@ -243,8 +322,8 @@ def _schema_diagnostic(connection: Connection, error: Exception) -> str:
     return f"Database schema operation failed ({type(cause).__name__}): {' '.join(message.split())}"
 
 
-def ensure_schema(*, lock_timeout: int = 60) -> None:
-    """Upgrade SQLite or bootstrap the server under its session lock.
+def _alembic_config() -> Config:
+    """Build the shared configuration for upgrades and SQLite revision lookup.
 
     Looks for alembic.ini and migrations/ in the current working directory.
     Local dev: run from repo root, both are present.
@@ -265,18 +344,39 @@ def ensure_schema(*, lock_timeout: int = 60) -> None:
     # Skip env.py's fileConfig at startup. Its default disable_existing_loggers
     # would silence the application and uvicorn and replace the root handlers.
     cfg.config_file_name = None
+    return cfg
+
+
+def ensure_schema(*, lock_timeout: int = 60, explicit: bool = False) -> str | None:
+    """Check or migrate the schema and return its previous revision (None for a new database)."""
+    migrate = explicit or _migrate_on_start()
     try:
-        connection = database.migration_connection()
+        url = database.startup_url(read_only=not migrate)
+        if not migrate and url.get_backend_name() == "sqlite":
+            status = _sqlite_status(url.database, count=False)
+            if status.revision != database.SCHEMA_HEAD:
+                raise DatabaseStartupError(_NEEDS_MIGRATION)
+            logger.info("database: %s", status.target)
+            return status.revision
+        cfg = _alembic_config()
+        connection = database.migration_connection(url=url)
+    except DatabaseStartupError:
+        raise
     except database.DatabaseError as error:
         raise DatabaseStartupError(str(error)) from None
+    except Exception as error:
+        raise DatabaseStartupError(f"Database schema operation failed ({type(error).__name__}).") from None
     with connection:
         cfg.attributes["connection"] = connection
-        if connection.dialect.name == "sqlite":
-            command.upgrade(cfg, "head")
-            logger.info("database: sqlite at %s", connection.engine.url.database)
-            return
         try:
-            _ensure_server(connection, cfg, lock_timeout)
+            if connection.dialect.name == "sqlite":
+                previous = schema_state(connection)
+                # End reflection's autobegin before Alembic changes foreign_keys.
+                connection.rollback()
+                command.upgrade(cfg, "head")
+                logger.info("database: sqlite at %s", connection.engine.url.database)
+                return previous
+            return _ensure_server(connection, cfg, lock_timeout, migrate)
         except DatabaseStartupError:
             raise
         except Exception as error:

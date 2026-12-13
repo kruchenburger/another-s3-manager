@@ -29,6 +29,7 @@ for name in DATABASE_AND_STORAGE_ENV_NAMES:
 
 
 DB_ENGINE_FILES = {
+    "tests/test_cli_db.py",
     "tests/test_database_url.py",
     "tests/test_db_engine_sanity.py",
     "tests/test_schema_bootstrap.py",
@@ -52,6 +53,12 @@ DB_ENGINE_FILES = {
     "tests/test_default_role.py",
 }
 DB_ENGINE_REQUIRED = {
+    "tests/test_cli_db.py::test_database_commands",
+    "tests/test_cli_db.py::test_server_rejects_sqlite_history",
+    *{
+        f"tests/test_cli_db.py::test_broken_schema[{case}]"
+        for case in ("partial", "missing", "unknown", "zero", "multiple")
+    },
     "tests/test_db_engine_sanity.py::test_db_engine_sanity",
     "tests/access/test_access_oidc_identity.py::test_identity_and_username_races_have_no_ghosts",
     "tests/access/test_access_oidc_identity.py::test_collision_preserves_case_insensitive_local_admin",
@@ -79,6 +86,7 @@ DB_ENGINE_REQUIRED = {
     *{f"tests/test_database_write_lock.py::test_invalid_head[{case}]" for case in ("zero", "multiple", "wrong")},
 }
 _MYSQL_REQUIRED = {
+    "tests/test_cli_db.py::test_mysql_requires_innodb",
     "tests/test_database_write_lock.py::test_metadata_timeout",
     "tests/test_database_write_lock.py::test_requires_innodb[users]",
     "tests/test_database_write_lock.py::test_requires_innodb[alembic_version]",

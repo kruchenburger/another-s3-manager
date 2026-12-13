@@ -451,6 +451,12 @@ jobs:
           docker run --rm asm:pr-check python -c "import psycopg, pymysql"
           docker image inspect asm:pr-check --format 'Image size: {{.Size}} bytes'
 
+      - name: Check database CLI on a fresh image
+        shell: bash
+        run: |
+          status=$(docker run --rm asm:pr-check asm db status)
+          grep -Ex 'schema:[[:space:]]+not initialised' <<< "$status"
+
       - name: Verify SQLite rollback to 1.4.2
         shell: bash
         run: |
