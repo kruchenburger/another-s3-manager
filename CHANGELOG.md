@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Resizable sidebar (ASM-90).** Drag the file-browser sidebar's right edge to
+  make it 200–480 px wide (at most half the window), so long role and bucket
+  names fit. The width is remembered per browser; double-click the edge to go
+  back to 260 px. The edge is a keyboard-focusable separator: arrow keys change
+  the width, Home/End jump to the limits and Enter resets it. Collapsing still
+  shrinks the sidebar to icons and expanding restores the chosen width.
+
 ## [1.5.0] - 2026-12-13
 
 ### Added
