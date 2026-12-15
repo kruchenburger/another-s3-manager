@@ -5,6 +5,13 @@ import { Outlet, useLocation } from "react-router-dom";
 import { AppHeader } from "@/components/AppShell/AppHeader";
 import { Sidebar } from "@/components/Sidebar/Sidebar";
 import { storageKey } from "@/app/basePath";
+import { SidebarResizeHandle } from "@/components/AppShell/SidebarResizeHandle";
+import resizeClasses from "@/components/AppShell/SidebarResizeHandle.module.css";
+import {
+  SIDEBAR_COLLAPSED_WIDTH,
+  SIDEBAR_DEFAULT_WIDTH,
+  useSidebarWidth,
+} from "@/components/AppShell/useSidebarWidth";
 
 const COLLAPSED_KEY = storageKey("sidebar:collapsed");
 
@@ -43,6 +50,16 @@ export function AppShellLayout({
     return localStorage.getItem(COLLAPSED_KEY) === "true";
   });
   const collapsed = forceExpanded ? false : collapsedPref;
+  const sidebarWidth = useSidebarWidth();
+  // The admin shell keeps its fixed width; only the expanded file-browser
+  // sidebar is resizable. Collapsing does not touch the chosen width, so
+  // expanding again restores it.
+  const resizable = !forceExpanded && !collapsed;
+  const navbarWidth = forceExpanded
+    ? SIDEBAR_DEFAULT_WIDTH
+    : collapsed
+      ? SIDEBAR_COLLAPSED_WIDTH
+      : sidebarWidth.width;
 
   const toggleCollapsed = () => {
     // Honour the JSDoc contract on `forceExpanded`: when the navbar is locked
@@ -62,11 +79,14 @@ export function AppShellLayout({
     <AppShell
       header={{ height: 60 }}
       navbar={{
-        width: collapsed ? 60 : 260,
+        width: navbarWidth,
         breakpoint: "sm",
         collapsed: { mobile: !navOpened },
       }}
       padding="md"
+      // Live width updates while dragging must not lag behind the pointer.
+      transitionDuration={sidebarWidth.isDragging ? 0 : undefined}
+      className={sidebarWidth.isDragging ? resizeClasses.resizing : undefined}
     >
       <AppShell.Header
         style={{
@@ -79,6 +99,7 @@ export function AppShellLayout({
       </AppShell.Header>
       <AppShell.Navbar p={0}>
         {navbar ?? <Sidebar collapsed={collapsed} onToggleCollapsed={toggleCollapsed} />}
+        {resizable && <SidebarResizeHandle {...sidebarWidth} />}
       </AppShell.Navbar>
       <AppShell.Main onClick={closeNav}>{children ?? <Outlet />}</AppShell.Main>
     </AppShell>
