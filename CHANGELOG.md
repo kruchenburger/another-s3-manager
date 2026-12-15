@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-15
+
 ### Added
 
 - **Resizable sidebar (ASM-90).** Drag the file-browser sidebar's right edge to
@@ -1258,7 +1260,8 @@ in _s3_clients_cache` before indexing into it — two separate,
 - CSRF protection
 - Login attempt rate limiting
 
-[Unreleased]: https://github.com/kruchenburger/another-s3-manager/compare/v1.5.0...HEAD
+[Unreleased]: https://github.com/kruchenburger/another-s3-manager/compare/v1.6.0...HEAD
+[1.6.0]: https://github.com/kruchenburger/another-s3-manager/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/kruchenburger/another-s3-manager/compare/v1.4.2...v1.5.0
 [1.4.2]: https://github.com/kruchenburger/another-s3-manager/compare/v1.4.1...v1.4.2
 [1.4.1]: https://github.com/kruchenburger/another-s3-manager/compare/v1.4.0...v1.4.1
