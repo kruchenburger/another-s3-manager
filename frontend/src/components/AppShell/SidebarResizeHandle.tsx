@@ -19,6 +19,7 @@ export function SidebarResizeHandle({
   onPointerDown,
   onPointerMove,
   onPointerUp,
+  onPointerCancel,
 }: SidebarResizeHandleProps) {
   return (
     <Box
@@ -36,7 +37,8 @@ export function SidebarResizeHandle({
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
-      onPointerCancel={onPointerUp}
+      onPointerCancel={onPointerCancel}
+      onLostPointerCapture={onPointerCancel}
       onDoubleClick={reset}
     />
   );

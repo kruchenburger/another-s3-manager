@@ -17,7 +17,9 @@ function widthKey(): string {
 }
 
 function currentViewportWidth(): number {
-  return typeof window === "undefined" ? Number.POSITIVE_INFINITY : window.innerWidth;
+  return typeof window === "undefined"
+    ? Number.POSITIVE_INFINITY
+    : window.innerWidth;
 }
 
 /** Upper bound for the given viewport: 480 px or half the viewport, never below the minimum. */
@@ -26,7 +28,10 @@ export function sidebarMaxWidth(viewportWidth: number): number {
   return Math.max(SIDEBAR_MIN_WIDTH, Math.min(SIDEBAR_MAX_WIDTH, byViewport));
 }
 
-export function clampSidebarWidth(value: number, viewportWidth: number): number {
+export function clampSidebarWidth(
+  value: number,
+  viewportWidth: number,
+): number {
   if (!Number.isFinite(value)) return SIDEBAR_DEFAULT_WIDTH;
   const max = sidebarMaxWidth(viewportWidth);
   return Math.min(max, Math.max(SIDEBAR_MIN_WIDTH, Math.round(value)));
@@ -68,6 +73,8 @@ export interface SidebarWidthState {
   onPointerDown: (event: PointerEvent<HTMLElement>) => void;
   onPointerMove: (event: PointerEvent<HTMLElement>) => void;
   onPointerUp: (event: PointerEvent<HTMLElement>) => void;
+  /** pointercancel / lostpointercapture: coordinates are unreliable, keep the last drag width. */
+  onPointerCancel: (event: PointerEvent<HTMLElement>) => void;
 }
 
 /**
@@ -77,9 +84,15 @@ export interface SidebarWidthState {
  */
 export function useSidebarWidth(): SidebarWidthState {
   const [preferred, setPreferred] = useState<number>(readStoredSidebarWidth);
-  const [viewportWidth, setViewportWidth] = useState<number>(currentViewportWidth);
+  const [viewportWidth, setViewportWidth] =
+    useState<number>(currentViewportWidth);
   const [isDragging, setIsDragging] = useState(false);
-  const drag = useRef<{ startX: number; startWidth: number; pointerId: number } | null>(null);
+  const drag = useRef<{
+    startX: number;
+    startWidth: number;
+    pointerId: number;
+    lastWidth: number;
+  } | null>(null);
   const frame = useRef<number | null>(null);
 
   useEffect(() => {
@@ -144,7 +157,12 @@ export function useSidebarWidth(): SidebarWidthState {
       // would start one; the handle keeps the pointer via capture.
       event.preventDefault();
       event.currentTarget.setPointerCapture?.(event.pointerId);
-      drag.current = { startX: event.clientX, startWidth: width, pointerId: event.pointerId };
+      drag.current = {
+        startX: event.clientX,
+        startWidth: width,
+        pointerId: event.pointerId,
+        lastWidth: width,
+      };
       setIsDragging(true);
     },
     [width],
@@ -158,6 +176,7 @@ export function useSidebarWidth(): SidebarWidthState {
         state.startWidth + (event.clientX - state.startX),
         viewportWidth,
       );
+      state.lastWidth = next;
       // At most one layout update per frame keeps the main area smooth.
       if (frame.current !== null) cancelAnimationFrame(frame.current);
       frame.current = requestAnimationFrame(() => {
@@ -168,8 +187,15 @@ export function useSidebarWidth(): SidebarWidthState {
     [viewportWidth],
   );
 
-  const onPointerUp = useCallback(
-    (event: PointerEvent<HTMLElement>) => {
+  const finishDrag = useCallback(
+    (
+      event: PointerEvent<HTMLElement>,
+      finalWidth: (state: {
+        startX: number;
+        startWidth: number;
+        lastWidth: number;
+      }) => number,
+    ) => {
       const state = drag.current;
       if (!state || event.pointerId !== state.pointerId) return;
       drag.current = null;
@@ -182,9 +208,25 @@ export function useSidebarWidth(): SidebarWidthState {
       }
       setIsDragging(false);
       // Persist the final position once instead of on every move.
-      apply(state.startWidth + (event.clientX - state.startX));
+      apply(finalWidth(state));
     },
     [apply],
+  );
+
+  const onPointerUp = useCallback(
+    (event: PointerEvent<HTMLElement>) =>
+      finishDrag(
+        event,
+        (state) => state.startWidth + (event.clientX - state.startX),
+      ),
+    [finishDrag],
+  );
+
+  // A cancelled or lost pointer may report clientX 0; use the last width seen during the drag.
+  const onPointerCancel = useCallback(
+    (event: PointerEvent<HTMLElement>) =>
+      finishDrag(event, (state) => state.lastWidth),
+    [finishDrag],
   );
 
   return {
@@ -197,5 +239,6 @@ export function useSidebarWidth(): SidebarWidthState {
     onPointerDown,
     onPointerMove,
     onPointerUp,
+    onPointerCancel,
   };
 }

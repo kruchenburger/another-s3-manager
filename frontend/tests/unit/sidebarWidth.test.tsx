@@ -189,6 +189,24 @@ describe("SidebarResizeHandle in AppShellLayout", () => {
       fireEvent.pointerUp(handle, { pointerId: 2, button: 0, isPrimary: true, clientX: 2000 });
       expect(handle).toHaveAttribute("aria-valuenow", "480");
     });
+
+    it("keeps the last dragged width when the pointer is cancelled with clientX 0", () => {
+      vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame"] });
+      try {
+        renderLayout();
+        const handle = screen.getByRole("separator", { name: "Resize sidebar" });
+        fireEvent.pointerDown(handle, { pointerId: 3, button: 0, isPrimary: true, clientX: 260 });
+        fireEvent.pointerMove(handle, { pointerId: 3, button: 0, isPrimary: true, clientX: 340 });
+        act(() => {
+          vi.advanceTimersToNextFrame();
+        });
+        fireEvent.pointerCancel(handle, { pointerId: 3, button: 0, isPrimary: true, clientX: 0 });
+        expect(handle).toHaveAttribute("aria-valuenow", "340");
+        expect(localStorage.getItem(KEY)).toBe("340");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 
   it("hides the handle while collapsed and keeps the chosen width for later", () => {
