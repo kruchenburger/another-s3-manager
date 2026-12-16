@@ -49,4 +49,29 @@ describe("CreateTokenModal", () => {
       ),
     );
   });
+  it("preselects the only available user in admin mode", async () => {
+    const onSubmit = vi.fn();
+    renderWith({ onSubmit, adminMode: true, availableUsers: [{ id: 7, username: "kits" }] });
+    fireEvent.change(screen.getByLabelText(/name/i), { target: { value: "x" } });
+    fireEvent.submit(document.querySelector("form")!);
+    await waitFor(() =>
+      expect(onSubmit).toHaveBeenCalledWith({ name: "x", is_read_only: true, max_read_bytes: 1048576 }, 7),
+    );
+  });
+
+  it("leaves the picker empty when several users are available", async () => {
+    const onSubmit = vi.fn();
+    renderWith({
+      onSubmit,
+      adminMode: true,
+      availableUsers: [
+        { id: 7, username: "kits" },
+        { id: 8, username: "ma" },
+      ],
+    });
+    fireEvent.change(screen.getByLabelText(/name/i), { target: { value: "x" } });
+    fireEvent.submit(document.querySelector("form")!);
+    await waitFor(() => expect(screen.getByText(/pick a user/i)).toBeInTheDocument());
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
 });

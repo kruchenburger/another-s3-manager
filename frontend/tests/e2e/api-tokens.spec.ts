@@ -119,15 +119,13 @@ test.describe("API tokens self-serve flow", () => {
       .getByRole("button", { name: /issue token on behalf/i })
       .click();
 
-    // CreateTokenModal opens (separate dialog). Fill name + pick the user
-    // (Mantine Select doesn't auto-select even when availableUsers has 1
-    // entry — the form validator requires user_id to be non-null) + submit.
+    // CreateTokenModal opens (separate dialog). Opened from one user's card,
+    // the picker already holds that user; fill the name and submit.
     const onBehalfName = `e2e-on-behalf-${Date.now()}`;
     const createDialog = page
       .getByRole("dialog")
       .filter({ hasText: /create mcp token/i });
-    await createDialog.getByLabel("User").click();
-    await page.getByRole("option", { name: ADMIN_USER }).click();
+    await expect(createDialog.getByLabel("User")).toHaveValue(ADMIN_USER);
     await createDialog.getByLabel("Name").fill(onBehalfName);
     await createDialog.getByRole("button", { name: /^create$/i }).click();
 

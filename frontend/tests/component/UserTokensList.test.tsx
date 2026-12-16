@@ -86,8 +86,8 @@ describe("UserTokensList", () => {
     fireEvent.click(
       await screen.findByRole("button", { name: /issue token on behalf/i }),
     );
-    fireEvent.click(screen.getByPlaceholderText(/pick the user/i));
-    fireEvent.click(await screen.findByRole("option", { name: "alice" }));
+    // Opened from alice's card, the picker already holds alice.
+    expect(screen.getByPlaceholderText(/pick the user/i)).toHaveValue("alice");
     fireEvent.change(screen.getByPlaceholderText(/claude desktop/i), {
       target: { value: "agent" },
     });

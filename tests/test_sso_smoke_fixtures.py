@@ -163,6 +163,10 @@ def test_authentik_id_token_group_scope_matches_documented_rules():
     assert {"claim": "groups", "value": "data-team", "roles": ["reader"]} in cfg["auth"]["oidc"]["role_mapping"][
         "rules"
     ]
+    # Keycloak's default mapper emits the full path; the flat rule above serves Authentik.
+    for path in ("docker/sso/asm/config.json", "docker/sso/asm/config.initial.json"):
+        rules = read_json(path)["auth"]["oidc"]["role_mapping"]["rules"]
+        assert {"claim": "groups", "value": "/data-team", "roles": ["reader"]} in rules
 
 
 def test_callbacks_and_canonical_issuers_match_fixture_environment():

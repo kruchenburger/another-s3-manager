@@ -36,7 +36,13 @@ export function CreateTokenFormFields({
   availableUsers = [],
 }: CreateTokenFormFieldsProps) {
   const form = useForm<{ name: string; is_read_only: boolean; max_read_mb: number; user_id: string | null }>({
-    initialValues: { name: "", is_read_only: true, max_read_mb: 1, user_id: null },
+    initialValues: {
+      name: "",
+      is_read_only: true,
+      max_read_mb: 1,
+      // Opened from one user's card the picker has a single option: preselect it.
+      user_id: adminMode && availableUsers.length === 1 ? String(availableUsers[0].id) : null,
+    },
     validate: {
       name: (v) => (v.trim().length === 0 ? "Name is required" : null),
       max_read_mb: (v) =>

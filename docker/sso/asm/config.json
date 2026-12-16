@@ -66,6 +66,13 @@
           },
           {
             "claim": "groups",
+            "value": "/data-team",
+            "roles": [
+              "reader"
+            ]
+          },
+          {
+            "claim": "groups",
             "value": "data-team",
             "roles": [
               "reader"
