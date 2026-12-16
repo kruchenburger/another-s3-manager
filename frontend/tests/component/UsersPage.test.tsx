@@ -331,6 +331,29 @@ describe("UsersPage", () => {
     expect(within(adminRow).queryByText(/^SSO /)).not.toBeInTheDocument();
   });
 
+  it("shows only the SSO source badge for a plain linked SSO account", async () => {
+    vi.mocked(listUsers).mockResolvedValue({
+      ...TWO_USERS,
+      users: [
+        TWO_USERS.users[0],
+        {
+          ...TWO_USERS.users[1],
+          auth_source: "oidc" as const,
+          sso_link: {
+            state: "linked" as const,
+            subject: "sub-1",
+            email: "alice@example.com",
+            last_login_at: "2026-12-10T10:00:00Z",
+          },
+        },
+      ],
+    });
+    renderPage();
+    const aliceRow = await findUserRow("alice");
+    expect(within(aliceRow).getByText("SSO")).toBeInTheDocument();
+    expect(within(aliceRow).queryByText("SSO linked")).not.toBeInTheDocument();
+  });
+
   it("renders a warning EmptyState when listUsers fails", async () => {
     vi.mocked(listUsers).mockRejectedValueOnce(new Error("boom"));
     renderPage();

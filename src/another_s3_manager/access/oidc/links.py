@@ -48,7 +48,7 @@ def utc(value):
     return value
 
 
-def _iso(value):
+def iso(value):
     value = utc(value)
     return value.isoformat() if isinstance(value, datetime) else None
 
@@ -111,11 +111,16 @@ def identity_of(session, user_id):
 
 
 def link_state(user, identity, issuer, now):
-    """The admin-facing state of one account from its row and its single identity row."""
+    """The admin-facing state of one account from its row and its single identity row.
+
+    With SSO not configured (no issuer) there is nothing to compare against, so rows are
+    reported as `pending`/`linked` rather than as an issuer change.
+    """
     if identity is None:
         return "none"
+    issuer_changed = bool(issuer) and identity.issuer != issuer
     if is_pending(identity):
-        if identity.issuer != issuer:
+        if issuer_changed:
             return "pending_issuer_changed"
         if now >= utc(identity.last_login_at):
             return "pending_expired"
@@ -123,7 +128,7 @@ def link_state(user, identity, issuer, now):
             return "pending_invalidated"
         return "pending"
     if user.auth_source == "oidc":
-        return "linked" if identity.issuer == issuer else "linked_issuer_changed"
+        return "linked_issuer_changed" if issuer_changed else "linked"
     return "retained"
 
 
@@ -136,13 +141,13 @@ def projection(user, identity, issuer, now):
         if state == "pending_issuer_changed":
             result["issuer_host"] = issuer_host(identity.issuer)
         else:
-            result["expires_at"] = _iso(identity.last_login_at)
+            result["expires_at"] = iso(identity.last_login_at)
     elif state == "linked":
         result["issuer_host"] = issuer_host(identity.issuer)
         result["subject"] = identity.subject
         if identity.email_at_link:
             result["email"] = identity.email_at_link
-        result["last_login_at"] = _iso(identity.last_login_at)
+        result["last_login_at"] = iso(identity.last_login_at)
     elif state in {"linked_issuer_changed", "retained"}:
         result["issuer_host"] = issuer_host(identity.issuer)
         result["subject"] = identity.subject
@@ -160,6 +165,40 @@ def projections_for_admin(session, issuer, now):
 def real_identity(identity, issuer):
     """A non-pending identity of the current issuer."""
     return identity is not None and not is_pending(identity) and identity.issuer == issuer
+
+
+def real_identities(session, issuer, exclude_user_ids, limit):
+    """SSO accounts with a real identity of `issuer`, newest SSO login first: (user, identity) pairs."""
+    query = (
+        select(User, UserIdentity)
+        .join(UserIdentity, UserIdentity.user_id == User.id)
+        .where(
+            User.auth_source == "oidc",
+            User.id.not_in(list(exclude_user_ids)),
+            UserIdentity.issuer == issuer,
+            ~UserIdentity.subject.startswith(PENDING_MARKER, autoescape=True),
+        )
+        .order_by(UserIdentity.last_login_at.is_(None), UserIdentity.last_login_at.desc(), User.id.desc())
+        .limit(limit)
+    )
+    return session.execute(query).all()
+
+
+def identity_summary(identity):
+    """The admin-visible fields of a real identity (L1 candidates)."""
+    return {"subject": identity.subject, "email": identity.email_at_link, "last_login_at": iso(identity.last_login_at)}
+
+
+def move_identity(session, identity, user):
+    """L1: the identity row moves to the target and keeps subject, email and last login."""
+    identity.user_id = user.id
+    session.flush()
+
+
+def delete_identity(session, identity):
+    """Cancel, remove, unlink and dead-row replacement act on the stored row by its id."""
+    session.delete(identity)
+    session.flush()
 
 
 def active_token_ids(session, user_id):
@@ -218,11 +257,6 @@ def purge_expired_pending(session, issuer, now, *, keep_id=None):
         )
 
 
-def _delete_row(session, identity):
-    session.delete(identity)
-    session.flush()
-
-
 # ---------------------------------------------------------------------------
 # Confirmation token (stale-request guard)
 # ---------------------------------------------------------------------------
@@ -254,8 +288,8 @@ def _identity_part(identity):
         "id": identity.id,
         "issuer": identity.issuer,
         "subject": identity.subject,
-        "created_at": _iso(identity.created_at),
-        "last_login_at": _iso(identity.last_login_at),
+        "created_at": iso(identity.created_at),
+        "last_login_at": iso(identity.last_login_at),
     }
 
 
@@ -328,7 +362,7 @@ def drop_dead_pending_for_email(session, issuer, email, now):
             live = row
             continue
         dropped_expired |= state == "pending_expired"
-        _delete_row(session, row)
+        delete_identity(session, row)
     if dropped_expired:
         purge_expired_pending(session, issuer, now)
     return live
@@ -378,15 +412,14 @@ class Consumption:
 NO_CONSUMPTION = Consumption()
 
 
-def consume_pending(session, claims, config, settings, result, now):
+def consume_pending(session, claims, settings, result, now):
     """Bind a first verified SSO login to a live pending link, or let the login go to JIT.
 
     Dead rows (expired, epoch mismatch, account no longer local, account now an admin)
     are deleted and the login continues as if none existed. A disabled account, the
     last-local-admin guard and an ineligible mapping refuse the login and keep the row.
     """
-    oidc = config.get("auth", {}).get("oidc", {})
-    if oidc.get("email_linking") is not True or claims.get("email_verified") is not True:
+    if settings.email_linking is not True or claims.get("email_verified") is not True:
         return NO_CONSUMPTION
     email = normalize_email(claims.get("email"))
     if email is None:
@@ -408,7 +441,7 @@ def consume_pending(session, claims, config, settings, result, now):
         dead = expired or pending_epoch(row) != owner.session_epoch or owner.auth_source != "local" or owner.is_admin
         if dead:
             dropped_expired |= expired
-            _delete_row(session, row)
+            delete_identity(session, row)
         elif live is None:
             live = (row, owner)
     if dropped_expired:

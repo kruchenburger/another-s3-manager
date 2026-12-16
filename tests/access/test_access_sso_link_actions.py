@@ -359,3 +359,36 @@ def test_admin_projection_lists_every_state(monkeypatch):
     assert by_name["waiting"]["state"] == "pending" and "last_login_at" not in by_name["waiting"]
     assert by_name["jit"]["state"] == "linked" and by_name["jit"]["subject"] == "kc-jit"
     assert by_name["jit"]["issuer_host"] == "op.example"
+
+
+def test_without_sso_configured_states_are_not_issuer_changes(monkeypatch):
+    h.configure(monkeypatch)
+    actor = h.admin()
+    h.pending(actor, h.local("waiting"))
+    h.sso_account("jit", "kc-jit")
+    monkeypatch.delenv("OIDC_ISSUER")
+    states = access.sso_links_for_admin(config.load_config())
+    by_name = {users.username_for_id(user_id): value["sso_link"]["state"] for user_id, value in states.items()}
+    assert by_name["waiting"] == "pending"
+    assert by_name["jit"] == "linked"
+
+
+def test_sso_account_without_identity_is_offered_no_link(monkeypatch):
+    h.configure(monkeypatch)
+    actor = h.admin()
+    jit = h.sso_account("jit", "kc-jit")
+    with session_scope() as session:
+        session.query(UserIdentity).filter(UserIdentity.user_id == jit["id"]).delete()
+    preview = access.sso_link_preview(actor, jit["id"])
+    assert preview["sso_link"]["state"] == "none"
+    assert preview["actions"] == [] and preview["confirm"] == {}
+
+
+def test_stale_actor_is_refused_before_pending_input_validation(monkeypatch):
+    h.configure(monkeypatch)
+    actor = h.admin()
+    target = h.local("member")
+    users.update_user("boss", password_hash="changed")
+    with pytest.raises(access.AuthenticationError) as stale:
+        access.link_sso_pending(actor, target["id"], email="not an email", days=0, confirm="v1.x")
+    assert stale.value.code == "SESSION_EPOCH_MISMATCH"

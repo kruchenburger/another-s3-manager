@@ -42,7 +42,7 @@ export function AdminApiTokensPage() {
     if (!userId) return;
     const selectedUser = users.find((u) => u.id === userId);
     createMutation.mutate(
-      { ...payload, user_id: userId },
+      { ...payload, user_id: userId, username: selectedUser?.username },
       {
         onSuccess: (token) => {
           notifications.show({ title: "Success", message: "Token created", color: "green" });

@@ -259,11 +259,14 @@ def _require_token_admin(actor: dict) -> None:
         raise TokenError("admin_required", "Admin access required")
 
 
-def _token_actor_guard(actor: dict, *, admin: bool = False, expected_owner=None):
-    """S1: recheck the actor (and an expected owner) inside the PAT writer transaction.
+def _token_actor_guard(actor: dict, *, admin: bool = False, owner_id: int | None = None, owner_username=None):
+    """S1: recheck the actor (and the owner of an admin issuance) inside the PAT writer transaction.
 
     A request authenticated before an epoch bump (link, unlink, Disable, password change)
-    cannot create, update or revoke tokens. Returns the actor id for ownership checks.
+    cannot create, update or revoke tokens. For admin issuance the owner must still exist
+    under that id and, when the request names it, under that username: a SQLite id reused
+    after a merge deleted the source must not hand the token to someone else.
+    Returns the actor id for ownership checks.
     """
     expected_identity = account_identity(actor)
     expected_epoch = actor.get("session_epoch")
@@ -279,16 +282,16 @@ def _token_actor_guard(actor: dict, *, admin: bool = False, expected_owner=None)
         current = users._user_to_dict(users.materialize_generation(session, acting))
         principal_for(acting.id, expected_identity=expected_identity, _snapshot=current)
         if acting.username != actor["username"]:
-            raise TokenError("user_not_found", "User not found")
+            raise AuthenticationError("ACCOUNT_REPLACED", "Invalid authentication credentials")
         if current["session_epoch"] != expected_epoch:
             raise AuthenticationError("SESSION_EPOCH_MISMATCH", "Invalid authentication credentials")
         require_password_current(current)
         if admin and not acting.is_admin:
             raise TokenError("admin_required", "Admin access required")
-        if expected_owner is not None:
-            owner = session.get(User, expected_owner[0])
-            if owner is None or owner.auth_generation != expected_owner[1]:
-                raise TokenError("user_not_found", f"User with id {expected_owner[0]} not found")
+        if owner_id is not None:
+            owner = session.get(User, owner_id)
+            if owner is None or (owner_username is not None and owner.username != owner_username):
+                raise TokenError("user_not_found", f"User with id {owner_id} not found")
         return acting.id
 
     return guard
@@ -312,9 +315,9 @@ def create_account_token(
     is_read_only: bool,
     max_read_bytes: int,
     target_user_id: int | None = None,
-    expected_owner: tuple | None = None,
+    owner_username: str | None = None,
 ) -> tuple[ApiToken, str]:
-    """Issue a PAT; `expected_owner` = (id, auth_generation) pins admin issuance to one account."""
+    """Issue a PAT; `owner_username` pins admin issuance to the account the admin picked."""
     if target_user_id is None:
         guard = _token_actor_guard(actor)
         owner_id = None
@@ -323,11 +326,14 @@ def create_account_token(
         # Check before INSERT so a missing owner is distinct from a name conflict.
         if users.username_for_id(target_user_id) is None:
             raise TokenError("user_not_found", f"User with id {target_user_id} not found")
-        guard = _token_actor_guard(actor, admin=True, expected_owner=expected_owner)
+        guard = _token_actor_guard(actor, admin=True, owner_id=target_user_id, owner_username=owner_username)
         owner_id = target_user_id
     try:
         return tokens.create_token(owner_id, name, is_read_only, max_read_bytes, guard=guard)
     except IntegrityError:
+        if owner_id is not None and users.username_for_id(owner_id) is None:
+            # The owner vanished: a foreign-key failure, not a duplicate name.
+            raise TokenError("user_not_found", f"User with id {owner_id} not found") from None
         raise TokenError("name_conflict", f"Token name '{name}' already exists") from None
 
 
@@ -355,7 +361,6 @@ def update_account_token(
 ) -> tuple[ApiToken, str | None]:
     if as_admin:
         _require_token_admin(actor)
-    _token_actor_id(actor)
     guard = _token_actor_guard(actor, admin=as_admin)
     try:
         updated = tokens.update_token(
@@ -835,8 +840,8 @@ def _account_projection(session, row, issuer, now):
     }
 
 
-def _pending_unavailable(config, settings, row):
-    if config.get("auth", {}).get("oidc", {}).get("email_linking") is not True:
+def _pending_unavailable(settings, row):
+    if not settings.email_linking:
         return "EMAIL_LINKING_OFF"
     if not settings.enabled:
         return "SSO_NOT_CONFIGURED"
@@ -880,9 +885,11 @@ def sso_link_preview(actor, user_id) -> dict:
         identity = links.identity_of(session, row.id)
         state = links.link_state(row, identity, settings.issuer, now)
         actions = []
-        if state in {"none"} | links.DEAD_PENDING_STATES:
+        # Only a local account can be a link target (L1/L2); an SSO account without an
+        # identity row is offered nothing here.
+        if row.auth_source == "local" and state in {"none"} | links.DEAD_PENDING_STATES:
             actions.append("merge")
-            if _pending_unavailable(config, settings, row) is None:
+            if _pending_unavailable(settings, row) is None:
                 actions.append("pending")
         if state in links.PENDING_STATES:
             actions.insert(0, "cancel")
@@ -906,12 +913,12 @@ def sso_link_preview(actor, user_id) -> dict:
             "sso_link": links.projection(row, identity, settings.issuer, now),
             "mode": settings.mode,
             "sso_configured": settings.enabled,
-            "email_linking": config.get("auth", {}).get("oidc", {}).get("email_linking") is True,
+            "email_linking": settings.email_linking,
             "local_login": settings.local_login,
             "active_pats": len(links.active_token_ids(session, row.id)),
             "actions": actions,
             "confirm": confirm,
-            "pending_unavailable_reason": _pending_unavailable(config, settings, row),
+            "pending_unavailable_reason": _pending_unavailable(settings, row),
             "unlink_unavailable_reason": _unlink_unavailable(settings, row) if state in links.LINKED_STATES else None,
         }
 
@@ -963,10 +970,6 @@ def _merge_source(session, actor_row, target, source_id, issuer):
 
 def sso_link_candidates(actor, user_id) -> dict:
     """L1 picker: SSO accounts of the current issuer, newest SSO login first, capped at 500."""
-    from sqlalchemy import select
-
-    from another_s3_manager.models import User, UserIdentity
-
     from .oidc import links
 
     with _link_context() as (config, settings, session, now):
@@ -975,19 +978,7 @@ def sso_link_candidates(actor, user_id) -> dict:
         target_identity = _require_linkable_target(session, row, settings, now)
         if not settings.enabled:
             return {"mode": settings.mode, "truncated": False, "candidates": []}
-        query = (
-            select(User, UserIdentity)
-            .join(UserIdentity, UserIdentity.user_id == User.id)
-            .where(
-                User.auth_source == "oidc",
-                User.id.not_in([acting.id, row.id]),
-                UserIdentity.issuer == settings.issuer,
-                ~UserIdentity.subject.startswith(links.PENDING_MARKER, autoescape=True),
-            )
-            .order_by(UserIdentity.last_login_at.is_(None), UserIdentity.last_login_at.desc(), User.id.desc())
-            .limit(_MAX_LINK_CANDIDATES + 1)
-        )
-        found = session.execute(query).all()
+        found = links.real_identities(session, settings.issuer, {acting.id, row.id}, _MAX_LINK_CANDIDATES + 1)
         candidates = []
         for source, identity in found[:_MAX_LINK_CANDIDATES]:
             candidates.append(
@@ -995,9 +986,7 @@ def sso_link_candidates(actor, user_id) -> dict:
                     "id": source.id,
                     "username": source.username,
                     "created_at": source.created_at.isoformat() if source.created_at else None,
-                    "subject": identity.subject,
-                    "email": identity.email_at_link,
-                    "last_login_at": links._iso(identity.last_login_at),
+                    **links.identity_summary(identity),
                     "is_disabled": source.is_disabled,
                     "active_pats": len(links.active_token_ids(session, source.id)),
                     "roles": users._grant_names(source),
@@ -1045,13 +1034,11 @@ def link_sso_merge(actor, user_id, *, source_id, confirm, confirm_username=None)
         if row.is_admin and confirm_username != source.username:
             raise _link_denied("CONFIRM_USERNAME_MISMATCH", "The typed username does not match the SSO account.")
         if dead is not None:
-            session.delete(dead)
-            session.flush()
+            links.delete_identity(session, dead)
         removed_tokens = len(links.active_token_ids(session, source.id))
         removed_username, removed_id = source.username, source.id
         # Move the identity first, flush, then delete the source: no cascade can reach the row.
-        source_identity.user_id = row.id
-        session.flush()
+        links.move_identity(session, source_identity, row)
         session.delete(source)
         session.flush()
         revoked, _ = links.become_sso(session, row, settings.mode, now)
@@ -1068,12 +1055,13 @@ def link_sso_pending(actor, user_id, *, email, days, confirm=None) -> dict:
     """L2: a pending link on a non-admin local account, consumed by the first verified SSO login."""
     from .oidc import links
 
-    days = links.validate_days(days)
-    address = links.validate_admin_email(email)
     with _link_context() as (config, settings, session, now):
+        # A stale actor is refused (401) before any input validation (422).
         _admin_actor(session, actor)
+        days = links.validate_days(days)
+        address = links.validate_admin_email(email)
         row = _link_target(session, user_id)
-        reason = _pending_unavailable(config, settings, row)
+        reason = _pending_unavailable(settings, row)
         if reason == "EMAIL_LINKING_OFF":
             raise _link_denied(reason, "Turn on auth.oidc.email_linking in config.json first.")
         if reason == "SSO_NOT_CONFIGURED":
@@ -1089,8 +1077,7 @@ def link_sso_pending(actor, user_id, *, email, days, confirm=None) -> dict:
             confirm,
         )
         if dead is not None:
-            session.delete(dead)
-            session.flush()
+            links.delete_identity(session, dead)
         if links.drop_dead_pending_for_email(session, settings.issuer, address, now) is not None:
             raise _link_denied("LINK_EMAIL_PENDING", "Another account already waits for this email.")
         if links.email_in_use(session, settings.issuer, address):
@@ -1127,8 +1114,7 @@ def unlink_sso(actor, user_id, *, confirm, password_hash=None) -> dict:
         revoked = 0
         if action == "unlink" and not password_hash:
             raise _link_denied("PASSWORD_REQUIRED", "A temporary password is required.")
-        session.delete(identity)
-        session.flush()
+        links.delete_identity(session, identity)
         if action == "unlink":
             users.become_local(row, password_hash, "ui", must_change_password=True)
             revoked = links.revoke_active_tokens(session, row.id, now)

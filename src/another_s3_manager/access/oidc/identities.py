@@ -67,7 +67,7 @@ def commit_login(claims, config, settings, expected, seed_hash=None, *, now=None
             return None, "expired", result
         consumed = False
         if row is None:
-            consumption = links.consume_pending(session, claims, config, settings, result, now)
+            consumption = links.consume_pending(session, claims, settings, result, now)
             if consumption.refusal:
                 return None, consumption.refusal, result
             if consumption.user is not None:

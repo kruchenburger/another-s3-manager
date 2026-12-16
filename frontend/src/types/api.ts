@@ -419,6 +419,8 @@ export interface CreateTokenPayload {
 
 export interface AdminCreateTokenPayload extends CreateTokenPayload {
   user_id: number;
+  /** The picked owner's username; the server refuses issuance if the id now belongs to someone else. */
+  username?: string;
 }
 
 export interface MyTokensResponse {

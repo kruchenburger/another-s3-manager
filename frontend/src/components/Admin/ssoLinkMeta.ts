@@ -31,7 +31,8 @@ export const SSO_LINK_STATE_META: Record<SsoLinkState, SsoLinkStateMeta> = {
     badge: "SSO link: other provider",
     color: "orange",
   },
-  linked: { label: "Linked to SSO", badge: "SSO linked", color: "teal" },
+  // The "SSO" source badge already says it; no second badge for a plain linked account.
+  linked: { label: "Linked to SSO", badge: null, color: "teal" },
   linked_issuer_changed: {
     label: "Linked to a different identity provider",
     badge: "SSO: other provider",

@@ -1512,6 +1512,9 @@ class AdminCreateTokenRequest(CreateTokenRequest):
     """Body for POST /api/admin/tokens — admin creates a token on behalf of a user."""
 
     user_id: int = Field(..., gt=0)
+    # The owner's username as the admin picked it: issuance is refused when the id now
+    # belongs to someone else (SQLite reuses the id of a deleted account).
+    username: Optional[str] = Field(default=None, min_length=1, max_length=255)
 
 
 class UpdateTokenRequest(BaseModel):
@@ -1750,7 +1753,10 @@ async def admin_create_token(
     """
     try:
         token, plaintext = access_service.create_account_token(
-            current_user, target_user_id=payload.user_id, **payload.model_dump(exclude={"user_id"})
+            current_user,
+            target_user_id=payload.user_id,
+            owner_username=payload.username,
+            **payload.model_dump(exclude={"user_id", "username"}),
         )
     except access_service.AuthenticationError as error:
         raise _token_actor_error(error) from None

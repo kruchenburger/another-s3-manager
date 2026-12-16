@@ -576,7 +576,9 @@ Release playbook: the PR rollback job tests the previous release automatically.
 A release that adds stored state adds its rows to `scripts/ci/rollback-fixture.py`
 (and extends the config transform if old releases refuse new keys). A release
 that intentionally breaks rollback says so in its spec, sets the `ROLLBACK_BASE`
-repository variable and records it in the CHANGELOG. ASM releases only from
+repository variable and records it in the CHANGELOG. Repository variables are
+managed in the infra repository's Terraform tfvars, never by hand in the GitHub
+settings. ASM releases only from
 `main`; backports are out of scope.
 
 The documentation site (GitHub Pages) is published only with a release: after the Release workflow

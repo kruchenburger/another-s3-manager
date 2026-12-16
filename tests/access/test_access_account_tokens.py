@@ -111,9 +111,11 @@ def test_admin_check_precedes_target_lookup_and_actor_lookup_precedes_update(act
     with pytest.raises(access.TokenError) as missing:
         issue(admin, target_user_id=999)
     assert (missing.value.code, str(missing.value)) == ("user_not_found", "User with id 999 not found")
-    with pytest.raises(access.TokenError) as actor:
-        access.update_account_token({**admin, "username": "gone"}, 999, as_admin=True)
-    assert (actor.value.code, str(actor.value)) == ("user_not_found", "User not found")
+    # An actor whose row now carries another name is a replaced account (S1), checked
+    # inside the writer transaction before the token lookup.
+    with pytest.raises(access.AuthenticationError) as actor:
+        access.update_account_token({**admin, "username": "gone"}, 999, as_admin=True, name="renamed")
+    assert actor.value.code == "ACCOUNT_REPLACED"
 
 
 def test_rename_after_multiple_revoked_namesakes(actors):

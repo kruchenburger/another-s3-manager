@@ -32,9 +32,10 @@ export function HomePage() {
   // Render nothing while the redirect fires (don't flash the picker).
   if (!error && target) return null;
 
-  // An account without roles (for example an SSO account admitted without
-  // access) has nothing to pick: say so and who can fix it.
-  if (me && me.allowed_roles.length === 0) {
+  // A non-admin account without roles (for example an SSO account admitted
+  // without access) has nothing to pick: say so and who can fix it. An admin
+  // without roles still reaches the admin pages, so keeps the picker text.
+  if (me && !me.is_admin && me.allowed_roles.length === 0) {
     return (
       <EmptyState
         title="No access yet"

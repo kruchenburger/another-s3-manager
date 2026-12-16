@@ -79,18 +79,56 @@ def test_admin_variants_recheck_admin_rights_in_the_transaction():
     assert h.active_tokens(owner["id"]) == 1
 
 
+def replace_owner_keeping_id(old_username, new_username):
+    """Delete an account and give its id to a new one (SQLite reuses freed ids)."""
+    old = users.get_user_by_username(old_username)
+    users.delete_user(old_username)
+    replacement = users.create_user(new_username, "hash", must_change_password=False)
+    with session_scope() as session:
+        session.get(User, replacement["id"]).id = old["id"]
+    return old["id"]
+
+
 def test_admin_issuance_for_a_replaced_user_is_refused():
     admin = users.create_user("root", "hash", is_admin=True, must_change_password=False)
-    owner = users.create_user("owner", "hash", must_change_password=False)
-    expected = access.account_identity(owner)
-    users.delete_user("owner")
-    replacement = users.create_user("owner", "hash", must_change_password=False)
-    with session_scope() as session:
-        # Simulate SQLite id reuse: the new account takes the old id.
-        session.get(User, replacement["id"]).id = expected[0]
+    users.create_user("owner", "hash", must_change_password=False)
+    reused_id = replace_owner_keeping_id("owner", "intruder")
     with pytest.raises(access.TokenError) as error:
-        issue(admin, target_user_id=expected[0], expected_owner=expected)
+        issue(admin, target_user_id=reused_id, owner_username="owner")
     assert error.value.code == "user_not_found"
-    current = users.get_user_by_id(expected[0])
-    token, _ = issue(admin, target_user_id=expected[0], expected_owner=access.account_identity(current))
-    assert token.user_id == expected[0]
+    assert h.active_tokens(reused_id) == 0
+    token, _ = issue(admin, target_user_id=reused_id, owner_username="intruder")
+    assert token.user_id == reused_id
+    # Without a username the id alone decides (older clients).
+    token, _ = issue(admin, "second", target_user_id=reused_id)
+    assert token.user_id == reused_id
+
+
+def test_admin_issuance_for_a_vanished_owner_is_user_not_found(monkeypatch):
+    from sqlalchemy.exc import IntegrityError
+
+    from another_s3_manager.access import tokens
+
+    admin = users.create_user("root", "hash", is_admin=True, must_change_password=False)
+    owner = users.create_user("owner", "hash", must_change_password=False)
+
+    def create_after_delete(owner_id, *args, **kwargs):
+        # The owner disappears after the in-transaction check on a concurrent writer
+        # (PostgreSQL/MySQL): the INSERT then fails on the foreign key.
+        users.delete_user("owner")
+        raise IntegrityError("INSERT INTO api_tokens", {}, Exception("FOREIGN KEY constraint failed"))
+
+    monkeypatch.setattr(tokens, "create_token", create_after_delete)
+    with pytest.raises(access.TokenError) as error:
+        issue(admin, target_user_id=owner["id"])
+    assert error.value.code == "user_not_found"
+
+
+def test_renamed_actor_is_a_replaced_account():
+    owner = users.create_user("owner", "hash", must_change_password=False)
+    token, _ = issue(owner)
+    with session_scope() as session:
+        session.get(User, owner["id"]).username = "renamed"
+    for call in all_three(owner, token.id):
+        denied("ACCOUNT_REPLACED", call)
+    assert h.active_tokens(owner["id"]) == 1

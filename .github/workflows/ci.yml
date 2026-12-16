@@ -464,7 +464,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           # Repository/organization variable; set only when a release intentionally
-          # breaks rollback to its predecessor (record it in the CHANGELOG).
+          # breaks rollback to its predecessor (record it in the CHANGELOG). Managed
+          # in the infra repository's Terraform tfvars, never by hand.
           ROLLBACK_BASE: ${{ vars.ROLLBACK_BASE }}
         run: |
           set -euo pipefail
@@ -546,22 +547,28 @@ jobs:
           docker rm asm-rollback >/dev/null
 
           # The base must refuse the untransformed config (admit, email_linking):
-          # it either stops at startup or answers every config read with 503.
+          # it either stops at startup or answers config reads with 503. Either
+          # way only the config reason counts, not an unrelated crash or 503.
+          reason='Unsupported authentication setting|Invalid mapping rule'
           run_image "$image"
           refused=
           for _ in $(seq 1 30); do
             if [ "$(docker inspect -f '{{.State.Running}}' asm-rollback)" != true ]; then
-              # Only a config refusal counts, not an unrelated crash.
               logs=$(docker logs asm-rollback 2>&1 || true)
-              if grep -Eq 'Unsupported authentication setting|Invalid mapping rule' <<< "$logs"; then
+              if grep -Eq "$reason" <<< "$logs"; then
                 refused=exited
               fi
               break
             fi
             if curl -fs --max-time 2 "$base/health" >/dev/null 2>&1; then
-              code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 --data-urlencode username=admin \
+              code=$(curl -s -o "$lists/refusal" -w '%{http_code}' --max-time 5 --data-urlencode username=admin \
                 --data-urlencode "password=$ADMIN_PASSWORD" "$base/api/login" || true)
-              [ "$code" = 503 ] && refused=503
+              if [ "$code" = 503 ] && grep -Eq "$reason" "$lists/refusal"; then
+                refused=503
+              else
+                echo "::error::$image answered $code without the config refusal reason"
+                head -c 500 "$lists/refusal" || true
+              fi
               break
             fi
             sleep 1
@@ -581,12 +588,36 @@ jobs:
           start_image "$image"
           login admin "$ADMIN_PASSWORD" >/dev/null
           login pending "$password" >/dev/null
-          # The merged account's PAT still authenticates by bearer.
-          curl -fsS -X POST -H "Authorization: Bearer $pat" -H 'Content-Type: application/json' \
-            -H 'Accept: application/json, text/event-stream' \
-            -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"rollback-check","version":"1"}}}' \
-            "$base/mcp/" > "$lists/mcp"
-          grep -q '"serverInfo"' "$lists/mcp"
+          # The merged account's PAT still authenticates by bearer. MCP checks the
+          # token inside each tool, not on initialize, so call a tool (list_roles)
+          # and prove the check bites with a forged token first.
+          mcp_post() { # mcp_post <token> <json body> <output file> [session id]
+            local args=(-sS -X POST -H "Authorization: Bearer $1" -H 'Content-Type: application/json'
+              -H 'Accept: application/json, text/event-stream' -D "$3.headers" -o "$3")
+            if [ -n "${4:-}" ]; then args+=(-H "mcp-session-id: $4"); fi
+            curl "${args[@]}" -d "$2" "$base/mcp/"
+          }
+          mcp_list_roles() { # mcp_list_roles <token> <output file>
+            local session
+            mcp_post "$1" '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"rollback-check","version":"1"}}}' "$2.init"
+            session=$(tr -d '\r' < "$2.init.headers" | sed -n 's/^[Mm][Cc][Pp]-[Ss]ession-[Ii][Dd]: *//p' | head -1)
+            mcp_post "$1" '{"jsonrpc":"2.0","method":"notifications/initialized"}' "$2.ack" "$session"
+            mcp_post "$1" '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_roles","arguments":{}}}' "$2" "$session"
+          }
+          mcp_list_roles "as3m_forged$(openssl rand -hex 16)" "$lists/forged"
+          # `roles"` after a quote or an escaped quote: the list_roles result, not the tool name.
+          roles='[^_]roles\\?"'
+          if grep -Eq "$roles" "$lists/forged"; then
+            echo "::error::a forged token listed roles; the PAT check below would prove nothing"
+            exit 1
+          fi
+          mcp_list_roles "$pat" "$lists/mcp"
+          grep -q '"serverInfo"' "$lists/mcp.init"
+          if ! grep -Eq "$roles" "$lists/mcp" || grep -q '"isError": *true' "$lists/mcp"; then
+            echo "::error::the merged account's PAT does not authenticate on $image"
+            head -c 500 "$lists/mcp" || true
+            exit 1
+          fi
 
   build:
     needs: [test-backend, test-db-engines]

@@ -44,8 +44,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Creating, editing and revoking an MCP token re-checks the acting account
   (identity, session, enabled, password change, admin rights) in the same
   database transaction, so a request from a session that just ended is refused.
-- The home page says "No access yet" instead of "Pick a role" when an account
-  has no roles.
+  An admin issuing a token on behalf of a user also names that user: if the id
+  now belongs to another account, the token is refused instead of going to it.
+- The home page says "No access yet" instead of "Pick a role" when a non-admin
+  account has no roles.
 - The role form and the roles table say that an empty bucket list means all
   buckets.
 - CI checks rollback to the previous published release automatically instead
