@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-16
+
 ### Added
 
 - **Link local accounts to SSO (ASM-91).** Admins link an existing local
@@ -46,6 +48,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   database transaction, so a request from a session that just ended is refused.
   An admin issuing a token on behalf of a user also names that user: if the id
   now belongs to another account, the token is refused instead of going to it.
+- Issuing an MCP token from a user's card preselects that user.
 - The home page says "No access yet" instead of "Pick a role" when a non-admin
   account has no roles.
 - The role form and the roles table say that an empty bucket list means all
@@ -1310,7 +1313,8 @@ in _s3_clients_cache` before indexing into it — two separate,
 - CSRF protection
 - Login attempt rate limiting
 
-[Unreleased]: https://github.com/kruchenburger/another-s3-manager/compare/v1.6.0...HEAD
+[Unreleased]: https://github.com/kruchenburger/another-s3-manager/compare/v1.7.0...HEAD
+[1.7.0]: https://github.com/kruchenburger/another-s3-manager/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/kruchenburger/another-s3-manager/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/kruchenburger/another-s3-manager/compare/v1.4.2...v1.5.0
 [1.4.2]: https://github.com/kruchenburger/another-s3-manager/compare/v1.4.1...v1.4.2
