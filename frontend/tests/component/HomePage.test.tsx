@@ -51,11 +51,23 @@ describe("HomePage auto-open single role", () => {
     expect(navigateMock).toHaveBeenCalledWith("/r/r1", { replace: true });
   });
 
-  it("does not redirect when allowed_roles is empty", () => {
-    useMeMock.mockReturnValue({ data: { allowed_roles: [] } });
+  it("keeps the picker text for an admin without roles", () => {
+    useMeMock.mockReturnValue({ data: { allowed_roles: [], is_admin: true } });
     renderPage();
     expect(navigateMock).not.toHaveBeenCalled();
     expect(screen.getByText(/pick a role to get started/i)).toBeInTheDocument();
+    expect(screen.queryByText("No access yet")).toBeNull();
+  });
+
+  it("does not redirect when allowed_roles is empty", () => {
+    useMeMock.mockReturnValue({ data: { allowed_roles: [], is_admin: false } });
+    renderPage();
+    expect(navigateMock).not.toHaveBeenCalled();
+    expect(screen.getByText("No access yet")).toBeInTheDocument();
+    expect(
+      screen.getByText("Ask an administrator to grant you access."),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/pick a role to get started/i)).toBeNull();
   });
 
   it("does not redirect while me is loading", () => {

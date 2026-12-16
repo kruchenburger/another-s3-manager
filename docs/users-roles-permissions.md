@@ -17,7 +17,12 @@ the user work through that connection, within the storage policy.
 
 - Admins get every role.
 - Omitting `allowed_buckets`, setting it to `null` or using `[]` allows every
-  bucket the role's credentials can access.
+  bucket the role's credentials can access. The role form and the roles table
+  say "All buckets" for these. There is no "no buckets" value yet; one is
+  planned for 2.0.0.
+- To let someone sign in without access, do not grant a role with an empty
+  list. Grant nothing, or for SSO users use an
+  [`admit` mapping rule](sso.md#sign-in-without-access-admit).
 - A nonempty list restricts the role to the listed buckets. Use a JSON array
   even for one bucket. ASM trims whitespace and lowercases each name before
   checking for duplicates.
@@ -55,5 +60,13 @@ the user work through that connection, within the storage policy.
 | Change a local password | Ends web sessions. Signing out only clears the browser cookie.                                               |
 | Remove a role grant     | Ends access through that role. Download links already issued work until they expire.                         |
 | Delete the account      | An [OIDC](sso.md) login can create it again. Disable it to prevent that.                                     |
+
+## Users without access
+
+An account with no role grant and no admin flag can sign in but sees no
+buckets: the home page says "No access yet. Ask an administrator to grant you
+access." SSO users get there through an admit-only mapping rule; grant them
+roles in **Admin Console → Users** (in `initial` mode) or through the role
+mapping (in `sync` mode).
 
 See also [MCP tokens](mcp.md) and [encryption per role](encryption.md).

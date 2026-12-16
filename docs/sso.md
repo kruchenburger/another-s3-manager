@@ -26,7 +26,10 @@ they do not change an existing deployment's infrastructure.
    ASM uses authorization code flow and `client_secret_basic` at the token endpoint.
 4. Create an assigned client scope `groups` with a Group Membership mapper:
    Token claim name `groups`, Add to ID token **On**, Full group path **On**.
-   Request `openid profile groups`; add `email` only if an email claim is needed.
+   Request `openid profile groups`, plus `email` when you want ASM to store the
+   verified address of new SSO accounts or to [pre-link](#migrating-existing-local-users)
+   local accounts: the ID token must then carry `email` and a boolean
+   `email_verified` (Keycloak's built-in `email` scope does both).
    A user in nested group `team/sub` then carries literal `/team/sub`.
    A flat mapper (Full group path **Off**) instead emits `data-team`.
    These are distinct values: configure separate ASM rules, never strip slashes.
@@ -73,7 +76,34 @@ Choose the rules for your actual ID-token claim shape; a flat `groups` mapper
 needs `s3-admins` instead of `/s3-admins` for its explicit admin rule. Matching
 is exact and case-sensitive. Rules union their existing roles, and only an
 explicit `admin: true` grants administrator status. A rule granting only missing
-roles does not qualify.
+roles does not qualify, unless it also says `admit: true` (below).
+
+### Sign in without access: `admit`
+
+A rule with `admit: true` lets a matching user sign in even when no rule grants
+a role or admin. Use it to let people in first and grant buckets by hand later:
+
+```json
+"rules": [
+  { "claim": "groups", "value": "/staff", "admit": true },
+  { "claim": "groups", "value": "/team/sub", "roles": ["reader"], "admit": true }
+]
+```
+
+- The first rule is admit-only: a `/staff` member signs in with no roles and sees
+  "No access yet. Ask an administrator to grant you access."
+- The second rule is mixed: it grants `reader` as before; `admit` only adds
+  eligibility, so the login still qualifies if `reader` is later deleted.
+- `admit` must be a boolean. It follows the same `email_verified` gating as any
+  rule on `email` or `hd`, and matched rules still combine: the union of the
+  existing roles they name, admin from any of them, admitted from any of them.
+- `initial` mode: a new account that matched only admit rules gets no roles; an
+  existing account keeps what it has. `sync` mode: an admit-only result clears
+  roles and admin and the login is accepted.
+- Do not use a role with an empty bucket list to mean "no access": an empty
+  `allowed_buckets` list allows **every** bucket the role's credentials reach
+  ([details](users-roles-permissions.md#give-someone-one-bucket)). Use `admit`.
+- Deleting a role never deletes an admit rule, even one that loses its last role.
 
 ### Which claims a rule may use
 
@@ -218,8 +248,10 @@ reset does not lift that refusal: fix the file first.
 
 Disable prevents SSO login/JIT recreation and invalidates sessions; Enable does
 not revive old web sessions or renew freshness. Delete allows JIT recreation
-when the IdP still qualifies. Identities are `(issuer, subject)`: no email/name
-auto-link and no self-link/unlink/convert UI. Changing issuer requires isolated
+when the IdP still qualifies. Identities are `(issuer, subject)`. ASM never links
+an account by email or name on its own and users cannot link themselves; an
+administrator links, unlinks and removes links
+([Migrating existing local users](#migrating-existing-local-users)). Changing issuer requires isolated
 new identities, reviewed re-grants and disabling old accounts, or postponing a
 migration requiring linkage until a supported tool exists. Do not edit identity
 rows with raw SQL.
@@ -253,6 +285,119 @@ the IdP session or revoke a copied ASM cookie. Visiting SSO again may silently
 sign the same IdP user in. To smoke the second user, use an isolated browser
 session or explicitly sign out at the IdP first.
 
+### Migrating existing local users
+
+ASM finds an SSO account by the ID token's `(issuer, subject)`, never by
+username or email. A local account `kits` and the IdP user
+`kits@example.com` therefore share nothing: the first SSO sign-in creates a
+new account next to the local one. Usernames that are not emails can never
+line up, and ASM does not link email-like usernames automatically either. An
+administrator links them in **Admin Console → Users → user → Link SSO
+identity**, in one of two ways.
+
+| Local username | IdP email             | Admin? | How to link                                           |
+| -------------- | --------------------- | ------ | ----------------------------------------------------- |
+| `kits`         | `kits@example.com`    | no     | Pre-link before the first SSO sign-in                 |
+| `ma`           | `ma@example.com`      | no     | Already signed in with SSO as `ma-example-com`: merge |
+| `elena_em`     | `elena.m@example.com` | yes    | Let her sign in with SSO once, then merge             |
+
+**Existing SSO account (merge).** Use it when the person has already signed in
+with SSO and got a duplicate account. Pick the duplicate from the list; check
+its subject (the Keycloak user id, for example) in your identity provider
+first, because a username alone does not prove who owns it. In one step:
+
+- the duplicate is deleted; its roles are not transferred and its MCP tokens
+  are revoked;
+- the local account signs in with SSO only: its password is removed and its
+  web sessions end;
+- the local account keeps its MCP tokens, unless a password change was pending,
+  in which case they are revoked;
+- in `initial` mode its roles stay; in `sync` mode access comes from the role
+  mapping at its next SSO sign-in, and until then its tokens do not work.
+
+Merging into an administrator asks you to type the duplicate's username. The
+last enabled local administrator can never be linked, and a disabled duplicate
+must be enabled before it can be merged.
+
+**Wait for first SSO sign-in (pre-link).** Use it before the person's first SSO
+sign-in. It needs [`email_linking`](#email_linking) and works for
+non-administrators only; link administrators by merging. Enter the email the
+IdP will report and a waiting period (1, 7, 14 or 30 days, or any whole number
+up to 180). The account stays local and keeps its password until the first SSO
+sign-in with that **verified** email lands in it; from then on it is an SSO
+account as after a merge. MCP tokens that exist at that moment are kept (or
+revoked if a password change is pending then). A pending link never matches
+`preferred_username`, `upn` or an unverified email.
+
+A pending link ends without effect when:
+
+- it expires: the next sign-in creates a new SSO account and the link is
+  dropped;
+- the account's password is changed or reset, `--local` recovery runs, or the
+  account is disabled: the user list shows "Cancelled by a password change or
+  account change", and the next sign-in creates a new SSO account;
+- the account becomes an administrator, or `OIDC_ISSUER` changes.
+
+ASM refuses a pre-link for an email another pending link or a stored SSO
+identity already uses, but it knows the emails only of SSO accounts created
+from 1.7.0. If the person may already have signed in with SSO, look for the
+duplicate and merge instead.
+
+A rollout that keeps everyone's grants and tokens:
+
+1. Turn on `email_linking` if your IdP qualifies.
+2. Pre-link every non-admin local account to its IdP email.
+3. Ask administrators to sign in with SSO once, then merge their duplicates.
+4. Turn `email_linking` off again when nobody is waiting.
+
+### Unlink and remove
+
+The same drawer shows the account's sign-in state and the one action it allows:
+
+- **Unlink SSO** (linked accounts): you set a temporary password, the account
+  becomes local and must change it at the next sign-in, the SSO identity is
+  removed and **all** its MCP tokens are revoked. The next SSO sign-in of that
+  person creates a new account unless you link it again. ASM refuses when the
+  local-login policy would not let the account sign in (`LOCAL_LOGIN=off`, or
+  `admins` for a non-admin); change the policy first or use console recovery.
+  A disabled account can be unlinked and stays disabled.
+- **Cancel pending link**: drops a pending, expired or cancelled link. The
+  account is unchanged.
+- **Remove SSO link** (an identity left behind by console `--local` recovery,
+  which blocks SSO sign-in for that account): drops it and keeps the password,
+  tokens and every other field. The person's next SSO sign-in creates a new
+  account.
+
+### `email_linking`
+
+Pre-linking is off unless `config.json` says:
+
+```json
+{ "auth": { "oidc": { "email_linking": true } } }
+```
+
+With that line you state that your IdP verifies email addresses and that a user
+cannot get a verified address they do not own. Check, for your IdP:
+
+- an email change is verified again before `email_verified` is true;
+- self-registration cannot claim someone else's address;
+- federated or social logins cannot bring in an address marked verified;
+- an address of a departed user is not handed to someone else while a link
+  waits;
+- addresses are case-insensitive: ASM lowercases them and matches ASCII
+  addresses only (an address with non-ASCII characters never matches and is
+  refused as input).
+
+Do not enable it with Microsoft Entra ID: its `email` claim is a directory
+attribute, not an address the user proved they own. With Google Workspace, pre-link only addresses in your own domain.
+
+The flag is file-managed: edit `config.json` (a file reload applies it). A
+settings save through the web UI or API keeps the stored value, and one that
+tries to change it is refused. Turning it off keeps
+pending links but never consumes them; turning it back on revives those that
+have not expired and whose account had no password change, reset, recovery or
+disable in between. The same holds when you return to an earlier issuer.
+
 ### Upgrade and recovery
 
 Before upgrade, take a consistent SQLite online backup or stop ASM before
@@ -264,6 +409,55 @@ upgraded database copy. Do not promise image-only rollback or use manual stamp
 or production schema downgrade. Recovery is a forward-fix, or restoration
 of a consistent pre-release backup including config, explicitly losing
 subsequent changes. Older code cannot enforce new controls even if it starts.
+
+### Rolling back to 1.6
+
+1.7.0 adds no database revision: pending links and merged accounts stay in the
+same tables. On 1.6 a pending link never matches a sign-in, and linked accounts
+work as SSO accounts created by 1.6 do. The configuration is the only
+incompatibility, because 1.6 refuses `admit` and `email_linking`. Restore the
+`config.json` backup taken before the upgrade, or transform the file before
+starting 1.6:
+
+1. delete admit-only rules entirely;
+2. remove `admit` from mixed rules, which keep their roles and admin;
+3. delete `email_linking`, whatever its value.
+
+This stdlib script does exactly that (run it with ASM stopped):
+
+```python
+"""Make a 1.7 config.json acceptable to ASM 1.6: python3 this.py path/to/config.json"""
+
+import json
+import os
+import sys
+
+path = sys.argv[1]
+with open(path, encoding="utf-8") as f:
+    config = json.load(f)
+oidc = config.get("auth", {}).get("oidc", {})
+# 3. 1.6 refuses email_linking whatever its value.
+oidc.pop("email_linking", None)
+mapping = oidc.get("role_mapping", {})
+if "rules" in mapping:
+    kept = []
+    for rule in mapping["rules"]:
+        admit = rule.pop("admit", False)
+        # 1. An admit-only rule has no 1.6 equivalent: delete it.
+        if admit and not rule.get("admin") and not rule.get("roles"):
+            continue
+        # 2. A mixed rule keeps its roles and admin, without admit.
+        kept.append(rule)
+    mapping["rules"] = kept
+temporary = path + ".tmp"
+with open(temporary, "w", encoding="utf-8") as f:
+    json.dump(config, f, indent=2, ensure_ascii=False)
+os.replace(temporary, path)
+```
+
+Pull-request CI downgrades to the previous release on every change, with these
+rows and this transform, so the procedure is tested. ASM releases only from
+`main`; there are no backport releases of older lines.
 
 ### Troubleshooting
 
@@ -325,8 +519,8 @@ effective app-role rule may qualify during overage. Never grant admin merely by
 matching a display name/email.
 
 Release real-provider smoke covers Keycloak and Authentik only. Google/Entra
-recipes are not runtime verification claims. There is no UserInfo merge, linking
-UI, RP logout or MCP OAuth in 1.3.2.
+recipes are not runtime verification claims. There is no UserInfo merge, no
+automatic or self-service linking, no RP logout and no MCP OAuth.
 
 ## Isolated, no-build release smoke
 
@@ -463,7 +657,7 @@ values. Keep secrets in ignored `data/sso/.env.local`, owner-only POSIX mode;
 on Windows explicitly restrict its ACL to your user. Keep the same secrets with
 persistent volumes: bootstrap env does not reset an initialized provider.
 
-Both demo users use env-supplied public, local-only password `LocalSsoDemo1!`.
+All demo users use env-supplied public, local-only password `LocalSsoDemo1!`.
 Never reuse it. Keycloak `smoke-bootstrap` password and Authentik bootstrap token
 are generated and never printed. Authentik built-in `akadmin` uses the demo
 password. No production credentials/private keys are tracked.
@@ -531,11 +725,46 @@ DATA_DIR. Leave Vite and IdPs running. To reuse image-mode runtime for source
 mode, change only PUBLIC_URL to `http://localhost:5173`, keeping original secrets.
 Stop native servers with Ctrl-C and Compose services with `sso stop`.
 
+### Mapping mode and linking on the stand
+
+The Keycloak realm seeds three users. `sso-admin` and `sso-reader` have
+unverified addresses; `sso-verified` (`sso-verified@example.test`, group
+`data-team`) is the one verified address, for pre-link smoke. The ASM fixture
+requests the `email` scope and sets `"email_linking": true`, so pre-linking is
+available on the stand. The readiness checker asks Keycloak for the ID token
+it would issue to `sso-verified` and `sso-reader` and checks that it carries
+`email` and a boolean `email_verified` (true and false). To see the claims
+yourself, open Keycloak's admin console → Clients → `asm` → Client scopes →
+Evaluate, pick the user and view the generated ID token.
+
+The fixture runs `sync` mode. To run `initial` mode in image mode, add the
+override file to the `sso()` function and recreate app; remove it again to go
+back to `sync`. The ASM database is kept either way:
+
+```bash
+sso() {
+  docker compose --project-directory . --env-file data/sso/.env.local \
+    -f docker/docker-compose.minio.yml -f docker/docker-compose.sso.yml \
+    -f docker/sso/compose.initial.yml --profile sso-smoke "$@"
+}
+sso up -d --no-build --no-deps --force-recreate app
+```
+
+In source mode, copy `docker/sso/asm/config.initial.json` (or `config.json`
+for `sync`) over `$DATA_DIR/config.json` and restart the backend. To smoke the
+disabled state of pre-linking, remove `email_linking` from that copy.
+
+Keycloak imports the realm only into an empty volume. A stand created before
+1.7.0 lacks `sso-verified` and the `email` scope: add them in the admin console
+as above, or recreate the `keycloak-data` volume. Recreating it gives every
+Keycloak user a new subject, so SSO accounts already in the ASM volume no longer
+match; delete them in ASM or start from fresh ASM data as well.
+
 ### Readiness and acceptance
 
 Runtime checker never starts containers. It checks healthy MinIO, both IdPs,
 PostgreSQL and worker; completed seed/init; exact discovery issuer, client and
-ID-token mapper setup; ASM API, frontend entry assets, matching health/app-info
+ID-token mapper setup, including Keycloak's `email`/`email_verified` claims; ASM API, frontend entry assets, matching health/app-info
 versions, local-admin login/current-account and MinIO bucket/object access
 through ASM (usable SQLite/storage). Source mode substitutes native ASM/Vite for
 app/init/seed containers and checks IdP setup via admin APIs. HTTP is bounded;
@@ -556,6 +785,11 @@ Release smoke checklist, on each provider:
   sign-out to test the other user.
 - PAT's seven-day boundary is covered by existing controlled-clock Access tests;
   no need to wait a week or edit real timestamps.
+- On Keycloak, once in `sync` and once in `initial` mode: merge an SSO duplicate
+  into a local account with a token (the token keeps working in `initial` and
+  waits for the next SSO sign-in in `sync`), and pre-link a local non-admin to
+  `sso-verified@example.test`, then sign in as `sso-verified`. An unverified user
+  creates a new account and leaves the pending link in place.
 
 Record only observations. Missing component means incomplete stand, with
 affected flows blocked; fixture tests are not IdP startup evidence. No

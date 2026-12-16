@@ -6,6 +6,12 @@ import type {
   AppConfig,
   Ban,
   CreateUserPayload,
+  SsoLinkCandidatesResponse,
+  SsoLinkCreatePayload,
+  SsoLinkCreateResponse,
+  SsoLinkDeletePayload,
+  SsoLinkDeleteResponse,
+  SsoLinkPreview,
   UpdateUserPayload,
 } from "@/types/api";
 
@@ -17,6 +23,8 @@ import type {
  *   - PUT  @app.put("/api/admin/users/{username}") → Form(...) (multipart) here
  *   - PUT  @app.put("/api/admin/users/{username}/password") → Body(..., embed=True) (JSON)
  *   - DELETE @app.delete("/api/admin/users/{username}") → no body
+ *   - GET/POST/DELETE /api/admin/users/by-id/{user_id}/sso-link → JSON (1.7.0)
+ *   - GET  /api/admin/users/by-id/{user_id}/sso-link/candidates  → JSON
  *   - GET  @app.get("/api/admin/bans")     → JSON { bans: [...] }
  *   - DELETE @app.delete("/api/admin/bans/{username}") → no body
  *   - GET/POST @app.get/@app.post("/api/config") → JSON in both directions
@@ -112,6 +120,48 @@ export async function resetUserPassword(
       }),
     },
   );
+}
+
+// SSO link routes (1.7.0) address the account by id and use JSON bodies.
+// Emails travel only in JSON bodies, never in the URL.
+function ssoLinkUrl(userId: number): string {
+  return `/api/admin/users/by-id/${encodeURIComponent(String(userId))}/sso-link`;
+}
+
+export async function getSsoLinkPreview(
+  userId: number,
+): Promise<SsoLinkPreview> {
+  return apiRequest<SsoLinkPreview>(ssoLinkUrl(userId));
+}
+
+export async function listSsoLinkCandidates(
+  userId: number,
+): Promise<SsoLinkCandidatesResponse> {
+  return apiRequest<SsoLinkCandidatesResponse>(
+    `${ssoLinkUrl(userId)}/candidates`,
+  );
+}
+
+export async function createSsoLink(
+  userId: number,
+  payload: SsoLinkCreatePayload,
+): Promise<SsoLinkCreateResponse> {
+  return apiRequest<SsoLinkCreateResponse>(ssoLinkUrl(userId), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteSsoLink(
+  userId: number,
+  payload: SsoLinkDeletePayload,
+): Promise<SsoLinkDeleteResponse> {
+  return apiRequest<SsoLinkDeleteResponse>(ssoLinkUrl(userId), {
+    method: "DELETE",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function getConfig(): Promise<AppConfig> {

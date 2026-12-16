@@ -169,8 +169,105 @@ export interface AdminUser {
   allowed_roles: string[];
   role_permissions?: Record<string, RolePermission>;
   missing_roles: string[];
+  /** SSO link state (1.7.0). Optional so an older server without it renders
+   *  the drawer without the Sign-in section. */
+  sso_link?: SsoLink;
+  /** SSO account in sync mode whose mapping has not been applied yet. */
+  sso_waiting_first_login?: boolean;
   // created_at: not currently rendered — backend returns it but frontend
   // doesn't display it. Add back with a "Created" column when wanted.
+}
+
+export type SsoLinkState =
+  | "none"
+  | "pending"
+  | "pending_expired"
+  | "pending_invalidated"
+  | "pending_issuer_changed"
+  | "linked"
+  | "linked_issuer_changed"
+  | "retained";
+
+/** Admin projection of an account's SSO link. Only the fields that belong to
+ *  the state are present. */
+export interface SsoLink {
+  state: SsoLinkState;
+  email?: string;
+  expires_at?: string;
+  issuer_host?: string;
+  subject?: string;
+  last_login_at?: string | null;
+}
+
+export type SsoLinkAction = "merge" | "pending" | "cancel" | "remove" | "unlink";
+export type SsoMappingMode = "sync" | "initial";
+
+export interface SsoLinkPreview {
+  user_id: number;
+  username: string;
+  is_admin: boolean;
+  is_disabled: boolean;
+  must_change_password: boolean;
+  sso_link: SsoLink;
+  mode: SsoMappingMode;
+  sso_configured: boolean;
+  email_linking: boolean;
+  local_login: "all" | "admins" | "off";
+  active_pats: number;
+  actions: SsoLinkAction[];
+  confirm: Partial<Record<"pending" | "cancel" | "remove" | "unlink", string>>;
+  pending_unavailable_reason:
+    | null
+    | "EMAIL_LINKING_OFF"
+    | "SSO_NOT_CONFIGURED"
+    | "ADMIN_NEEDS_MERGE";
+  unlink_unavailable_reason: null | "LOCAL_LOGIN_UNAVAILABLE";
+}
+
+export interface SsoLinkCandidate {
+  id: number;
+  username: string;
+  created_at: string;
+  subject: string;
+  email: string | null;
+  last_login_at: string | null;
+  is_disabled: boolean;
+  active_pats: number;
+  roles: string[];
+  is_admin: boolean;
+  confirm: string;
+}
+
+export interface SsoLinkCandidatesResponse {
+  mode: SsoMappingMode;
+  truncated: boolean;
+  candidates: SsoLinkCandidate[];
+}
+
+export type SsoLinkCreatePayload =
+  | {
+      mode: "merge";
+      source_id: number;
+      confirm: string;
+      confirm_username?: string;
+    }
+  | { mode: "pending"; email: string; days: number; confirm: string };
+
+export interface SsoLinkCreateResponse {
+  user: AdminUser;
+  removed: string | null;
+  revoked_tokens: number;
+}
+
+export interface SsoLinkDeletePayload {
+  confirm: string;
+  password?: string;
+}
+
+export interface SsoLinkDeleteResponse {
+  action: "cancel" | "remove" | "unlink";
+  user: AdminUser;
+  revoked_tokens: number;
 }
 
 export interface AdminUsersResponse {
@@ -322,6 +419,8 @@ export interface CreateTokenPayload {
 
 export interface AdminCreateTokenPayload extends CreateTokenPayload {
   user_id: number;
+  /** The picked owner's username; the server refuses issuance if the id now belongs to someone else. */
+  username?: string;
 }
 
 export interface MyTokensResponse {

@@ -34,10 +34,11 @@ def generate_token() -> Tuple[str, str]:
 
 
 def create_token(
-    user_id: int,
+    user_id: Optional[int],
     name: str,
     is_read_only: bool,
     max_read_bytes: int,
+    guard=None,
 ) -> Tuple[ApiToken, str]:
     """Create a new token. Returns (orm row detached from session, plaintext).
 
@@ -48,9 +49,13 @@ def create_token(
     is a partial index over revoked_at IS NULL.
 
     The writer lock covers both the active count and the insert so concurrent
-    issuers cannot take the same remaining slot.
+    issuers cannot take the same remaining slot. `guard(session)` rechecks the actor in
+    the same transaction and returns its id, which owns the token when `user_id` is None.
     """
     with users.write_scope() as session:
+        actor_id = guard(session) if guard is not None else None
+        if user_id is None:
+            user_id = actor_id
         active = session.execute(
             select(func.count(ApiToken.id)).where(and_(ApiToken.user_id == user_id, ApiToken.revoked_at.is_(None)))
         ).scalar_one()
@@ -118,13 +123,15 @@ def list_all_tokens(include_revoked: bool = False) -> list[Tuple[ApiToken, User]
         return result
 
 
-def revoke_token(token_id: int, by_user_id: int, by_is_admin: bool) -> None:
+def revoke_token(token_id: int, by_user_id: Optional[int], by_is_admin: bool, guard=None) -> None:
     """Set revoked_at = now() if authorized.
 
     Authorization: token owner OR admin. Raises PermissionError otherwise.
     Raises TokenError if token not found.
     """
     with users.write_scope() as session:
+        if guard is not None:
+            by_user_id = guard(session)
         token = session.get(ApiToken, token_id)
         if token is None:
             raise TokenError("token_not_found", f"Token {token_id} not found")
@@ -140,11 +147,12 @@ def revoke_token(token_id: int, by_user_id: int, by_is_admin: bool) -> None:
 
 def update_token(
     token_id: int,
-    by_user_id: int,
+    by_user_id: Optional[int],
     by_is_admin: bool,
     name: Optional[str] = None,
     is_read_only: Optional[bool] = None,
     max_read_bytes: Optional[int] = None,
+    guard=None,
 ) -> ApiToken:
     """Update editable metadata on an active token. Owner or admin only.
 
@@ -161,6 +169,8 @@ def update_token(
         raise TokenError("read_cap_out_of_range", "max_read_bytes out of range")
 
     with users.write_scope() as session:
+        if guard is not None:
+            by_user_id = guard(session)
         token = session.get(ApiToken, token_id)
         if token is None:
             raise TokenError("token_not_found", f"Token {token_id} not found")

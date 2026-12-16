@@ -7,6 +7,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Link local accounts to SSO (ASM-91).** Admins link an existing local
+  account to its SSO identity from the user drawer, so people keep their
+  grants and MCP tokens when an instance moves to single sign-on, even when
+  local usernames are not emails:
+  - **Merge** an SSO account that a first SSO sign-in created next to the
+    local one. The duplicate is deleted (its roles are not transferred, its
+    tokens are revoked); the local account becomes SSO-only, keeps its tokens
+    and, in `sync` mode, waits for its next SSO sign-in before they work.
+    Merging into an admin needs the duplicate's username typed in.
+  - **Pre-link** a non-admin local account to the email its first SSO sign-in
+    will carry, for 1–180 days. Only an ID token with that address and
+    `email_verified: true` consumes it. It needs the new file-managed
+    `auth.oidc.email_linking: true` (default `false`), which asserts that the
+    IdP verifies addresses; matching is ASCII-only and case-insensitive. A
+    password change or reset, console `--local` or Disable voids the link.
+  - **Unlink** back to a local account with a temporary password (all its
+    tokens are revoked), **cancel** a pending link, or **remove** an identity
+    left by console `--local` recovery.
+  - The last enabled local admin can never be linked, nothing links
+    automatically and users cannot link themselves. Every action previews its
+    consequences and is refused if the account changed in between. See
+    [Migrating existing local users](https://kruchenburger.github.io/another-s3-manager/sso/#migrating-existing-local-users).
+- New SSO accounts store their verified email, so admins see it when merging.
+- **`admit: true` mapping rule (ASM-92).** A matching user may sign in without
+  any role, then sees "No access yet. Ask an administrator to grant you
+  access." In a rule with roles, `admit` only adds eligibility. Deleting a
+  role no longer drops a rule that still admits.
+
+### Changed
+
+- Admin user list responses carry each account's SSO link state and are sent
+  with `Cache-Control: no-store`.
+- Creating, editing and revoking an MCP token re-checks the acting account
+  (identity, session, enabled, password change, admin rights) in the same
+  database transaction, so a request from a session that just ended is refused.
+  An admin issuing a token on behalf of a user also names that user: if the id
+  now belongs to another account, the token is refused instead of going to it.
+- The home page says "No access yet" instead of "Pick a role" when a non-admin
+  account has no roles.
+- The role form and the roles table say that an empty bucket list means all
+  buckets.
+- CI checks rollback to the previous published release automatically instead
+  of a fixed 1.4.2, with release-specific rows from
+  `scripts/ci/rollback-fixture.py`. **Rolling back to 1.6** needs `admit` and
+  `email_linking` removed from `config.json` first; the
+  [SSO guide](https://kruchenburger.github.io/another-s3-manager/sso/#rolling-back-to-16)
+  has the script.
+
 ## [1.6.0] - 2026-12-15
 
 ### Added

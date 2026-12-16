@@ -432,6 +432,8 @@ jobs:
     # nothing arch-specific a Python+SPA image would catch.
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read # the rollback step lists published releases
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
@@ -457,25 +459,63 @@ jobs:
           status=$(docker run --rm asm:pr-check asm db status)
           grep -Ex 'schema:[[:space:]]+not initialised' <<< "$status"
 
-      - name: Verify SQLite rollback to 1.4.2
+      - name: Verify SQLite rollback to the previous release
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Repository/organization variable; set only when a release intentionally
+          # breaks rollback to its predecessor (record it in the CHANGELOG). Managed
+          # in the infra repository's Terraform tfvars, never by hand.
+          ROLLBACK_BASE: ${{ vars.ROLLBACK_BASE }}
         run: |
           set -euo pipefail
+          # The base is the newest published, non-prerelease vX.Y.Z release
+          # (scripts/ci/previous_release.py). ASM releases only from main.
+          lists=$(mktemp -d)
+          git ls-remote --tags --refs origin 'refs/tags/v*' | sed 's#.*refs/tags/##' > "$lists/tags"
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --json tagName,isDraft,isPrerelease \
+            --jq '.[] | select((.isDraft | not) and (.isPrerelease | not)) | .tagName' > "$lists/releases"
+          release=$(python3 scripts/ci/previous_release.py --tags-file "$lists/tags" \
+            --releases-file "$lists/releases")
+          if [ -n "${ROLLBACK_BASE:-}" ]; then
+            echo "::notice::ROLLBACK_BASE=$ROLLBACK_BASE overrides the rollback base"
+          fi
+          if [ "$release" = none ]; then
+            echo "::notice::No published release to roll back to; rollback check skipped"
+            exit 0
+          fi
+          image="ghcr.io/kruchenburger/another-s3-manager:$release"
+          echo "Rollback base: $image"
+          # The base image must exist; never fall back to an older one.
+          for attempt in 1 2 3; do
+            if error=$(docker manifest inspect "$image" 2>&1 >/dev/null); then
+              break
+            fi
+            if [ "$attempt" = 3 ]; then
+              echo "::error::Rollback base image $image is unavailable: $error"
+              exit 1
+            fi
+            sleep 20
+          done
+
           volume=$(docker volume create)
           jar=$(mktemp)
           cleanup() {
             docker rm -f asm-rollback >/dev/null 2>&1 || true
             docker volume rm "$volume" >/dev/null
-            rm -f "$jar"
+            rm -rf "$jar" "$lists"
           }
           trap cleanup EXIT
           ADMIN_PASSWORD="Admin-$(openssl rand -hex 18)-1"
           export ADMIN_PASSWORD
           password="Member-$(openssl rand -hex 18)-1"
           base=http://127.0.0.1:8080
-          start_image() {
+          run_image() {
             docker run -d --name asm-rollback -p 127.0.0.1:8080:8080 \
-              -v "$volume:/app/data" -e ADMIN_PASSWORD -e COOKIE_SECURE=false "$1"
+              -v "$volume:/app/data" -e ADMIN_PASSWORD -e COOKIE_SECURE=false "$1" >/dev/null
+          }
+          start_image() {
+            run_image "$1"
             curl -fsS --retry 30 --retry-delay 1 --retry-all-errors --max-time 5 "$base/health" |
               jq -e '.status == "ok"' >/dev/null
           }
@@ -485,23 +525,99 @@ jobs:
             curl -fsS -b "$jar" "$base/api/me" |
               jq -er --arg user "$1" 'select(.username == $user) | .csrf_token'
           }
+          create_user() {
+            curl -fsS -b "$jar" -H "X-CSRF-Token: $csrf" --data-urlencode "username=$1" \
+              --data-urlencode "password=$password" --data-urlencode must_change_password=false \
+              "$base/api/admin/users" >/dev/null
+          }
 
+          # Current image: plain local accounts over HTTP, then the release
+          # fixture rows through the Access API (scripts/ci/rollback-fixture.py).
           start_image asm:pr-check
           csrf=$(login admin "$ADMIN_PASSWORD")
-          curl -fsS -b "$jar" -H "X-CSRF-Token: $csrf" --data-urlencode username=member \
-            --data-urlencode "password=$password" --data-urlencode must_change_password=false \
-            "$base/api/admin/users" >/dev/null
-          csrf=$(login member "$password")
-          curl -fsS -b "$jar" -H "X-CSRF-Token: $csrf" --json '{"name":"rollback"}' \
-            "$base/api/me/tokens" | jq -e '.token_plaintext | startswith("as3m_")' >/dev/null
-          docker stop asm-rollback
-          docker rm asm-rollback
+          create_user merged
+          create_user pending
+          csrf=$(login merged "$password")
+          pat=$(curl -fsS -b "$jar" -H "X-CSRF-Token: $csrf" --json '{"name":"rollback"}' \
+            "$base/api/me/tokens" | jq -er '.token_plaintext | select(startswith("as3m_"))')
+          echo "::add-mask::$pat"
+          docker exec -i -e ROLLBACK_MERGE_TARGET=merged -e ROLLBACK_PENDING_TARGET=pending \
+            asm-rollback python - < scripts/ci/rollback-fixture.py
+          docker stop asm-rollback >/dev/null
+          docker rm asm-rollback >/dev/null
 
-          start_image ghcr.io/kruchenburger/another-s3-manager:1.4.2
+          # The base must refuse the untransformed config (admit, email_linking):
+          # it either stops at startup or answers config reads with 503. Either
+          # way only the config reason counts, not an unrelated crash or 503.
+          reason='Unsupported authentication setting|Invalid mapping rule'
+          run_image "$image"
+          refused=
+          for _ in $(seq 1 30); do
+            if [ "$(docker inspect -f '{{.State.Running}}' asm-rollback)" != true ]; then
+              logs=$(docker logs asm-rollback 2>&1 || true)
+              if grep -Eq "$reason" <<< "$logs"; then
+                refused=exited
+              fi
+              break
+            fi
+            if curl -fs --max-time 2 "$base/health" >/dev/null 2>&1; then
+              code=$(curl -s -o "$lists/refusal" -w '%{http_code}' --max-time 5 --data-urlencode username=admin \
+                --data-urlencode "password=$ADMIN_PASSWORD" "$base/api/login" || true)
+              if [ "$code" = 503 ] && grep -Eq "$reason" "$lists/refusal"; then
+                refused=503
+              else
+                echo "::error::$image answered $code without the config refusal reason"
+                head -c 500 "$lists/refusal" || true
+              fi
+              break
+            fi
+            sleep 1
+          done
+          if [ -z "$refused" ]; then
+            echo "::error::$image did not refuse a config with admit and email_linking"
+            docker logs asm-rollback 2>&1 | tail -n 40
+            exit 1
+          fi
+          echo "$image refused the untransformed config ($refused)"
+          docker rm -f asm-rollback >/dev/null
+
+          # The documented downgrade transform (docs/sso.md, "Rolling back to 1.6").
+          docker run --rm -i -v "$volume:/app/data" --entrypoint python asm:pr-check \
+            - /app/data/config.json < scripts/ci/rollback_config_transform.py
+
+          start_image "$image"
           login admin "$ADMIN_PASSWORD" >/dev/null
-          login member "$password" >/dev/null
-          curl -fsS -b "$jar" "$base/api/me/tokens" |
-            jq -e '[.tokens[].name] == ["rollback"]' >/dev/null
+          login pending "$password" >/dev/null
+          # The merged account's PAT still authenticates by bearer. MCP checks the
+          # token inside each tool, not on initialize, so call a tool (list_roles)
+          # and prove the check bites with a forged token first.
+          mcp_post() { # mcp_post <token> <json body> <output file> [session id]
+            local args=(-sS -X POST -H "Authorization: Bearer $1" -H 'Content-Type: application/json'
+              -H 'Accept: application/json, text/event-stream' -D "$3.headers" -o "$3")
+            if [ -n "${4:-}" ]; then args+=(-H "mcp-session-id: $4"); fi
+            curl "${args[@]}" -d "$2" "$base/mcp/"
+          }
+          mcp_list_roles() { # mcp_list_roles <token> <output file>
+            local session
+            mcp_post "$1" '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"rollback-check","version":"1"}}}' "$2.init"
+            session=$(tr -d '\r' < "$2.init.headers" | sed -n 's/^[Mm][Cc][Pp]-[Ss]ession-[Ii][Dd]: *//p' | head -1)
+            mcp_post "$1" '{"jsonrpc":"2.0","method":"notifications/initialized"}' "$2.ack" "$session"
+            mcp_post "$1" '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_roles","arguments":{}}}' "$2" "$session"
+          }
+          mcp_list_roles "as3m_forged$(openssl rand -hex 16)" "$lists/forged"
+          # `roles"` after a quote or an escaped quote: the list_roles result, not the tool name.
+          roles='[^_]roles\\?"'
+          if grep -Eq "$roles" "$lists/forged"; then
+            echo "::error::a forged token listed roles; the PAT check below would prove nothing"
+            exit 1
+          fi
+          mcp_list_roles "$pat" "$lists/mcp"
+          grep -q '"serverInfo"' "$lists/mcp.init"
+          if ! grep -Eq "$roles" "$lists/mcp" || grep -q '"isError": *true' "$lists/mcp"; then
+            echo "::error::the merged account's PAT does not authenticate on $image"
+            head -c 500 "$lists/mcp" || true
+            exit 1
+          fi
 
   build:
     needs: [test-backend, test-db-engines]

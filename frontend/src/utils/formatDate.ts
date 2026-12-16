@@ -57,3 +57,13 @@ export function formatTimeOfDay(iso: string): string {
     minute: "2-digit",
   });
 }
+
+// Date and time in the viewer's own locale and time zone ("Dec 16, 2026, 2:14 PM"
+// in en-US). Used where an admin compares an exact moment, such as SSO link
+// expiry or the last SSO sign-in. Returns "—" for a missing value.
+export function formatLocaleDateTime(iso: string | null | undefined): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "—";
+  return d.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+}

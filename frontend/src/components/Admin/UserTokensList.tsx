@@ -170,7 +170,7 @@ export function UserTokensList({ username, userId }: UserTokensListProps) {
           onSubmit={(payload, pickedUserId) => {
             const targetId = pickedUserId ?? userId;
             createMutation.mutate(
-              { ...payload, user_id: targetId },
+              { ...payload, user_id: targetId, username },
               {
                 onSuccess: (token) => {
                   notifications.show({

@@ -60,6 +60,24 @@
           "temporary": false
         }
       ]
+    },
+    {
+      "username": "sso-verified",
+      "enabled": true,
+      "email": "sso-verified@example.test",
+      "emailVerified": true,
+      "firstName": "SSO",
+      "lastName": "Verified",
+      "groups": [
+        "/data-team"
+      ],
+      "credentials": [
+        {
+          "type": "password",
+          "value": "${SSO_DEMO_PASSWORD}",
+          "temporary": false
+        }
+      ]
     }
   ],
   "clients": [
@@ -81,7 +99,8 @@
       "webOrigins": [],
       "defaultClientScopes": [
         "profile",
-        "groups"
+        "groups",
+        "email"
       ],
       "attributes": {
         "pkce.code.challenge.method": "S256"
@@ -138,6 +157,44 @@
             "user.attribute": "username",
             "claim.name": "preferred_username",
             "jsonType.label": "String",
+            "id.token.claim": "true",
+            "access.token.claim": "false",
+            "userinfo.token.claim": "false"
+          }
+        }
+      ]
+    },
+    {
+      "name": "email",
+      "protocol": "openid-connect",
+      "attributes": {
+        "include.in.token.scope": "true",
+        "display.on.consent.screen": "false"
+      },
+      "protocolMappers": [
+        {
+          "name": "email",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-property-mapper",
+          "consentRequired": false,
+          "config": {
+            "user.attribute": "email",
+            "claim.name": "email",
+            "jsonType.label": "String",
+            "id.token.claim": "true",
+            "access.token.claim": "false",
+            "userinfo.token.claim": "false"
+          }
+        },
+        {
+          "name": "email verified",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-property-mapper",
+          "consentRequired": false,
+          "config": {
+            "user.attribute": "emailVerified",
+            "claim.name": "email_verified",
+            "jsonType.label": "boolean",
             "id.token.claim": "true",
             "access.token.claim": "false",
             "userinfo.token.claim": "false"

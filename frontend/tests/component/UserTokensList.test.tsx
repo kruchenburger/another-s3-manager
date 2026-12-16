@@ -76,6 +76,30 @@ describe("UserTokensList", () => {
     expect(screen.getByText(/create mcp token/i)).toBeInTheDocument();
   });
 
+  it("sends the owner's username with the issuance so a reused id is refused", async () => {
+    vi.spyOn(tokensApi, "fetchAdminTokens").mockResolvedValue({ tokens: [] });
+    const create = vi.spyOn(tokensApi, "createAdminToken").mockResolvedValue({
+      ...makeToken({ id: 9, name: "agent" }),
+      token_plaintext: "as3m_x",
+    });
+    renderList({ username: "alice", userId: 1 });
+    fireEvent.click(
+      await screen.findByRole("button", { name: /issue token on behalf/i }),
+    );
+    // Opened from alice's card, the picker already holds alice.
+    expect(screen.getByPlaceholderText(/pick the user/i)).toHaveValue("alice");
+    fireEvent.change(screen.getByPlaceholderText(/claude desktop/i), {
+      target: { value: "agent" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^create$/i }));
+    await waitFor(() => expect(create).toHaveBeenCalled());
+    expect(create.mock.calls[0][0]).toMatchObject({
+      user_id: 1,
+      username: "alice",
+      name: "agent",
+    });
+  });
+
   it("renders the footer note pointing users to self-serve", async () => {
     vi.spyOn(tokensApi, "fetchAdminTokens").mockResolvedValue({ tokens: [] });
     renderList({ username: "alice", userId: 1 });

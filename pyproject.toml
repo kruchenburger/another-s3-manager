@@ -201,6 +201,7 @@ forbidden_modules = [
     "another_s3_manager.access.errors",
     "another_s3_manager.access.oidc",
     "another_s3_manager.access.oidc.identities",
+    "another_s3_manager.access.oidc.links",
     "another_s3_manager.access.oidc.settings",
     "another_s3_manager.access.oidc.discovery",
     "another_s3_manager.access.oidc.client",

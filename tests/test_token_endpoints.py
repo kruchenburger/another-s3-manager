@@ -372,6 +372,24 @@ def test_admin_create_token_on_behalf_of_user(client_with_admin):
     assert any(t["name"] == "agent-token" for t in tokens)
 
 
+def test_admin_create_token_pins_the_picked_username(client_with_admin):
+    """An id that now belongs to another account (SQLite reuse) is refused when the
+    request names the username the admin picked; the matching name still issues."""
+    client, csrf = client_with_admin
+    target_id = _insert_db_user("target_user", is_admin=False)
+    body = {"name": "agent-token", "is_read_only": True, "max_read_bytes": 1024, "user_id": target_id}
+
+    mismatch = client.post(
+        "/api/admin/tokens", json={**body, "username": "someone_else"}, headers={"X-CSRF-Token": csrf}
+    )
+    assert mismatch.status_code == 404
+    assert "someone_else" not in mismatch.text
+
+    match = client.post("/api/admin/tokens", json={**body, "username": "target_user"}, headers={"X-CSRF-Token": csrf})
+    assert match.status_code == 200
+    assert match.json()["name"] == "agent-token"
+
+
 def test_admin_create_token_non_admin_403(app_client):
     """Non-admin must receive 403 on POST /api/admin/tokens."""
     import another_s3_manager.auth as auth_module

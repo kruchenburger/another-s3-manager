@@ -309,6 +309,51 @@ describe("UsersPage", () => {
     expect(adminSwitch).toBeDisabled();
   });
 
+  it("shows a compact SSO link badge per state and nothing for none", async () => {
+    vi.mocked(listUsers).mockResolvedValue({
+      ...TWO_USERS,
+      users: [
+        { ...TWO_USERS.users[0], sso_link: { state: "none" as const } },
+        {
+          ...TWO_USERS.users[1],
+          sso_link: {
+            state: "pending" as const,
+            email: "alice@example.com",
+            expires_at: "2026-12-20T10:00:00Z",
+          },
+        },
+      ],
+    });
+    renderPage();
+    const aliceRow = await findUserRow("alice");
+    expect(within(aliceRow).getByText("SSO pending")).toBeInTheDocument();
+    const adminRow = await findUserRow("admin");
+    expect(within(adminRow).queryByText(/^SSO /)).not.toBeInTheDocument();
+  });
+
+  it("shows only the SSO source badge for a plain linked SSO account", async () => {
+    vi.mocked(listUsers).mockResolvedValue({
+      ...TWO_USERS,
+      users: [
+        TWO_USERS.users[0],
+        {
+          ...TWO_USERS.users[1],
+          auth_source: "oidc" as const,
+          sso_link: {
+            state: "linked" as const,
+            subject: "sub-1",
+            email: "alice@example.com",
+            last_login_at: "2026-12-10T10:00:00Z",
+          },
+        },
+      ],
+    });
+    renderPage();
+    const aliceRow = await findUserRow("alice");
+    expect(within(aliceRow).getByText("SSO")).toBeInTheDocument();
+    expect(within(aliceRow).queryByText("SSO linked")).not.toBeInTheDocument();
+  });
+
   it("renders a warning EmptyState when listUsers fails", async () => {
     vi.mocked(listUsers).mockRejectedValueOnce(new Error("boom"));
     renderPage();

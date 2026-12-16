@@ -66,6 +66,37 @@ _WEB_AUTH_ERRORS = {
     },
 }
 
+# SSO link refusals (ASM-91): a code and a fixed message, never the submitted values.
+_SSO_LINK_ERROR_STATUS = {
+    "INVALID_JSON": 400,
+    "INVALID_LINK_MODE": 400,
+    "LINK_SAME_ACCOUNT": 400,
+    "CONFIRM_USERNAME_MISMATCH": 400,
+    "PASSWORD_REQUIRED": 400,
+    "NOT_LOCAL": 409,
+    "ALREADY_LINKED": 409,
+    "LINK_TARGET_DISABLED": 409,
+    "SOURCE_IS_SELF": 409,
+    "SOURCE_NOT_SSO": 409,
+    "SOURCE_DISABLED": 409,
+    "LINK_STATE_CHANGED": 409,
+    "EMAIL_LINKING_OFF": 409,
+    "SSO_NOT_CONFIGURED": 409,
+    "ADMIN_NEEDS_MERGE": 409,
+    "LINK_EMAIL_PENDING": 409,
+    "LINK_EMAIL_IN_USE": 409,
+    "NOT_LINKED": 409,
+    "LOCAL_LOGIN_UNAVAILABLE": 409,
+    "INVALID_LINK_DAYS": 422,
+    "INVALID_LINK_EMAIL": 422,
+}
+_WEB_AUTH_ERRORS["account"].update(
+    {
+        code: (status_code, lambda error: {"code": error.code, "message": error.message}, None)
+        for code, status_code in _SSO_LINK_ERROR_STATUS.items()
+    }
+)
+
 _TOKEN_ERROR_STATUS = {
     "no_fields": 400,
     "read_cap_out_of_range": 400,

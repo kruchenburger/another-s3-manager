@@ -20,10 +20,14 @@ def load_checker():
     return module
 
 
-def test_both_idps_seed_two_users_groups_and_asm_client():
+def test_both_idps_seed_users_groups_and_asm_client():
     realm = read_json("docker/sso/keycloak/realm.json")
     assert realm["realm"] == "asm-smoke"
-    assert {user["username"] for user in realm["users"]} == {"sso-admin", "sso-reader"}
+    assert {user["username"] for user in realm["users"]} == {"sso-admin", "sso-reader", "sso-verified"}
+    # Exactly one verified address, for the L2 pre-link smoke; the others stay unverified.
+    assert [user["username"] for user in realm["users"] if user["emailVerified"] is True] == ["sso-verified"]
+    assert all(user["emailVerified"] is False for user in realm["users"] if user["username"] != "sso-verified")
+    assert all(user["email"].endswith("@example.test") for user in realm["users"])
     assert {group["name"] for group in realm["groups"]} == {"s3-admins", "data-team", "team"}
     assert realm["groups"][2]["subGroups"][0]["name"] == "sub"
     client = realm["clients"][0]
@@ -77,6 +81,35 @@ def test_keycloak_id_token_groups_include_full_path_and_flat_examples():
     assert all(rule["claim"] == "groups" for rule in rules)
 
 
+def test_keycloak_id_token_carries_email_and_boolean_email_verified():
+    realm = read_json("docker/sso/keycloak/realm.json")
+    client = realm["clients"][0]
+    assert client["defaultClientScopes"] == ["profile", "groups", "email"]
+    scope = next(s for s in realm["clientScopes"] if s["name"] == "email")
+    configs = {m["config"]["claim.name"]: m["config"] for m in scope["protocolMappers"]}
+    assert set(configs) == {"email", "email_verified"}
+    assert configs["email"]["user.attribute"] == "email"
+    assert configs["email"]["jsonType.label"] == "String"
+    assert configs["email_verified"]["user.attribute"] == "emailVerified"
+    assert configs["email_verified"]["jsonType.label"] == "boolean"
+    assert all(c["id.token.claim"] == "true" for c in configs.values())
+    assert read_json("docker/sso/asm/config.json")["auth"]["oidc"]["scopes"][-1] == "email"
+
+
+def test_stand_mode_toggle_differs_only_in_mapping_mode():
+    sync = read_json("docker/sso/asm/config.json")
+    initial = read_json("docker/sso/asm/config.initial.json")
+    assert sync["auth"]["oidc"]["role_mapping"]["mode"] == "sync"
+    assert initial["auth"]["oidc"]["role_mapping"]["mode"] == "initial"
+    initial["auth"]["oidc"]["role_mapping"]["mode"] = "sync"
+    assert initial == sync
+    # L2 pre-linking is available on the stand; the realm verifies sso-verified's address.
+    assert sync["auth"]["oidc"]["email_linking"] is True
+    override = (ROOT / "docker/sso/compose.initial.yml").read_text(encoding="utf-8")
+    assert "./docker/sso/asm/config.initial.json:/fixture/config.json:ro" in override
+    assert "ports" not in override
+
+
 @pytest.fixture
 def no_oidc_env(monkeypatch):
     for name in ("OIDC_ISSUER", "OIDC_CLIENT_ID", "PUBLIC_URL", "LOCAL_LOGIN", "OIDC_ALLOWED_PRIVATE_ORIGINS"):
@@ -89,6 +122,7 @@ def test_shipped_fixture_config_passes_the_real_validator(no_oidc_env):
     cfg = read_json("docker/sso/asm/config.json")
     settings = access.oidc_settings(cfg)
     assert (settings.groups_claim, settings.mode) == ("groups", "sync")
+    assert access.oidc_settings(read_json("docker/sso/asm/config.initial.json")).mode == "initial"
 
 
 def test_a_groups_flat_rule_needs_groups_claim_groups_flat(no_oidc_env):
@@ -123,11 +157,16 @@ def test_authentik_id_token_group_scope_matches_documented_rules():
     assert {e["attrs"]["scope_name"] for e in scopes} == {"openid", "profile", "groups"}
     assert {e["identifiers"]["pk"] for e in scopes} == set(provider["attrs"]["property_mappings"])
     cfg = read_json("docker/sso/asm/config.json")
-    assert cfg["auth"]["oidc"]["scopes"] == ["openid", "profile", "groups"]
+    # Authentik has no email scope mapping in the fixture and ignores the unconfigured scope.
+    assert cfg["auth"]["oidc"]["scopes"] == ["openid", "profile", "groups", "email"]
     assert {"claim": "groups", "value": "s3-admins", "admin": True} in cfg["auth"]["oidc"]["role_mapping"]["rules"]
     assert {"claim": "groups", "value": "data-team", "roles": ["reader"]} in cfg["auth"]["oidc"]["role_mapping"][
         "rules"
     ]
+    # Keycloak's default mapper emits the full path; the flat rule above serves Authentik.
+    for path in ("docker/sso/asm/config.json", "docker/sso/asm/config.initial.json"):
+        rules = read_json(path)["auth"]["oidc"]["role_mapping"]["rules"]
+        assert {"claim": "groups", "value": "/data-team", "roles": ["reader"]} in rules
 
 
 def test_callbacks_and_canonical_issuers_match_fixture_environment():
@@ -179,7 +218,9 @@ def test_no_production_credentials_or_private_keys_in_fixtures(monkeypatch):
     ):
         monkeypatch.delenv(key, raising=False)
     fixture = read_json("docker/sso/asm/config.json")
-    assert config.merge_and_validate_update(fixture, {}) == fixture
+    # email_linking is file-managed: a web save may only keep the stored value.
+    stored = {"auth": {"oidc": {"email_linking": fixture["auth"]["oidc"]["email_linking"]}}}
+    assert config.merge_and_validate_update(fixture, stored) == fixture
     assert fixture["auth"]["oidc"]["role_mapping"]["require_match"] is True
     assert {r["name"] for r in fixture["roles"]} == {"reader", "admin"}
     for path in (ROOT / "docker/sso").rglob("*"):

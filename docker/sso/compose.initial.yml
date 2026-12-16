@@ -1,0 +1,7 @@
+# Local-only stand toggle: run ASM with role_mapping.mode "initial" instead of the
+# default "sync". Add `-f docker/sso/compose.initial.yml` after the SSO overlay and
+# recreate app (docs/sso.md, "Mapping mode and linking on the stand").
+services:
+  app:
+    volumes:
+      - ./docker/sso/asm/config.initial.json:/fixture/config.json:ro

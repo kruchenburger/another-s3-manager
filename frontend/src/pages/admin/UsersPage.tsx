@@ -25,11 +25,23 @@ import {
 } from "@/components/Admin/UserDrawer";
 import { ResetPasswordModal } from "@/components/Admin/ResetPasswordModal";
 import { ConfirmDeleteModal } from "@/components/Confirm/ConfirmDeleteModal";
+import { SSO_LINK_STATE_META } from "@/components/Admin/ssoLinkMeta";
 import { EmptyState } from "@/components/EmptyState/EmptyState";
 import { getErrorMessage } from "@/utils/apiError";
 import { runWithToasts } from "@/utils/mutationToast";
 import type { AdminUser } from "@/types/api";
 import classes from "@/components/rowActions.module.css";
+
+function ssoSignature(u: AdminUser): string {
+  return JSON.stringify([
+    u.auth_source,
+    u.managed_by_sso ?? null,
+    u.sso_waiting_first_login ?? null,
+    u.sso_link ?? null,
+    u.is_admin,
+    u.allowed_roles,
+  ]);
+}
 
 export function UsersPage() {
   const { data: me } = useMe();
@@ -50,6 +62,21 @@ export function UsersPage() {
   useEffect(() => {
     if (drawerMode !== null) lastDrawerMode.current = drawerMode;
   }, [drawerMode]);
+
+  // Keep the open drawer in step with the list after an SSO link action (here
+  // or in another tab): close it when the shown account no longer exists (a
+  // merge source), and take the fresh row when its sign-in state changed.
+  // Other edits are left alone so a refetch never resets the form.
+  useEffect(() => {
+    if (drawerMode !== "edit" || !editTarget || !usersResponse) return;
+    const fresh = usersResponse.users.find((u) => u.id === editTarget.id);
+    if (!fresh) {
+      setDrawerMode(null);
+      setEditTarget(undefined);
+      return;
+    }
+    if (ssoSignature(fresh) !== ssoSignature(editTarget)) setEditTarget(fresh);
+  }, [usersResponse, drawerMode, editTarget]);
 
   if (isLoading) return null;
 
@@ -166,6 +193,15 @@ export function UsersPage() {
                     {u.auth_source === "oidc" ? "SSO" : "Local"}
                   </Badge>
                   {u.is_disabled && <Badge color="red">Disabled</Badge>}
+                  {u.sso_link && SSO_LINK_STATE_META[u.sso_link.state].badge && (
+                    <Badge
+                      variant="outline"
+                      size="sm"
+                      color={SSO_LINK_STATE_META[u.sso_link.state].color}
+                    >
+                      {SSO_LINK_STATE_META[u.sso_link.state].badge}
+                    </Badge>
+                  )}
                 </Table.Td>
                 <Table.Td>
                   <Group gap={4}>

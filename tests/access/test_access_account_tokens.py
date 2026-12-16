@@ -10,15 +10,16 @@ from another_s3_manager.models import ApiToken, User
 
 @pytest.fixture
 def actors():
+    from another_s3_manager.access import users
+
     with session_scope() as session:
         owner = User(username="owner", password_hash="x")
         admin = User(username="admin", password_hash="x", is_admin=True)
         session.add_all([owner, admin])
         session.flush()
-        # A legacy account lookup for PAT management must not materialize a generation.
-        owner.auth_generation = None
-        admin.auth_generation = None
-        return {"username": "owner", "id": owner.id}, {"username": "admin", "id": admin.id, "is_admin": True}
+        ids = owner.id, admin.id
+    # S1: PAT management rechecks the actor as a session carries it (identity and epoch).
+    return users.get_user_by_id(ids[0]), users.get_user_by_id(ids[1])
 
 
 def issue(actor, name="agent", **kwargs):
@@ -81,10 +82,17 @@ def test_concurrent_revoke_and_update_have_one_serial_outcome(actors, mocker):
         assert (row.name, row.is_read_only, row.max_read_bytes) == expected
 
 
-def test_lookup_uses_username_and_does_not_change_legacy_generations(actors):
+def test_actor_is_bound_by_account_identity_and_admin_issuance_keeps_owner_generation(actors):
     owner, admin = actors
-    token, _ = issue({**owner, "id": admin["id"]})
+    # S1 supersedes the username-only lookup: an identity from another account is refused.
+    with pytest.raises(access.AuthenticationError) as replaced:
+        issue({**owner, "id": admin["id"]})
+    assert replaced.value.code == "ACCOUNT_REPLACED"
+    token, _ = issue(owner)
     assert token.user_id == owner["id"]
+    with session_scope() as session:
+        # Admin issuance for a legacy owner must not materialize the owner's generation.
+        session.get(User, owner["id"]).auth_generation = None
     other, _ = issue(admin, "second", target_user_id=owner["id"])
     updated, username = access.update_account_token(admin, other.id, as_admin=True, is_read_only=False)
     assert (updated.user_id, updated.is_read_only, username) == (owner["id"], False, "owner")
@@ -92,8 +100,7 @@ def test_lookup_uses_username_and_does_not_change_legacy_generations(actors):
     assert {row.id for row in rows} == {token.id, other.id}
     assert (used, limit) == (2, 10)
     with session_scope() as session:
-        for actor in actors:
-            assert session.get(User, actor["id"]).auth_generation is None
+        assert session.get(User, owner["id"]).auth_generation is None
 
 
 def test_admin_check_precedes_target_lookup_and_actor_lookup_precedes_update(actors):
@@ -104,9 +111,11 @@ def test_admin_check_precedes_target_lookup_and_actor_lookup_precedes_update(act
     with pytest.raises(access.TokenError) as missing:
         issue(admin, target_user_id=999)
     assert (missing.value.code, str(missing.value)) == ("user_not_found", "User with id 999 not found")
-    with pytest.raises(access.TokenError) as actor:
-        access.update_account_token({**admin, "username": "gone"}, 999, as_admin=True)
-    assert (actor.value.code, str(actor.value)) == ("user_not_found", "User not found")
+    # An actor whose row now carries another name is a replaced account (S1), checked
+    # inside the writer transaction before the token lookup.
+    with pytest.raises(access.AuthenticationError) as actor:
+        access.update_account_token({**admin, "username": "gone"}, 999, as_admin=True, name="renamed")
+    assert actor.value.code == "ACCOUNT_REPLACED"
 
 
 def test_rename_after_multiple_revoked_namesakes(actors):

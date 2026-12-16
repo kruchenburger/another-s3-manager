@@ -259,6 +259,44 @@ def _require_token_admin(actor: dict) -> None:
         raise TokenError("admin_required", "Admin access required")
 
 
+def _token_actor_guard(actor: dict, *, admin: bool = False, owner_id: int | None = None, owner_username=None):
+    """S1: recheck the actor (and the owner of an admin issuance) inside the PAT writer transaction.
+
+    A request authenticated before an epoch bump (link, unlink, Disable, password change)
+    cannot create, update or revoke tokens. For admin issuance the owner must still exist
+    under that id and, when the request names it, under that username: a SQLite id reused
+    after a merge deleted the source must not hand the token to someone else.
+    Returns the actor id for ownership checks.
+    """
+    expected_identity = account_identity(actor)
+    expected_epoch = actor.get("session_epoch")
+
+    def guard(session):
+        from sqlalchemy import select
+
+        from another_s3_manager.models import User
+
+        acting = session.execute(select(User).where(User.id == expected_identity[0])).scalar_one_or_none()
+        if acting is None:
+            raise AuthenticationError("ACCOUNT_REPLACED", "Invalid authentication credentials")
+        current = users._user_to_dict(users.materialize_generation(session, acting))
+        principal_for(acting.id, expected_identity=expected_identity, _snapshot=current)
+        if acting.username != actor["username"]:
+            raise AuthenticationError("ACCOUNT_REPLACED", "Invalid authentication credentials")
+        if current["session_epoch"] != expected_epoch:
+            raise AuthenticationError("SESSION_EPOCH_MISMATCH", "Invalid authentication credentials")
+        require_password_current(current)
+        if admin and not acting.is_admin:
+            raise TokenError("admin_required", "Admin access required")
+        if owner_id is not None:
+            owner = session.get(User, owner_id)
+            if owner is None or (owner_username is not None and owner.username != owner_username):
+                raise TokenError("user_not_found", f"User with id {owner_id} not found")
+        return acting.id
+
+    return guard
+
+
 def list_account_tokens(actor: dict) -> tuple[list[ApiToken], int, int]:
     user_id = _token_actor_id(actor)
     rows = tokens.list_tokens_for_user(user_id, include_revoked=False)
@@ -271,28 +309,43 @@ def list_all_account_tokens(actor: dict) -> list[tuple[ApiToken, str]]:
 
 
 def create_account_token(
-    actor: dict, *, name: str, is_read_only: bool, max_read_bytes: int, target_user_id: int | None = None
+    actor: dict,
+    *,
+    name: str,
+    is_read_only: bool,
+    max_read_bytes: int,
+    target_user_id: int | None = None,
+    owner_username: str | None = None,
 ) -> tuple[ApiToken, str]:
+    """Issue a PAT; `owner_username` pins admin issuance to the account the admin picked."""
     if target_user_id is None:
-        user_id = _token_actor_id(actor)
+        guard = _token_actor_guard(actor)
+        owner_id = None
     else:
         _require_token_admin(actor)
         # Check before INSERT so a missing owner is distinct from a name conflict.
         if users.username_for_id(target_user_id) is None:
             raise TokenError("user_not_found", f"User with id {target_user_id} not found")
-        user_id = target_user_id
+        guard = _token_actor_guard(actor, admin=True, owner_id=target_user_id, owner_username=owner_username)
+        owner_id = target_user_id
     try:
-        return tokens.create_token(user_id, name, is_read_only, max_read_bytes)
+        return tokens.create_token(owner_id, name, is_read_only, max_read_bytes, guard=guard)
     except IntegrityError:
+        if owner_id is not None and users.username_for_id(owner_id) is None:
+            # The owner vanished: a foreign-key failure, not a duplicate name.
+            raise TokenError("user_not_found", f"User with id {owner_id} not found") from None
         raise TokenError("name_conflict", f"Token name '{name}' already exists") from None
 
 
 def revoke_account_token(actor: dict, token_id: int, *, as_admin: bool = False) -> None:
     if as_admin:
         _require_token_admin(actor)
-    user_id = 0 if as_admin else _token_actor_id(actor)
+    guard = _token_actor_guard(actor, admin=as_admin)
     try:
-        tokens.revoke_token(token_id, by_user_id=user_id, by_is_admin=as_admin)
+        tokens.revoke_token(token_id, by_user_id=None, by_is_admin=as_admin, guard=guard)
+    except AccessDenied:
+        # The S1 actor recheck (AuthenticationError is a PermissionError too).
+        raise
     except PermissionError:
         raise TokenError("revoke_forbidden", "You can only revoke your own tokens") from None
 
@@ -308,16 +361,20 @@ def update_account_token(
 ) -> tuple[ApiToken, str | None]:
     if as_admin:
         _require_token_admin(actor)
-    user_id = _token_actor_id(actor)
+    guard = _token_actor_guard(actor, admin=as_admin)
     try:
         updated = tokens.update_token(
             token_id=token_id,
-            by_user_id=user_id,
+            by_user_id=None,
             by_is_admin=as_admin,
             name=name,
             is_read_only=is_read_only,
             max_read_bytes=max_read_bytes,
+            guard=guard,
         )
+    except AccessDenied:
+        # The S1 actor recheck (AuthenticationError is a PermissionError too).
+        raise
     except PermissionError:
         raise TokenError("update_forbidden", "You can only update your own tokens") from None
     except IntegrityError:
@@ -410,21 +467,36 @@ def change_own_password(actor, current_password, new_password, *, policy=None):
     _confirm_password_snapshot(snapshot, new_hash=passwords.hash_password(new_password))
 
 
+def _current_actor(session, actor):
+    """Revalidate the acting account inside the caller's writer transaction."""
+    from sqlalchemy import select
+
+    from another_s3_manager.models import User
+
+    acting = session.execute(select(User).where(User.id == actor["id"])).scalar_one_or_none()
+    if acting is None:
+        raise AuthenticationError("ACCOUNT_REPLACED", "Invalid authentication credentials")
+    current_actor = users._user_to_dict(users.materialize_generation(session, acting))
+    principal_for(acting.id, expected_identity=account_identity(actor), _snapshot=current_actor)
+    if current_actor["session_epoch"] != actor["session_epoch"]:
+        raise AuthenticationError("SESSION_EPOCH_MISMATCH", "Invalid authentication credentials")
+    return acting, current_actor
+
+
+def _admin_actor(session, actor):
+    acting, _ = _current_actor(session, actor)
+    if not acting.is_admin:
+        raise AccessDenied("admin_required", "Admin privileges required")
+    return acting
+
+
 def _lifecycle(actor, username, changes, *, deleting=False):
-    from sqlalchemy import func, select
+    from sqlalchemy import select
 
     from another_s3_manager.models import User
 
     with users.write_scope() as session:
-        acting = session.execute(select(User).where(User.id == actor["id"])).scalar_one_or_none()
-        if acting is None:
-            raise AuthenticationError("ACCOUNT_REPLACED", "Invalid authentication credentials")
-        current_actor = users._user_to_dict(users.materialize_generation(session, acting))
-        principal_for(acting.id, expected_identity=account_identity(actor), _snapshot=current_actor)
-        if current_actor["session_epoch"] != actor["session_epoch"]:
-            raise AuthenticationError("SESSION_EPOCH_MISMATCH", "Invalid authentication credentials")
-        if not acting.is_admin:
-            raise AccessDenied("admin_required", "Admin privileges required")
+        acting = _admin_actor(session, actor)
         row = session.execute(select(User).where(User.username == username)).scalar_one_or_none()
         if row is None:
             if deleting:
@@ -444,12 +516,7 @@ def _lifecycle(actor, username, changes, *, deleting=False):
                 raise AccessDenied("self_disable", "Cannot disable yourself")
         removes_admin = deleting or changes.get("is_admin") is False or changes.get("is_disabled") is True
         if removes_admin and row.is_admin and not row.is_disabled and row.auth_source == "local":
-            count = session.scalar(
-                select(func.count())
-                .select_from(User)
-                .where(User.is_admin.is_(True), User.is_disabled.is_(False), User.auth_source == "local")
-            )
-            if count <= 1:
+            if users.count_enabled_local_admins(session) <= 1:
                 raise AccessDenied("LAST_LOCAL_ADMIN", "Cannot remove the last enabled local administrator")
         if deleting:
             session.delete(row)
@@ -714,9 +781,347 @@ def recover_local_account(username, *, password=None, enable=False, expected_ide
         if enable:
             row.is_disabled = False
         else:
-            users.write_password(row, new_hash, "cli")
-            row.auth_source = "local"
-            row.must_change_password = False
-            row.mapping_mode_applied = None
-            row.sso_authz_valid_until = None
+            users.become_local(row, new_hash, "cli", must_change_password=False)
     logger.warning("Console recovery action=%s target=%s outcome=success", "enable" if enable else "local", username)
+
+
+# ---------------------------------------------------------------------------
+# SSO account linking (ASM-91): actor-checked entry points over oidc/links.py
+# ---------------------------------------------------------------------------
+
+_MAX_LINK_CANDIDATES = 500
+
+
+def _link_denied(code, message):
+    return AccessDenied(code, message)
+
+
+def _link_context():
+    """Lock order role_grants_lock -> config lock -> database writer lock; `now` after the lock."""
+    from contextlib import contextmanager
+
+    from another_s3_manager.config import security_snapshot
+
+    from .oidc.settings import oidc_settings
+
+    @contextmanager
+    def scope():
+        with security_snapshot() as config, users.write_scope() as session:
+            yield config, oidc_settings(config), session, datetime.now(UTC)
+
+    return scope()
+
+
+def _link_target(session, user_id):
+    from another_s3_manager.models import User
+
+    row = session.get(User, user_id) if type(user_id) is int else None
+    if row is None:
+        raise AccessDenied("account_not_found", "User not found")
+    return row
+
+
+def _account_projection(session, row, issuer, now):
+    from .oidc import links
+
+    return {
+        "id": row.id,
+        "username": row.username,
+        "is_admin": row.is_admin,
+        "auth_source": row.auth_source,
+        "is_disabled": row.is_disabled,
+        "managed_by_sso": managed_by_sso(
+            {"auth_source": row.auth_source, "mapping_mode_applied": row.mapping_mode_applied}
+        ),
+        "created_at": links.iso(row.created_at),
+        "allowed_roles": users._grant_names(row),
+        "sso_link": links.projection(row, links.identity_of(session, row.id), issuer, now),
+        "sso_waiting_first_login": links.sso_waiting_first_login(row, now),
+    }
+
+
+def _pending_unavailable(settings, row):
+    if not settings.email_linking:
+        return "EMAIL_LINKING_OFF"
+    if not settings.enabled:
+        return "SSO_NOT_CONFIGURED"
+    if row.is_admin:
+        return "ADMIN_NEEDS_MERGE"
+    return None
+
+
+def _unlink_unavailable(settings, row):
+    future = {"auth_source": "local", "is_admin": row.is_admin, "is_disabled": False}
+    return None if local_login_allowed(future, settings.local_login) else "LOCAL_LOGIN_UNAVAILABLE"
+
+
+def sso_links_for_admin(config) -> dict:
+    """user_id -> {"sso_link", "sso_waiting_first_login"} for the admin users list."""
+    from sqlalchemy import select
+
+    from another_s3_manager.database import session_scope
+    from another_s3_manager.models import User
+
+    from .oidc import links
+    from .oidc.settings import oidc_settings
+
+    issuer = oidc_settings(config).issuer
+    now = datetime.now(UTC)
+    with session_scope() as session:
+        states = links.projections_for_admin(session, issuer, now)
+        return {
+            row.id: {"sso_link": states[row.id], "sso_waiting_first_login": links.sso_waiting_first_login(row, now)}
+            for row in session.scalars(select(User))
+        }
+
+
+def sso_link_preview(actor, user_id) -> dict:
+    """The single preview for every state: consequences, allowed actions and their confirm tokens."""
+    from .oidc import links
+
+    with _link_context() as (config, settings, session, now):
+        _admin_actor(session, actor)
+        row = _link_target(session, user_id)
+        identity = links.identity_of(session, row.id)
+        state = links.link_state(row, identity, settings.issuer, now)
+        actions = []
+        # Only a local account can be a link target (L1/L2); an SSO account without an
+        # identity row is offered nothing here.
+        if row.auth_source == "local" and state in {"none"} | links.DEAD_PENDING_STATES:
+            actions.append("merge")
+            if _pending_unavailable(settings, row) is None:
+                actions.append("pending")
+        if state in links.PENDING_STATES:
+            actions.insert(0, "cancel")
+        if state in links.LINKED_STATES:
+            actions.append("unlink")
+        if state == "retained":
+            actions.append("remove")
+        confirm = {
+            action: links.confirm_token(
+                session, action, mode=settings.mode, issuer=settings.issuer, target=row, identity=identity
+            )
+            for action in actions
+            if action != "merge"
+        }
+        return {
+            "user_id": row.id,
+            "username": row.username,
+            "is_admin": row.is_admin,
+            "is_disabled": row.is_disabled,
+            "must_change_password": row.must_change_password,
+            "sso_link": links.projection(row, identity, settings.issuer, now),
+            "mode": settings.mode,
+            "sso_configured": settings.enabled,
+            "email_linking": settings.email_linking,
+            "local_login": settings.local_login,
+            "active_pats": len(links.active_token_ids(session, row.id)),
+            "actions": actions,
+            "confirm": confirm,
+            "pending_unavailable_reason": _pending_unavailable(settings, row),
+            "unlink_unavailable_reason": _unlink_unavailable(settings, row) if state in links.LINKED_STATES else None,
+        }
+
+
+def _require_linkable_target(session, row, settings, now):
+    """L1/L2 target rules: local, enabled, no live identity. Returns a dead pending row or None."""
+    from .oidc import links
+
+    if row.auth_source != "local":
+        raise _link_denied("NOT_LOCAL", "Only a local account can be linked.")
+    identity = links.identity_of(session, row.id)
+    state = links.link_state(row, identity, settings.issuer, now)
+    if state not in {"none"} | links.DEAD_PENDING_STATES:
+        raise _link_denied("ALREADY_LINKED", "This account already has an SSO link.")
+    if row.is_disabled:
+        raise _link_denied("LINK_TARGET_DISABLED", "Enable this account before linking it.")
+    return identity
+
+
+def _require_not_last_local_admin(session, row):
+    if row.is_admin and not row.is_disabled and row.auth_source == "local":
+        if users.count_enabled_local_admins(session) <= 1:
+            raise _link_denied("LAST_LOCAL_ADMIN", "Cannot link the last enabled local administrator")
+
+
+def _merge_source(session, actor_row, target, source_id, issuer):
+    from another_s3_manager.models import User
+
+    from .oidc import links
+
+    if source_id == target.id:
+        raise _link_denied("LINK_SAME_ACCOUNT", "An account cannot be merged into itself.")
+    source = session.get(User, source_id) if type(source_id) is int else None
+    if source is None:
+        raise _link_denied(
+            "LINK_STATE_CHANGED", "The account changed since this page was loaded. Reload and try again."
+        )
+    if source.id == actor_row.id:
+        raise _link_denied("SOURCE_IS_SELF", "You cannot merge away the account you are signed in with.")
+    source_identity = links.identity_of(session, source.id)
+    if source.auth_source != "oidc" or not links.real_identity(source_identity, issuer):
+        raise _link_denied(
+            "SOURCE_NOT_SSO", "The chosen account is not an SSO account of the current identity provider."
+        )
+    if source.is_disabled:
+        raise _link_denied("SOURCE_DISABLED", "Enable the SSO account before merging it.")
+    return source, source_identity
+
+
+def sso_link_candidates(actor, user_id) -> dict:
+    """L1 picker: SSO accounts of the current issuer, newest SSO login first, capped at 500."""
+    from .oidc import links
+
+    with _link_context() as (config, settings, session, now):
+        acting = _admin_actor(session, actor)
+        row = _link_target(session, user_id)
+        target_identity = _require_linkable_target(session, row, settings, now)
+        if not settings.enabled:
+            return {"mode": settings.mode, "truncated": False, "candidates": []}
+        found = links.real_identities(session, settings.issuer, {acting.id, row.id}, _MAX_LINK_CANDIDATES + 1)
+        candidates = []
+        for source, identity in found[:_MAX_LINK_CANDIDATES]:
+            candidates.append(
+                {
+                    "id": source.id,
+                    "username": source.username,
+                    "created_at": links.iso(source.created_at),
+                    **links.identity_summary(identity),
+                    "is_disabled": source.is_disabled,
+                    "active_pats": len(links.active_token_ids(session, source.id)),
+                    "roles": users._grant_names(source),
+                    "is_admin": source.is_admin,
+                    "confirm": links.confirm_token(
+                        session,
+                        "merge",
+                        mode=settings.mode,
+                        issuer=settings.issuer,
+                        target=row,
+                        identity=target_identity,
+                        source=source,
+                        source_identity=identity,
+                    ),
+                }
+            )
+        return {"mode": settings.mode, "truncated": len(found) > _MAX_LINK_CANDIDATES, "candidates": candidates}
+
+
+def link_sso_merge(actor, user_id, *, source_id, confirm, confirm_username=None) -> dict:
+    """L1: move an SSO account's identity onto a local account and delete the duplicate."""
+    from .oidc import links
+
+    with _link_context() as (config, settings, session, now):
+        acting = _admin_actor(session, actor)
+        row = _link_target(session, user_id)
+        if not settings.enabled:
+            raise _link_denied("SSO_NOT_CONFIGURED", "SSO is not configured.")
+        dead = _require_linkable_target(session, row, settings, now)
+        source, source_identity = _merge_source(session, acting, row, source_id, settings.issuer)
+        _require_not_last_local_admin(session, row)
+        links.require_confirm(
+            links.confirm_token(
+                session,
+                "merge",
+                mode=settings.mode,
+                issuer=settings.issuer,
+                target=row,
+                identity=dead,
+                source=source,
+                source_identity=source_identity,
+            ),
+            confirm,
+        )
+        if row.is_admin and confirm_username != source.username:
+            raise _link_denied("CONFIRM_USERNAME_MISMATCH", "The typed username does not match the SSO account.")
+        if dead is not None:
+            links.delete_identity(session, dead)
+        removed_tokens = len(links.active_token_ids(session, source.id))
+        removed_username, removed_id = source.username, source.id
+        # Move the identity first, flush, then delete the source: no cascade can reach the row.
+        links.move_identity(session, source_identity, row)
+        session.delete(source)
+        session.flush()
+        revoked, _ = links.become_sso(session, row, settings.mode, now)
+        session.flush()
+        logger.info("OIDC link action=merge user=%s removed=%s", row.id, removed_id)
+        return {
+            "user": _account_projection(session, row, settings.issuer, now),
+            "removed": removed_username,
+            "revoked_tokens": removed_tokens + revoked,
+        }
+
+
+def link_sso_pending(actor, user_id, *, email, days, confirm=None) -> dict:
+    """L2: a pending link on a non-admin local account, consumed by the first verified SSO login."""
+    from .oidc import links
+
+    with _link_context() as (config, settings, session, now):
+        # A stale actor is refused (401) before any input validation (422).
+        _admin_actor(session, actor)
+        days = links.validate_days(days)
+        address = links.validate_admin_email(email)
+        row = _link_target(session, user_id)
+        reason = _pending_unavailable(settings, row)
+        if reason == "EMAIL_LINKING_OFF":
+            raise _link_denied(reason, "Turn on auth.oidc.email_linking in config.json first.")
+        if reason == "SSO_NOT_CONFIGURED":
+            raise _link_denied(reason, "SSO is not configured.")
+        dead = _require_linkable_target(session, row, settings, now)
+        if reason == "ADMIN_NEEDS_MERGE":
+            raise _link_denied(reason, "Administrators can only be linked by merging.")
+        _require_not_last_local_admin(session, row)
+        links.require_confirm(
+            links.confirm_token(
+                session, "pending", mode=settings.mode, issuer=settings.issuer, target=row, identity=dead
+            ),
+            confirm,
+        )
+        if dead is not None:
+            links.delete_identity(session, dead)
+        if links.drop_dead_pending_for_email(session, settings.issuer, address, now) is not None:
+            raise _link_denied("LINK_EMAIL_PENDING", "Another account already waits for this email.")
+        if links.email_in_use(session, settings.issuer, address):
+            raise _link_denied("LINK_EMAIL_IN_USE", "An SSO account already uses this email.")
+        links.write_pending(session, row, settings.issuer, address, days, now)
+        logger.info("OIDC link action=pending user=%s days=%s", row.id, days)
+        return {"user": _account_projection(session, row, settings.issuer, now), "removed": None, "revoked_tokens": 0}
+
+
+def unlink_sso(actor, user_id, *, confirm, password_hash=None) -> dict:
+    """L3: cancel a pending link, remove a retained one, or unlink an SSO account back to local."""
+    from .oidc import links
+
+    with _link_context() as (config, settings, session, now):
+        _admin_actor(session, actor)
+        row = _link_target(session, user_id)
+        identity = links.identity_of(session, row.id)
+        state = links.link_state(row, identity, settings.issuer, now)
+        if state == "none":
+            raise _link_denied("NOT_LINKED", "This account has no SSO link.")
+        action = "cancel" if state in links.PENDING_STATES else "remove" if state == "retained" else "unlink"
+        if action == "unlink" and _unlink_unavailable(settings, row):
+            raise _link_denied(
+                "LOCAL_LOGIN_UNAVAILABLE",
+                f"Local sign-in is off for this account (LOCAL_LOGIN={settings.local_login}); "
+                "change it first or use console recovery",
+            )
+        links.require_confirm(
+            links.confirm_token(
+                session, action, mode=settings.mode, issuer=settings.issuer, target=row, identity=identity
+            ),
+            confirm,
+        )
+        revoked = 0
+        if action == "unlink" and not password_hash:
+            raise _link_denied("PASSWORD_REQUIRED", "A temporary password is required.")
+        links.delete_identity(session, identity)
+        if action == "unlink":
+            users.become_local(row, password_hash, "ui", must_change_password=True)
+            revoked = links.revoke_active_tokens(session, row.id, now)
+            session.flush()
+        logger.info("OIDC link action=%s user=%s", action, row.id)
+        return {
+            "action": action,
+            "user": _account_projection(session, row, settings.issuer, now),
+            "revoked_tokens": revoked,
+        }

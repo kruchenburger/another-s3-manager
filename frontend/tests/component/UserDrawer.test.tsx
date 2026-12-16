@@ -13,6 +13,38 @@ vi.mock("@/features/auth/hooks/usePasswordPolicy", () => ({
 vi.mock("@/components/Admin/UserTokensList", () => ({
   UserTokensList: () => null,
 }));
+vi.mock("@/components/Admin/SsoLinkSection", () => ({
+  SsoLinkSection: () => <div>sso-link-section</div>,
+}));
+
+it("mounts the Sign-in section only when the server sends sso_link, keeping SSO-managed grants locked", () => {
+  render(
+    <MantineProvider env="test">
+      <UserDrawer
+        opened
+        mode="edit"
+        currentUsername="admin"
+        availableRoles={["Default"]}
+        onClose={() => {}}
+        onSubmit={() => {}}
+        initialUser={{
+          id: 4,
+          username: "merged",
+          auth_source: "oidc",
+          is_disabled: false,
+          is_admin: false,
+          allowed_roles: [],
+          missing_roles: [],
+          managed_by_sso: true,
+          sso_waiting_first_login: true,
+          sso_link: { state: "linked", issuer_host: "idp", subject: "s" },
+        }}
+      />
+    </MantineProvider>,
+  );
+  expect(screen.getByText("sso-link-section")).toBeInTheDocument();
+  expect(screen.getByRole("switch", { name: /Administrator/ })).toBeDisabled();
+});
 
 it("omits managed sync grants while allowing disable", async () => {
   const submit = vi.fn();
