@@ -357,7 +357,7 @@ export function RoleFormFields({
           )}
           <TagsInput
             label="Allowed buckets"
-            description="Required for R2 and other scoped tokens that cannot list all buckets. Leave empty only if your credentials have permission to list every bucket in the account."
+            description="Empty = All buckets the credentials can list. Required for R2 and other scoped tokens that cannot list all buckets. Leave empty only if your credentials have permission to list every bucket in the account."
             disabled={disabled}
             {...form.getInputProps("allowed_buckets")}
           />

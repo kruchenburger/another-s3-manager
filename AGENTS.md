@@ -31,7 +31,7 @@ from the workspace root when shared tooling is required.
 - `LOCAL_LOGIN` overrides `auth.local_login` (`all`, `admins`, `off`; default all).
   Discovery outages never change that policy. Off without OIDC is a startup error.
   Stored `auth.oidc` supports display_name, scopes, username_claim, groups_claim,
-  session_max_minutes and role_mapping (`mode`, `require_match`, `rules`).
+  session_max_minutes, email_linking and role_mapping (`mode`, `require_match`, `rules`).
   Lifetime is integer 1–10080, effective default 180; null inherits validated
   JWT_ACCESS_TOKEN_EXPIRE_MINUTES. require_match=false and authz_max_days are rejected.
 - Sync and initial both check eligibility on each login; only accepted SSO login
@@ -81,8 +81,44 @@ from the workspace root when shared tooling is required.
   transaction cookie carries state, nonce, PKCE verifier and expiry); the ledger records
   a state hash only when a callback consumes it, with no global cap (C-03).
 - Logout clears ASM's cookie only: it neither ends the IdP session nor revokes a
-  copied cookie. Disable prevents JIT recreation; Delete does not. No linking,
-  UserInfo, RP logout, MCP OAuth or background IdP sync is implemented here.
+  copied cookie. Disable prevents JIT recreation; Delete does not. No automatic
+  or self-service linking, UserInfo, RP logout, MCP OAuth or background IdP sync.
+- Admin SSO linking (1.7.0, ASM-91). `access/oidc/links.py` is the only home of
+  the pending format and its projections (every `user_identities` reader goes
+  through them), `normalize_email` (strip, ASCII only, one `@`, dotted domain,
+  ≤254, lowercase; J1 stores it in `email_at_link` for new verified JIT
+  identities, else NULL), state computation, consumption, "become SSO" and the
+  confirm token: `v1.` + base64url HMAC-SHA256, key HKDF(JWT secret,
+  "asm-sso-link-confirm-v1"), canonical sorted-key JSON over action, mode,
+  issuer, target/source state, identity and sorted active PAT ids, compared
+  with `compare_digest`; a mismatch is 409 `LINK_STATE_CHANGED`. No Alembic
+  revision: a pending link is a `user_identities` row with subject
+  `"§pending:" + sha256(issuer + "\n" + email) + ":" + session_epoch` (U+00A7 is
+  non-ASCII, so no 1.6+ IdP `sub` can match; `commit_login` refuses the marker
+  before any lookup), `email_at_link` = email and `last_login_at` reused as the
+  expiry. It is valid only while the account's `session_epoch` equals the stored
+  epoch, so password change/reset, console `--local` and Disable void it; there
+  are no cancel hooks in other writers. At most one identity row per account, of
+  any issuer, pending included; cancel/unlink act by row id. States: `none`,
+  `pending`, `pending_expired`, `pending_invalidated`, `pending_issuer_changed`,
+  `linked`, `linked_issuer_changed`, `retained`. Routes
+  `/api/admin/users/by-id/{id}/sso-link[/candidates]` read raw JSON (no Pydantic
+  echo) and answer `{"detail": {"code", "message"}}` with codes
+  `INVALID_JSON`, `INVALID_LINK_MODE`, `LINK_SAME_ACCOUNT`,
+  `CONFIRM_USERNAME_MISMATCH`, `PASSWORD_REQUIRED` (400); `NOT_LOCAL`,
+  `ALREADY_LINKED`, `LINK_TARGET_DISABLED`, `SOURCE_IS_SELF`, `SOURCE_NOT_SSO`,
+  `SOURCE_DISABLED`, `LAST_LOCAL_ADMIN`, `LINK_STATE_CHANGED`,
+  `EMAIL_LINKING_OFF`, `SSO_NOT_CONFIGURED`, `ADMIN_NEEDS_MERGE`,
+  `LINK_EMAIL_PENDING`, `LINK_EMAIL_IN_USE`, `NOT_LINKED`,
+  `LOCAL_LOGIN_UNAVAILABLE` (409); `INVALID_LINK_DAYS`, `INVALID_LINK_EMAIL`
+  (422). Pre-linking needs `auth.oidc.email_linking: true`, which is
+  file-managed (web saves keep it and refuse a change); admins link by merge
+  only. `users.count_enabled_local_admins` and `users.become_local` are shared
+  with console recovery. Mapping rules accept boolean `admit`;
+  `access.rule_has_effect` (admin, roles or admit) is the one "rule has an
+  effect" check for settings validation and config pruning. S1: PAT
+  create/update/revoke re-check the actor (identity, epoch, enabled,
+  must_change_password, admin) in the writer transaction.
 - Reverse proxies must redact code/state/token/id_token_hint/client_secret/
   code_verifier/refresh_token and cookies. Application redaction does not sanitize
   browser traces. OIDC browser CI is remote-only with distinct sites, no traces,
@@ -277,7 +313,10 @@ call it and translate its error.
   strings, double-precision ban times, microsecond timestamps, and one
   dialect-specific unique index on active token names. The SQLite parity
   test compares the models with the revision chain. PR CI checks rollback
-  to 1.4.2 on the same volume.
+  on the same volume to the newest published non-prerelease `vX.Y.Z`
+  release (`scripts/ci/previous_release.py`, override `ROLLBACK_BASE`),
+  seeded by `scripts/ci/rollback-fixture.py` and the documented config
+  transform `scripts/ci/rollback_config_transform.py`.
 - Access returns stored grants in Unicode code-point order. With no valid
   explicit default the first available grant wins. Admins keep config order.
   New usernames and new file role names saved through the web API are limited
@@ -532,6 +571,13 @@ URL, `storageKey` for local/session storage). `import.meta.env.BASE_URL` stays u
 ## Versioning
 
 Version is derived from git tag via `APP_VERSION` env var. In local development — `dev`.
+
+Release playbook: the PR rollback job tests the previous release automatically.
+A release that adds stored state adds its rows to `scripts/ci/rollback-fixture.py`
+(and extends the config transform if old releases refuse new keys). A release
+that intentionally breaks rollback says so in its spec, sets the `ROLLBACK_BASE`
+repository variable and records it in the CHANGELOG. ASM releases only from
+`main`; backports are out of scope.
 
 The documentation site (GitHub Pages) is published only with a release: after the Release workflow
 succeeds for a `vX.Y.Z` tag, `docs.yml` builds the docs from that tag's commit and deploys them.

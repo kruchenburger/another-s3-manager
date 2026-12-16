@@ -466,6 +466,23 @@ def test_copy_and_authentication(disposable_database, source, app_client, monkey
     assert access.authenticate_bearer("Bearer " + plaintext, lambda: cfg).token.id == token.id
 
 
+def test_pending_link_row_survives_copy(disposable_database, source, capsys):
+    """A 1.7.0 pending link (U+00A7 subject, expiry in last_login_at) is copied unchanged."""
+    seed(source, 1, children=True)
+    subject = "\u00a7pending:" + "a" * 64 + ":3"
+    with closing(sqlite3.connect(source)) as db:
+        db.execute(
+            "UPDATE user_identities SET subject=?, email_at_link='p@corp.example', "
+            "last_login_at='2030-01-01 00:00:00.000000' WHERE id=1",
+            (subject,),
+        )
+        db.commit()
+    run(capsys, "--from", str(source), "--yes")
+    with disposable_database.connect() as conn:
+        row = conn.execute(select(UserIdentity.subject, UserIdentity.email_at_link)).one()
+    assert tuple(row) == (subject, "p@corp.example")
+
+
 def assert_next_ids(engine, minimum, *, empty_children=False):
     with engine.begin() as conn:
         user_id = conn.execute(

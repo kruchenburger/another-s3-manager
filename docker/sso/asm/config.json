@@ -36,11 +36,13 @@
       "scopes": [
         "openid",
         "profile",
-        "groups"
+        "groups",
+        "email"
       ],
       "username_claim": "preferred_username",
       "groups_claim": "groups",
       "session_max_minutes": 180,
+      "email_linking": true,
       "role_mapping": {
         "mode": "sync",
         "require_match": true,

@@ -32,6 +32,18 @@ export function HomePage() {
   // Render nothing while the redirect fires (don't flash the picker).
   if (!error && target) return null;
 
+  // An account without roles (for example an SSO account admitted without
+  // access) has nothing to pick: say so and who can fix it.
+  if (me && me.allowed_roles.length === 0) {
+    return (
+      <EmptyState
+        title="No access yet"
+        description="Ask an administrator to grant you access."
+        burgerSize={96}
+      />
+    );
+  }
+
   return (
     <EmptyState
       title="Pick a role to get started"

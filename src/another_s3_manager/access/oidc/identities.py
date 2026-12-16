@@ -14,6 +14,7 @@ from another_s3_manager.access.sessions import issue_session
 from another_s3_manager.database import session_scope
 from another_s3_manager.models import User, UserIdentity, UserRole
 
+from . import links
 from .mapping import VERIFIED_EMAIL_CLAIMS, claim_at, evaluate_mapping, verified_email
 
 RESERVED_USERNAMES = frozenset({"admin"})
@@ -34,12 +35,19 @@ def login_snapshot(issuer, subject):
 
 
 def commit_login(claims, config, settings, expected, seed_hash=None, *, now=None):
-    """Commit acceptance or denial under caller-held publication coordination."""
-    now = now or datetime.now(UTC)
+    """Commit acceptance or denial under caller-held publication coordination.
+
+    Order (spec 11.6): reserved marker refused before any lookup; the identity lookup and
+    snapshot checks; pending consumption (only with no identity and no snapshot); JIT.
+    """
     result = evaluate_mapping(claims, config)
+    if links.has_reserved_marker(claims.get("sub")):
+        return None, "no_access", result
     refusal = None
     token = None
     with users.write_scope() as session:
+        # Time checks run after the writer lock is taken.
+        now = now or datetime.now(UTC)
         identity = session.scalar(
             select(UserIdentity).where(UserIdentity.issuer == claims["iss"], UserIdentity.subject == claims["sub"])
         )
@@ -57,6 +65,13 @@ def commit_login(claims, config, settings, expected, seed_hash=None, *, now=None
                 return None, "expired", result
         elif expected is not None:
             return None, "expired", result
+        consumed = False
+        if row is None:
+            consumption = links.consume_pending(session, claims, config, settings, result, now)
+            if consumption.refusal:
+                return None, consumption.refusal, result
+            if consumption.user is not None:
+                identity, row, consumed = consumption.identity, consumption.user, True
         if not result.eligible:
             if row is not None:
                 if settings.mode == "sync":
@@ -113,7 +128,12 @@ def commit_login(claims, config, settings, expected, seed_hash=None, *, now=None
                             )
                             session.add(row)
                             session.flush()
-                            identity = UserIdentity(user_id=row.id, issuer=claims["iss"], subject=claims["sub"])
+                            identity = UserIdentity(
+                                user_id=row.id,
+                                issuer=claims["iss"],
+                                subject=claims["sub"],
+                                email_at_link=links.jit_email(claims),
+                            )
                             session.add(identity)
                             session.flush()
                         break
@@ -141,6 +161,8 @@ def commit_login(claims, config, settings, expected, seed_hash=None, *, now=None
             row.sso_authz_valid_until = now + timedelta(days=7) if settings.mode == "sync" else None
             identity.last_login_at = now
             session.flush()
+            if consumed:
+                users.materialize_generation(session, row)
             token = issue_session(
                 Principal(users._user_to_dict(row)), method="oidc", lifetime_minutes=settings.lifetime_minutes
             )

@@ -13,7 +13,7 @@ from another_s3_manager.access.oidc import (
     find_identity,
 )
 from another_s3_manager.access.oidc.discovery import discovery_for
-from another_s3_manager.access.oidc.settings import oidc_settings
+from another_s3_manager.access.oidc.settings import oidc_settings, rule_has_effect
 from another_s3_manager.access.oidc.transactions import (
     TX_COOKIE_PREFIX,
     CookieOperation,
@@ -52,6 +52,8 @@ from another_s3_manager.access.service import (
     complete_oidc_login,
     create_account_token,
     delete_account,
+    link_sso_merge,
+    link_sso_pending,
     list_account_tokens,
     list_all_account_tokens,
     local_login_allowed,
@@ -75,7 +77,11 @@ from another_s3_manager.access.service import (
     revoke_account_token,
     session_identity,
     session_token_is_wellformed,
+    sso_link_candidates,
+    sso_link_preview,
+    sso_links_for_admin,
     start_oidc_login,
+    unlink_sso,
     update_account,
     update_account_token,
     validate_role_grants,
@@ -194,3 +200,12 @@ __all__ += ["MAX_READ_BYTES_CEILING", "DEFAULT_TOKEN_READ_BYTES", "effective_rea
 __all__ += ["OidcStart", "OidcCompletion", "CookieOperation", "TX_COOKIE_PREFIX", "transaction_cookie_name"]
 
 __all__ += ["PASSWORD_CHANGE_REQUIRED", "require_password_current"]
+__all__ += [
+    "rule_has_effect",
+    "sso_links_for_admin",
+    "sso_link_preview",
+    "sso_link_candidates",
+    "link_sso_merge",
+    "link_sso_pending",
+    "unlink_sso",
+]

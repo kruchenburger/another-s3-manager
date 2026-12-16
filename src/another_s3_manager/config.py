@@ -1130,9 +1130,25 @@ def _preserve_auth_fields(new, old):
     return result
 
 
+_ABSENT = object()
+
+
+def _require_file_managed_email_linking(result, old):
+    """auth.oidc.email_linking is set in config.json only: an omission keeps it, a change is refused."""
+
+    def stored(config):
+        auth = config.get("auth")
+        oidc = auth.get("oidc") if isinstance(auth, dict) else None
+        return oidc.get("email_linking", _ABSENT) if isinstance(oidc, dict) else _ABSENT
+
+    if stored(result) is not stored(old) and stored(result) != stored(old):
+        raise ValueError("Set auth.oidc.email_linking in config.json")
+
+
 def merge_and_validate_update(new, old):
     """Validate updates and clean mappings without writing effective defaults."""
     result = _preserve_auth_fields(new, old)
+    _require_file_managed_email_linking(result, old)
     env_names = env_role_names()
     old_file_roles = [r for r in old.get("roles", []) if r.get("name") not in env_names]
     if "roles" not in result:
@@ -1148,7 +1164,7 @@ def merge_and_validate_update(new, old):
         kept = []
         for index, rule in enumerate(mapping["rules"]):
             rule["roles"] = [name for name in rule.get("roles", []) if name not in removed]
-            if rule.get("admin") or rule["roles"]:
+            if access.rule_has_effect(rule):
                 kept.append(rule)
             else:
                 diagnostics.append(index)

@@ -84,10 +84,11 @@ class MappingResult:
     roles: tuple[str, ...]
     admin: bool
     matched_rules: int
+    admitted: bool = False
 
     @property
     def eligible(self):
-        return self.admin or bool(self.roles)
+        return self.admin or bool(self.roles) or self.admitted
 
 
 def evaluate_mapping(claims, config):
@@ -98,7 +99,7 @@ def evaluate_mapping(claims, config):
     if overage:
         logger.warning("OIDC group overage; use filtered groups or app roles")
     groups_claim = settings.get("groups_claim", "groups")
-    roles, admin, count, unknown = set(), False, 0, False
+    roles, admin, admitted, count, unknown = set(), False, False, 0, False
     for rule in rules:
         # Settings validation refuses such rules; skipping here keeps any other path fail closed.
         if not rule_claim_allowed(rule.get("claim"), groups_claim):
@@ -116,9 +117,10 @@ def evaluate_mapping(claims, config):
             matches = False
         if matches:
             count += 1
-            admin |= rule.get("admin", False)
+            admin |= rule.get("admin", False) is True
+            admitted |= rule.get("admit", False) is True
             roles.update(name for name in rule.get("roles", []) if name in names)
             unknown |= any(name not in names for name in rule.get("roles", []))
     if unknown:
         logger.warning("OIDC mapping references unavailable roles")
-    return MappingResult(tuple(sorted(roles)), admin, count)
+    return MappingResult(tuple(sorted(roles)), admin, count, admitted)

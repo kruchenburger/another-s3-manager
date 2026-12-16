@@ -55,7 +55,11 @@ describe("HomePage auto-open single role", () => {
     useMeMock.mockReturnValue({ data: { allowed_roles: [] } });
     renderPage();
     expect(navigateMock).not.toHaveBeenCalled();
-    expect(screen.getByText(/pick a role to get started/i)).toBeInTheDocument();
+    expect(screen.getByText("No access yet")).toBeInTheDocument();
+    expect(
+      screen.getByText("Ask an administrator to grant you access."),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/pick a role to get started/i)).toBeNull();
   });
 
   it("does not redirect while me is loading", () => {

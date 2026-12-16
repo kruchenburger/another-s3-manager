@@ -316,7 +316,7 @@ export function RolesPage() {
                           variant="filled"
                           leftSection={<AlertTriangle size={12} />}
                         >
-                          Any bucket
+                          All buckets
                         </Badge>
                       </Tooltip>
                     ) : (

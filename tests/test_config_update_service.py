@@ -219,3 +219,33 @@ def test_role_storage_limits_apply_only_to_new_names():
         assert (caught.value.status_code, caught.value.detail) == (400, message)
         kept = config.prepare_config_update(payload(name), payload(name))
         assert kept["roles"][0]["name"] == name
+
+
+def test_pruning_keeps_admit_rules_and_drops_truly_empty_ones():
+    rules = [
+        {"claim": "groups", "value": "admit-only", "admit": True},
+        {"claim": "groups", "value": "admit-last-role", "roles": ["old"], "admit": True},
+        {"claim": "groups", "value": "lost-last-role", "roles": ["old"]},
+        {"claim": "groups", "value": "keeps-other", "roles": ["old", "kept"]},
+    ]
+    old = {"roles": [{"name": "old"}, {"name": "kept"}], "auth": {"oidc": {"role_mapping": {"rules": rules}}}}
+    result = config.merge_and_validate_update({"roles": [{"name": "kept"}]}, old)
+    kept = result["auth"]["oidc"]["role_mapping"]["rules"]
+    assert [rule["value"] for rule in kept] == ["admit-only", "admit-last-role", "keeps-other"]
+    assert kept[1]["roles"] == [] and kept[1]["admit"] is True
+    assert result.removed_mapping_rules == (2,)
+
+
+@pytest.mark.parametrize("stored", [True, False, None])
+def test_email_linking_is_file_managed(stored):
+    old = {"roles": [], "auth": {"oidc": {} if stored is None else {"email_linking": stored}}}
+    # An omission keeps the stored value, whatever else the save changes.
+    kept = config.merge_and_validate_update({"roles": [], "auth": {"oidc": {"display_name": "SSO"}}}, old)
+    assert kept["auth"]["oidc"].get("email_linking") == stored
+    assert config.merge_and_validate_update({"roles": []}, old)["auth"]["oidc"].get("email_linking") == stored
+    for changed in ({True, False} - {stored}) | ({True} if stored is None else set()):
+        with pytest.raises(ValueError, match="Set auth.oidc.email_linking in config.json"):
+            config.merge_and_validate_update({"roles": [], "auth": {"oidc": {"email_linking": changed}}}, old)
+    if stored is not None:
+        same = {"roles": [], "auth": {"oidc": {"email_linking": stored}}}
+        assert config.merge_and_validate_update(same, old)["auth"]["oidc"]["email_linking"] is stored

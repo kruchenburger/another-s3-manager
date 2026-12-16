@@ -98,6 +98,7 @@ class OidcSettings:
     groups_claim: str
     lifetime_minutes: int
     mode: str
+    email_linking: bool = False
 
     @property
     def enabled(self):
@@ -128,6 +129,18 @@ def object_field(parent, key):
     return value
 
 
+RULE_KEYS = frozenset({"claim", "value", "roles", "admin", "admit"})
+
+
+def rule_has_effect(rule):
+    """The one rule for "a mapping rule does something": admin, a named role, or admit.
+
+    Settings validation and config pruning both use it, so an admit-only rule, or an
+    admit rule that lost its last role, survives the deletion of a role.
+    """
+    return rule.get("admin") is True or bool(rule.get("roles")) or rule.get("admit") is True
+
+
 def oidc_settings(config):
     auth = object_field(config, "auth")
     oidc = object_field(auth, "oidc")
@@ -135,7 +148,15 @@ def oidc_settings(config):
     if (
         set(auth) - {"local_login", "oidc"}
         or set(oidc)
-        - {"display_name", "scopes", "username_claim", "groups_claim", "session_max_minutes", "role_mapping"}
+        - {
+            "display_name",
+            "scopes",
+            "username_claim",
+            "groups_claim",
+            "session_max_minutes",
+            "role_mapping",
+            "email_linking",
+        }
         or set(mapping) - {"mode", "require_match", "rules"}
     ):
         raise ValueError("Unsupported authentication setting")
@@ -160,7 +181,7 @@ def oidc_settings(config):
     if type(rules) is not list:
         raise ValueError("rules must be an array")
     for index, rule in enumerate(rules):
-        if type(rule) is not dict or set(rule) - {"claim", "value", "roles", "admin"}:
+        if type(rule) is not dict or set(rule) - RULE_KEYS:
             raise ValueError("Invalid mapping rule")
         if not isinstance(rule.get("claim"), str) or not re.fullmatch(r"[^.\s]+(?:\.[^.\s]+)*", rule["claim"]):
             raise ValueError("Invalid claim path")
@@ -168,17 +189,21 @@ def oidc_settings(config):
             raise ValueError("Invalid rule value")
         if (
             type(rule.get("admin", False)) is not bool
+            or type(rule.get("admit", False)) is not bool
             or type(rule.get("roles", [])) is not list
             or any(not isinstance(r, str) or not r for r in rule.get("roles", []))
         ):
             raise ValueError("Invalid rule grant")
-        if not rule.get("admin", False) and not rule.get("roles", []):
+        if not rule_has_effect(rule):
             raise ValueError("Empty mapping rule")
         if not rule_claim_allowed(rule["claim"], groups_claim):
             raise ValueError(
                 f"auth.oidc.role_mapping.rules[{index}]: claim '{rule['claim']}' is not allowed, "
                 f"the user may be able to set it themselves. Allowed: {ACCESS_RULE_CLAIMS_TEXT}."
             )
+    email_linking = oidc.get("email_linking", False)
+    if type(email_linking) is not bool:
+        raise ValueError("auth.oidc.email_linking must be true or false")
     scopes = oidc.get("scopes", ["openid", "profile", "email"])
     if (
         type(scopes) is not list
@@ -223,6 +248,7 @@ def oidc_settings(config):
         oidc.get("groups_claim", "groups"),
         ttl,
         mode,
+        email_linking,
     )
     if issuer:
         outbound_origin(issuer, settings)

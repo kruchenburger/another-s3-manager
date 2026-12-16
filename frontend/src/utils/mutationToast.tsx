@@ -35,6 +35,11 @@ export function runWithToasts<TArgs>(
   args: TArgs,
   successMessage: string,
   onSuccess?: () => void,
+  options?: {
+    /** Overrides the generic error text (e.g. a per-code mapping). */
+    errorMessage?: (error: unknown) => string;
+    onError?: (error: unknown) => void;
+  },
 ): void {
   mutation.mutate(args, {
     onSuccess: () => {
@@ -55,12 +60,13 @@ export function runWithToasts<TArgs>(
         title: "Error",
         message: (
           <MessageWithTimer autoCloseMs={TOAST_DURATIONS.error}>
-            {getErrorMessage(e)}
+            {(options?.errorMessage ?? getErrorMessage)(e)}
           </MessageWithTimer>
         ),
         color: "red",
         autoClose: TOAST_DURATIONS.error,
       });
+      options?.onError?.(e);
     },
   });
 }

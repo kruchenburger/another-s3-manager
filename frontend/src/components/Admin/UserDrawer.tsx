@@ -22,6 +22,7 @@ import {
   meetsPolicy,
 } from "@/components/Auth/PasswordRequirementsList";
 import { UserTokensList } from "@/components/Admin/UserTokensList";
+import { SsoLinkSection } from "@/components/Admin/SsoLinkSection";
 
 export type UserDrawerMode = "create" | "edit";
 
@@ -218,6 +219,15 @@ export function UserDrawer({
                 Sign-in source:{" "}
                 {initialUser?.auth_source === "oidc" ? "SSO" : "Local"}
               </Text>
+              {initialUser?.sso_link && (
+                <SsoLinkSection
+                  // Remount per account so dialogs never carry a choice
+                  // made for another user.
+                  key={initialUser.id}
+                  user={{ ...initialUser, sso_link: initialUser.sso_link }}
+                  currentUsername={currentUsername}
+                />
+              )}
               <Switch
                 label="Disabled"
                 description="Blocks sign-in and MCP tokens. Enabling restores active MCP tokens, but requires a new web sign-in."

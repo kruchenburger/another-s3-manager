@@ -103,6 +103,54 @@ def check_services(command, source):
             raise RuntimeError(name)
 
 
+def verify_keycloak_email_claims(client, env, seed):
+    """Keycloak's own ID-token preview must carry email and a boolean email_verified.
+
+    L2 pre-linking (spec 1.7.0) needs both claims. The admin API renders the ID
+    token a user would get for ASM's scopes; only the two claim shapes are checked
+    and nothing from the token is printed.
+    """
+    request, kc = seed["request"], seed["KC"]
+    token = request(
+        client,
+        "keycloak-bootstrap",
+        "POST",
+        kc + "/realms/master/protocol/openid-connect/token",
+        data={
+            "grant_type": "password",
+            "client_id": "admin-cli",
+            "username": "smoke-bootstrap",
+            "password": env["SSO_KEYCLOAK_ADMIN_PASSWORD"],
+        },
+    )["access_token"]
+    headers = {"Authorization": "Bearer " + token}
+    base = kc + "/admin/realms/asm-smoke"
+    clients = request(client, "keycloak-client", "GET", base + "/clients", headers=headers, params={"clientId": "asm"})
+    if len(clients) != 1:
+        raise RuntimeError("keycloak-client")
+    for username, verified in (("sso-verified", True), ("sso-reader", False)):
+        users = request(
+            client,
+            "keycloak-email-users",
+            "GET",
+            base + "/users",
+            headers=headers,
+            params={"username": username, "exact": "true"},
+        )
+        if len(users) != 1:
+            raise RuntimeError("keycloak-email-users")
+        claims = request(
+            client,
+            "keycloak-id-token-email",
+            "GET",
+            base + "/clients/" + clients[0]["id"] + "/evaluate-scopes/generate-example-id-token",
+            headers=headers,
+            params={"scope": "openid profile groups email", "userId": users[0]["id"]},
+        )
+        if not isinstance(claims.get("email"), str) or claims.get("email_verified") is not verified:
+            raise RuntimeError("keycloak-id-token-email")
+
+
 def readiness(args):
     # Reuse provider inventory validation, not any production authentication rule.
     seed = runpy.run_path(str(ROOT / "scripts/smoke/seed-sso.py"))
@@ -126,6 +174,7 @@ def readiness(args):
             ):
                 raise RuntimeError(provider + "-discovery")
         seed["verify_keycloak"](client, env)
+        verify_keycloak_email_claims(client, env, seed)
         seed["verify_authentik"](client, env)
         public = "http://localhost:5173" if args.source else "http://localhost:8080"
         if env["PUBLIC_URL"] != public:

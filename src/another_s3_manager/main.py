@@ -1251,6 +1251,9 @@ async def get_app_info():
     }
 
 
+_NO_STORE = {"Cache-Control": "no-store"}
+
+
 @app.get("/api/admin/users")
 async def list_users(current_user: Dict[str, Any] = Depends(get_current_admin_user)):
     """List all users (admin only)"""
@@ -1259,6 +1262,7 @@ async def list_users(current_user: Dict[str, Any] = Depends(get_current_admin_us
     available_roles = [role.get("name") for role in config.get("roles", [])]
     # Returns user list including id field (used by admin token creation)
     user_list = get_users_for_admin()
+    sso_links = access_service.sso_links_for_admin(config)
     names = set(available_roles)
     for user in user_list:
         user["managed_by_sso"] = access_service.managed_by_sso(user)
@@ -1266,7 +1270,107 @@ async def list_users(current_user: Dict[str, Any] = Depends(get_current_admin_us
         stored = user["allowed_roles"]
         user["allowed_roles"] = users_module.effective_allowed_roles(stored, names)
         user["missing_roles"] = [name for name in stored if name not in names]
-    return {"users": user_list, "available_roles": available_roles}
+        user.update(sso_links.get(user["id"], {"sso_link": {"state": "none"}, "sso_waiting_first_login": False}))
+    return JSONResponse({"users": user_list, "available_roles": available_roles}, headers=_NO_STORE)
+
+
+# ---------------------------------------------------------------------------
+# SSO account linking (ASM-91). Thin adapters: read the raw JSON body (no Pydantic model,
+# so no validation error can echo input), call Access and map AccessDenied.code.
+# ---------------------------------------------------------------------------
+
+_INVALID_JSON = {"code": "INVALID_JSON", "message": "The request body must be a JSON object."}
+
+
+async def _sso_link_body(request: Request) -> Dict[str, Any]:
+    try:
+        body = await request.json()
+    except (ValueError, UnicodeDecodeError):
+        body = None
+    if type(body) is not dict:
+        raise HTTPException(status_code=400, detail=_INVALID_JSON)
+    return body
+
+
+def _sso_link_call(function, *args, **kwargs):
+    try:
+        return function(*args, **kwargs)
+    except access_service.AccessDenied as error:
+        raise _account_error(error) from None
+
+
+@app.get("/api/admin/users/by-id/{user_id}/sso-link")
+async def sso_link_preview(user_id: int, current_user: Dict[str, Any] = Depends(get_current_admin_user)):
+    """Preview an account's SSO link: state, consequences, allowed actions and confirm tokens."""
+    return JSONResponse(_sso_link_call(access_service.sso_link_preview, current_user, user_id), headers=_NO_STORE)
+
+
+@app.get("/api/admin/users/by-id/{user_id}/sso-link/candidates")
+async def sso_link_candidates(user_id: int, current_user: Dict[str, Any] = Depends(get_current_admin_user)):
+    """SSO accounts that can be merged into this local account."""
+    return JSONResponse(_sso_link_call(access_service.sso_link_candidates, current_user, user_id), headers=_NO_STORE)
+
+
+@app.post("/api/admin/users/by-id/{user_id}/sso-link")
+async def create_sso_link(
+    request: Request,
+    user_id: int,
+    current_user: Dict[str, Any] = Depends(get_current_admin_user),
+    csrf_verified: bool = Depends(verify_csrf_token),
+    _same_origin: None = Depends(require_same_origin),
+):
+    """Link a local account: merge an SSO duplicate (L1) or wait for the first SSO sign-in (L2)."""
+    body = await _sso_link_body(request)
+    mode = body.get("mode")
+    if mode == "merge":
+        result = _sso_link_call(
+            access_service.link_sso_merge,
+            current_user,
+            user_id,
+            source_id=body.get("source_id"),
+            confirm=body.get("confirm"),
+            confirm_username=body.get("confirm_username"),
+        )
+    elif mode == "pending":
+        result = _sso_link_call(
+            access_service.link_sso_pending,
+            current_user,
+            user_id,
+            email=body.get("email"),
+            days=body.get("days"),
+            confirm=body.get("confirm"),
+        )
+    else:
+        raise HTTPException(
+            status_code=400, detail={"code": "INVALID_LINK_MODE", "message": "mode must be merge or pending."}
+        )
+    return JSONResponse(result, headers=_NO_STORE)
+
+
+@app.delete("/api/admin/users/by-id/{user_id}/sso-link")
+async def delete_sso_link(
+    request: Request,
+    user_id: int,
+    current_user: Dict[str, Any] = Depends(get_current_admin_user),
+    csrf_verified: bool = Depends(verify_csrf_token),
+    _same_origin: None = Depends(require_same_origin),
+):
+    """Cancel a pending link, remove a retained link, or unlink an SSO account back to local."""
+    body = await _sso_link_body(request)
+    password_hash = None
+    if "password" in body:
+        password = body["password"]
+        if not isinstance(password, str) or not password.strip():
+            raise HTTPException(
+                status_code=400, detail={"code": "PASSWORD_REQUIRED", "message": "A temporary password is required."}
+            )
+        # The admin-reset validator and its 422 shape; hashing stays outside the publication locks.
+        _enforce_password_policy(password)
+        password_hash = hash_password(password)
+    result = _sso_link_call(
+        access_service.unlink_sso, current_user, user_id, confirm=body.get("confirm"), password_hash=password_hash
+    )
+    return JSONResponse(result, headers=_NO_STORE)
 
 
 def _validate_role_grants(roles: list[str]) -> None:
@@ -1546,6 +1650,8 @@ async def get_my_tokens(current_user: Dict[str, Any] = Depends(get_current_user)
     """
     try:
         tokens, used, limit = access_service.list_account_tokens(current_user)
+    except access_service.AuthenticationError as error:
+        raise _token_actor_error(error) from None
     except access_service.TokenError as error:
         raise map_web_token_error(error) from None
     return {"tokens": [_serialize_token(t) for t in tokens], "used": used, "limit": limit}
@@ -1564,6 +1670,8 @@ async def create_my_token(
     """
     try:
         token, plaintext = access_service.create_account_token(current_user, **payload.model_dump())
+    except access_service.AuthenticationError as error:
+        raise _token_actor_error(error) from None
     except access_service.TokenError as error:
         raise map_web_token_error(error) from None
     return {**_serialize_token(token), "token_plaintext": plaintext}
@@ -1581,6 +1689,8 @@ async def delete_my_token(
     """
     try:
         access_service.revoke_account_token(current_user, token_id)
+    except access_service.AuthenticationError as error:
+        raise _token_actor_error(error) from None
     except access_service.TokenError as error:
         raise map_web_token_error(error, revoke=True) from None
     return {"ok": True}
@@ -1600,6 +1710,8 @@ async def update_my_token(
     """
     try:
         updated, _ = access_service.update_account_token(current_user, token_id, **payload.model_dump())
+    except access_service.AuthenticationError as error:
+        raise _token_actor_error(error) from None
     except access_service.TokenError as error:
         raise map_web_token_error(error) from None
     return _serialize_token(updated)
@@ -1618,6 +1730,8 @@ async def admin_list_tokens(current_user: Dict[str, Any] = Depends(get_current_u
     """
     try:
         rows = access_service.list_all_account_tokens(current_user)
+    except access_service.AuthenticationError as error:
+        raise _token_actor_error(error) from None
     except access_service.TokenError as error:
         raise map_web_token_error(error) from None
     return {"tokens": [_serialize_token(t, owner_username=username) for t, username in rows]}
@@ -1638,6 +1752,8 @@ async def admin_create_token(
         token, plaintext = access_service.create_account_token(
             current_user, target_user_id=payload.user_id, **payload.model_dump(exclude={"user_id"})
         )
+    except access_service.AuthenticationError as error:
+        raise _token_actor_error(error) from None
     except access_service.TokenError as error:
         raise map_web_token_error(error, admin=True) from None
     return {**_serialize_token(token), "token_plaintext": plaintext}
@@ -1652,6 +1768,8 @@ async def admin_delete_token(
     """Revoke any token regardless of owner (admin only)."""
     try:
         access_service.revoke_account_token(current_user, token_id, as_admin=True)
+    except access_service.AuthenticationError as error:
+        raise _token_actor_error(error) from None
     except access_service.TokenError as error:
         raise map_web_token_error(error, revoke=True) from None
     return {"ok": True}
@@ -1674,6 +1792,8 @@ async def admin_update_token(
         updated, owner_username = access_service.update_account_token(
             current_user, token_id, as_admin=True, **payload.model_dump()
         )
+    except access_service.AuthenticationError as error:
+        raise _token_actor_error(error) from None
     except access_service.TokenError as error:
         raise map_web_token_error(error, admin=True) from None
     return _serialize_token(updated, owner_username=owner_username)
@@ -2955,6 +3075,12 @@ async def serve_spa(full_path: str):
     with open(index_file, "r", encoding="utf-8") as f:
         html = web_base.inject_base(f.read(), config_module.base_path())
     return HTMLResponse(content=html, headers=_OIDC_HEADERS if full_path == "login" else None)
+
+
+def _token_actor_error(error):
+    """S1: a stale actor on PAT management answers like a stale session."""
+    status_code, detail, _ = map_web_auth_error("cookie", error)
+    return HTTPException(status_code=status_code, detail=detail)
 
 
 def _account_error(error):

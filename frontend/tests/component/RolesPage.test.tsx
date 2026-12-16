@@ -179,7 +179,7 @@ describe("RolesPage", () => {
     // Unrestricted (0-bucket) row: text lives inside a Mantine Badge (root
     // element has class matching /mantine-Badge-root/). The dimmed Text variant
     // uses a <p> with a different className family, distinguishing the two.
-    const zeroBadge = screen.getByText("Any bucket");
+    const zeroBadge = screen.getByText("All buckets");
     expect(zeroBadge.closest("[class*='mantine-Badge-root']")).not.toBeNull();
 
     // 2-bucket row: text is a plain dimmed Text — should NOT be inside a Badge.

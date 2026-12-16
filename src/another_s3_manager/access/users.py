@@ -64,6 +64,28 @@ def write_password(user, new_hash, provenance):
         user.password_set_via = provenance
 
 
+def count_enabled_local_admins(session) -> int:
+    """The one count behind every last-enabled-local-admin guard (lifecycle and SSO linking)."""
+    return session.scalar(
+        select(func.count())
+        .select_from(User)
+        .where(User.is_admin.is_(True), User.is_disabled.is_(False), User.auth_source == "local")
+    )
+
+
+def become_local(user, new_hash, provenance, *, must_change_password):
+    """Turn an account into a local one: console recovery (--local) and SSO Unlink.
+
+    The password writer bumps the session epoch exactly once; nothing here bumps it again.
+    Grants, admin and disabled stay as they are.
+    """
+    write_password(user, new_hash, provenance)
+    user.auth_source = "local"
+    user.must_change_password = must_change_password
+    user.mapping_mode_applied = None
+    user.sso_authz_valid_until = None
+
+
 def _grant_names(user: User) -> list[str]:
     """Preserve SQLite BINARY order, including the implicit first grant, on every dialect."""
     return sorted(role.role_name for role in user.roles)
