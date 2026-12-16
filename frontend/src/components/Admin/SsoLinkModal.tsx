@@ -59,23 +59,24 @@ interface SsoLinkModalProps {
 
 function CandidateDetails({ c }: { c: SsoLinkCandidate }) {
   return (
-    <Stack gap={0}>
-      <Text size="xs" c="dimmed">
+    // Rendered inside Radio's <p> description: spans only, no block elements.
+    <Stack component="span" gap={0}>
+      <Text component="span" display="block" size="xs" c="dimmed">
         Subject: {c.subject}
       </Text>
-      <Text size="xs" c="dimmed">
+      <Text component="span" display="block" size="xs" c="dimmed">
         Email: {c.email ?? "not stored"}
       </Text>
-      <Text size="xs" c="dimmed">
+      <Text component="span" display="block" size="xs" c="dimmed">
         Last SSO sign-in: {formatLocaleDateTime(c.last_login_at)} · Created:{" "}
         {formatLocaleDateTime(c.created_at)}
       </Text>
-      <Text size="xs" c="dimmed">
+      <Text component="span" display="block" size="xs" c="dimmed">
         Roles: {c.roles.length > 0 ? c.roles.join(", ") : "none"} ·{" "}
         {pluralTokens(c.active_pats)}
       </Text>
       {c.is_disabled && (
-        <Text size="xs" c="yellow">
+        <Text component="span" display="block" size="xs" c="yellow">
           Enable this account to merge it
         </Text>
       )}

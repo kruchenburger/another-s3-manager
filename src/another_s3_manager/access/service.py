@@ -833,7 +833,7 @@ def _account_projection(session, row, issuer, now):
         "managed_by_sso": managed_by_sso(
             {"auth_source": row.auth_source, "mapping_mode_applied": row.mapping_mode_applied}
         ),
-        "created_at": row.created_at.isoformat() if row.created_at else None,
+        "created_at": links.iso(row.created_at),
         "allowed_roles": users._grant_names(row),
         "sso_link": links.projection(row, links.identity_of(session, row.id), issuer, now),
         "sso_waiting_first_login": links.sso_waiting_first_login(row, now),
@@ -985,7 +985,7 @@ def sso_link_candidates(actor, user_id) -> dict:
                 {
                     "id": source.id,
                     "username": source.username,
-                    "created_at": source.created_at.isoformat() if source.created_at else None,
+                    "created_at": links.iso(source.created_at),
                     **links.identity_summary(identity),
                     "is_disabled": source.is_disabled,
                     "active_pats": len(links.active_token_ids(session, source.id)),
