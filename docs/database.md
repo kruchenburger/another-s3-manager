@@ -13,6 +13,21 @@ Run **one ASM instance** per database. [Move jobs](folders-and-move.md) live in
 memory. Keep `DATA_DIR` on a persistent volume for `config.json` and the
 generated `jwt_secret` even with a server database. Objects stay in S3.
 
+## Upgrade from 1.7.x
+
+1.8.0 adds one table, `oauth_grants` (schema `c180a001`), for MCP apps that
+users connect with SSO. It is the first upgrade that runs on PostgreSQL and
+MySQL as well as SQLite.
+
+- **Default.** Change the image tag and restart. On start ASM upgrades the
+  schema under its migration lock and logs
+  `Schema upgraded from c131a001 to c180a001.` Nothing else changes.
+- **`ASM_DB_MIGRATE_ON_START=false`.** Startup refuses with
+  `The database schema is not up to date ...`. Stop ASM, run
+  `asm db migrate` with the 1.8.0 image, then start it.
+
+To go back to 1.7.x, see [Going back](#going-back).
+
 ## Upgrade from 1.4.2
 
 - **Keep SQLite.** Keep the same volume and change the published image tag to
@@ -166,10 +181,12 @@ asm db copy [--from <sqlite path>] [--to <URL>] [--replace] [--yes]
 
 Run with ASM stopped. The command copies users, grants, bans, tokens, SSO
 identities and unexpired login-ledger rows from SQLite into a server database.
+**Connected MCP apps are not copied**: users connect them again after the
+move. `--replace` also deletes the target's connected apps.
 
 - `--from` defaults to `<DATA_DIR>/another_s3_manager.db`. For a custom
   SQLite path, pass the path visible inside the container. The source must be
-  at `c131a001`. ASM opens one read-only snapshot including committed WAL data
+  at `c180a001`. ASM opens one read-only snapshot including committed WAL data
   and creates no files next to it. If anything commits to the source during the
   copy (ASM still running), the copy is rolled back.
 - `--to` defaults to `DATABASE_URL_FILE` or `DATABASE_URL`. The Compose
@@ -202,7 +219,7 @@ The following refusals exit with code 1 and leave target data unchanged.
 | Target is SQLite                      | `The target must be a PostgreSQL or MySQL database.`                                                                                                      |
 | Source is not a SQLite file           | `The source must be a SQLite database file.`                                                                                                              |
 | Source file missing                   | `No SQLite database at <path>.`                                                                                                                           |
-| Source not at this version's revision | `The source database is at revision <rev>; this ASM version needs c131a001. Start this ASM version once on the SQLite database, then run the copy again.` |
+| Source not at this version's revision | `The source database is at revision <rev>; this ASM version needs c180a001. Start this ASM version once on the SQLite database, then run the copy again.` |
 | Preflight failed                      | `Cannot copy:` followed by the preflight lines                                                                                                            |
 | Target has rows and no `--replace`    | `The target database already has data (users <n>, api_tokens <m>). Pass --replace to delete it first.`                                                    |
 | Verification failed                   | `Copy verification failed for <table> (row <primary key>, column <name>). Nothing was changed.`                                                           |
@@ -220,14 +237,35 @@ asm db status
 
 `status` reads the configured database. A missing SQLite file or empty
 database reports `not initialised` and exits 0 without creating anything.
-A known older SQLite revision reports `behind: run asm db migrate` and
-also exits 0. At `c131a001` the output includes counts for all six tables.
+A known older revision reports `behind: run asm db migrate` and also exits 0. At `c180a001` the output includes counts for all seven tables.
 
 To manage migrations separately, set `ASM_DB_MIGRATE_ON_START=false`.
 Startup then requires the current revision and all tables on every engine.
 Stop ASM and run `asm db migrate` with the same configuration. It ignores
 the startup flag. In a source checkout, prefix CLI commands with `uv run`.
 Exit codes are 0 for success, 1 for refusal or failure and 2 for usage errors.
+
+### Downgrade the schema
+
+```text
+asm db downgrade --to <revision> [--yes]
+```
+
+Run with ASM **stopped**: the migration lock stops a concurrent startup
+migration, not a running server. `--to` accepts only older revisions that this
+image knows (`c131a001` for 1.8.0); anything else is a usage error. The
+command prints what it dropped:
+
+```text
+Schema downgraded from c180a001 to c131a001.
+Dropped: oauth_grants.
+```
+
+Downgrading to `c131a001` drops `oauth_grants` and nothing else: every
+connected MCP app is lost and its user connects it again. Accounts, personal
+MCP tokens, grants and SSO identities stay. A database already at the target
+prints `Schema is already at <revision>.` and exits 0. Without a TTY and
+without `--yes`, the command exits with code 2.
 
 Server connections retry for up to 30 seconds. The migration lock has a
 60-second timeout. ASM refuses partial schemas, unknown revisions and missing
@@ -269,13 +307,27 @@ backup like a credential and back up objects separately at the provider.
 
 ## Going back
 
-1. **1.5.0 to 1.4.2 on the same SQLite database.** Change the image tag
+1. **1.8.0 to 1.7.x, any engine.** 1.7.x refuses to start on the 1.8.0
+   schema. Stop 1.8.0, downgrade with the 1.8.0 image, then start 1.7.x on
+   the same data:
+
+   ```bash
+   docker run --rm -v <data volume>:/app/data --entrypoint asm \
+     ghcr.io/kruchenburger/another-s3-manager:1.8.0 db downgrade --to c131a001 --yes
+   ```
+
+   With a server database, pass the same `DATABASE_URL_FILE` or
+   `DATABASE_URL` as the app. `config.json` needs no change: 1.7.x keeps
+   `mcp_oauth` unread. **Rolling back re-enables every personal token**,
+   because 1.7.x does not enforce `mcp_oauth.personal_tokens`.
+
+2. **1.5.0 to 1.4.2 on the same SQLite database.** Change the image tag
    back to `1.4.2` and recreate the app with the same volume. The schema is
    unchanged and no data is lost.
-2. **Before serving users on the server database.** Stop ASM, remove the
+3. **Before serving users on the server database.** Stop ASM, remove the
    overlay and unset both `DATABASE_URL_FILE` and `DATABASE_URL`. Start with
    the original SQLite file. It still holds exactly what you copied.
-3. **After serving users on the server database.** Treat this as restoring
+4. **After serving users on the server database.** Treat this as restoring
    an old backup. You lose **every change** made on the server. Stop ASM,
    remove the overlay and both URL settings, and start with the old file
    **closed to users**. Remove the published port or bind it to loopback

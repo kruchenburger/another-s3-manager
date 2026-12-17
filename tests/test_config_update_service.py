@@ -249,3 +249,29 @@ def test_email_linking_is_file_managed(stored):
     if stored is not None:
         same = {"roles": [], "auth": {"oidc": {"email_linking": stored}}}
         assert config.merge_and_validate_update(same, old)["auth"]["oidc"]["email_linking"] is stored
+
+
+@pytest.mark.parametrize("stored", [None, {}, {"personal_tokens": "admins"}])
+def test_mcp_oauth_is_file_managed(stored):
+    old = {"roles": []} if stored is None else {"roles": [], "mcp_oauth": stored}
+    # A save without the key keeps it; GET /api/config answers {} for an absent object.
+    for unchanged in ({"roles": []}, {"roles": [], "mcp_oauth": {} if stored is None else dict(stored)}):
+        kept = config.merge_and_validate_update(unchanged, old)
+        assert kept.get("mcp_oauth", _MISSING) == (_MISSING if stored is None else stored)
+    for changed in ({"personal_tokens": "off"}, {"personal_tokens": "all", "enabled": True}):
+        with pytest.raises(ValueError, match="Set mcp_oauth in config.json"):
+            config.merge_and_validate_update({"roles": [], "mcp_oauth": changed}, old)
+
+
+_MISSING = object()
+
+
+def test_personal_tokens_survive_the_settings_route():
+    """The SPA sends back what GET returned; the stored policy stays and a change is a 422."""
+    stored = {"roles": [], "mcp_oauth": {"personal_tokens": "admins"}}
+    kept = config.prepare_config_update({"roles": [], "mcp_oauth": {"personal_tokens": "admins"}}, stored)
+    assert kept["mcp_oauth"] == {"personal_tokens": "admins"}
+    assert config.prepare_config_update({"roles": []}, stored)["mcp_oauth"] == {"personal_tokens": "admins"}
+    with pytest.raises(config.ConfigUpdateError) as caught:
+        config.prepare_config_update({"roles": [], "mcp_oauth": {"personal_tokens": "all"}}, stored)
+    assert (caught.value.status_code, caught.value.detail) == (422, "Set mcp_oauth in config.json")

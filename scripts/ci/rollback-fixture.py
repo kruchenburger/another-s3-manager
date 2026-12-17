@@ -22,6 +22,13 @@ HTTP first; this script adds only what needs the Access API.
 - an L2 pending link on the local account ROLLBACK_PENDING_TARGET, which keeps
   its password.
 
+1.8.0 rows:
+- one OAuth grant (oauth_grants, revision c180a001) for ROLLBACK_MERGE_TARGET;
+  the job then runs `asm db downgrade`, which drops it with its table. Written
+  as a model row until 1.8.0's Access API issues grants (spec 13, PR B);
+- mcp_oauth.personal_tokens "admins" in the config: older releases keep the
+  object unread, so the member's PAT works again after the rollback.
+
 Prints nothing secret; progress goes to stderr.
 """
 
@@ -38,16 +45,18 @@ os.environ.update(
     }
 )
 
+import hashlib  # noqa: E402
 import json  # noqa: E402
+import secrets  # noqa: E402
 import sys  # noqa: E402
-from datetime import UTC, datetime  # noqa: E402
+from datetime import UTC, datetime, timedelta  # noqa: E402
 
 from sqlalchemy import select  # noqa: E402
 
 from another_s3_manager import access, config  # noqa: E402
 from another_s3_manager.constants import CONFIG_FILE  # noqa: E402
 from another_s3_manager.database import begin_write, session_scope  # noqa: E402
-from another_s3_manager.models import User, UserIdentity  # noqa: E402
+from another_s3_manager.models import OAuthGrant, User, UserIdentity  # noqa: E402
 
 ISSUER = os.environ["OIDC_ISSUER"]
 ADMIN = os.environ.get("ROLLBACK_ADMIN", "admin")
@@ -96,10 +105,39 @@ def write_config(*, email_linking):
             ],
         },
     }
+    cfg["mcp_oauth"] = {"personal_tokens": "admins"}
     config.save_config(cfg)
-    stored = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))["auth"]["oidc"]
-    if stored.get("email_linking") is not email_linking or stored["role_mapping"]["mode"] != "initial":
+    stored = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+    oidc = stored["auth"]["oidc"]
+    if oidc.get("email_linking") is not email_linking or oidc["role_mapping"]["mode"] != "initial":
         fail("config.json does not hold the fixture values")
+    if stored.get("mcp_oauth") != {"personal_tokens": "admins"}:
+        fail("config.json does not hold the personal-token policy")
+
+
+def create_oauth_grant(owner_id):
+    """A connected MCP app as 1.8.0 stores it; only its hash of a refresh token."""
+    owner = access.principal_for(owner_id).user
+    now = datetime.now(UTC)
+    with session_scope() as session:
+        begin_write(session)
+        session.add(
+            OAuthGrant(
+                user_id=owner_id,
+                auth_generation=owner["auth_generation"],
+                session_epoch=owner["session_epoch"],
+                amr="pwd",
+                client_id="https://claude.ai/oauth/claude-code-client-metadata",
+                client_kind="known",
+                client_name="Claude Code",
+                redirect_host="loopback",
+                scope="mcp:read",
+                resource=os.environ["PUBLIC_URL"] + "/mcp",
+                refresh_hash=hashlib.sha256(("as3m_ort_" + secrets.token_urlsafe(32)).encode()).hexdigest(),
+                created_at=now,
+                expires_at=now + timedelta(days=7),
+            )
+        )
 
 
 def create_sso_duplicate():
@@ -165,7 +203,8 @@ def main():
     write_config(email_linking=False)
     require_state(merge_target, "linked")
     require_state(pending_target, "pending")
-    log("merged account, pending link and 1.7 config written")
+    create_oauth_grant(merge_target)
+    log("merged account, pending link, OAuth grant, 1.7 and 1.8 config written")
 
 
 if __name__ == "__main__":

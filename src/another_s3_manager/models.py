@@ -1,4 +1,4 @@
-"""ORM models for users, user_roles, and bans."""
+"""ORM models for users, grants, bans, tokens, identities, the login ledger and OAuth grants."""
 
 import secrets
 from datetime import UTC, datetime
@@ -179,3 +179,37 @@ class OidcLoginTransaction(Base):
     state_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
     expires_at: Mapped[datetime] = mapped_column(_timestamp, nullable=False, index=True)
     consumed_at: Mapped[datetime | None] = mapped_column(_timestamp, nullable=True)
+
+
+class OAuthGrant(Base):
+    """One MCP app a user connected through OAuth (1.8.0, revision c180a001).
+
+    Access owns every read and write. Refresh tokens are stored only as SHA-256
+    hex digests of the full token string; access tokens are never stored.
+    """
+
+    __tablename__ = "oauth_grants"
+    __table_args__ = _mysql_options
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    auth_generation: Mapped[str] = mapped_column(String(64), nullable=False)
+    session_epoch: Mapped[int] = mapped_column(Integer, nullable=False)
+    amr: Mapped[str] = mapped_column(String(8), nullable=False)  # pwd | oidc
+    client_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    client_kind: Mapped[str] = mapped_column(String(16), nullable=False)  # known | unknown | configured
+    client_name: Mapped[str] = mapped_column(String(100), nullable=False)
+    redirect_host: Mapped[str] = mapped_column(String(255), nullable=False)  # display only
+    scope: Mapped[str] = mapped_column(String(32), nullable=False)
+    resource: Mapped[str] = mapped_column(String(2048), nullable=False)
+    refresh_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    refresh_prev_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    refresh_rotated_at: Mapped[datetime | None] = mapped_column(_timestamp, nullable=True)
+    refresh_successor_used: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="0")
+    created_at: Mapped[datetime] = mapped_column(_timestamp, nullable=False, default=_utcnow)
+    expires_at: Mapped[datetime] = mapped_column(_timestamp, nullable=False, index=True)
+    last_used_at: Mapped[datetime | None] = mapped_column(_timestamp, nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(_timestamp, nullable=True)
+    revoked_reason: Mapped[str | None] = mapped_column(String(32), nullable=True)

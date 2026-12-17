@@ -27,7 +27,8 @@ def test_oidc_success_error_and_login_headers_and_escaped_return_to(app_client, 
         response = app_client.get("/api/auth/oidc/callback", follow_redirects=False)
     assert response.status_code == 200
     assert "q=&quot;&lt;&amp;" in response.text
-    assert response.headers["content-security-policy"] == "default-src 'none'"
+    assert response.headers["content-security-policy"] == "default-src 'none'; frame-ancestors 'none'"
+    assert response.headers["x-frame-options"] == "DENY"
     assert "SameSite=strict" in response.headers["set-cookie"]
     for result in (
         response,

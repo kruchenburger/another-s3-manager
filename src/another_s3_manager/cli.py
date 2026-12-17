@@ -56,10 +56,31 @@ def _confirm_copy(path, target, counts, previous) -> bool:
         return False
 
 
+def _confirm_downgrade(status: schema.DatabaseStatus, target: str) -> bool:
+    print(f"database:  {status.target}")
+    try:
+        return input(
+            f"Downgrade the schema from {status.revision} to {target}? "
+            "Tables added after it are dropped with their rows. [y/N] "
+        ).strip().lower() in {"y", "yes"}
+    except (EOFError, KeyboardInterrupt):
+        return False
+
+
+def _print_downgrade(result: schema.Downgrade | None, target: str) -> None:
+    if result is None:
+        print(f"Schema is already at {target}.")
+        return
+    print(f"Schema downgraded from {result.previous} to {result.target}.")
+    print("Dropped: " + (", ".join(result.dropped) if result.dropped else "nothing") + ".")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _Parser(prog="asm", allow_abbrev=False)
     parser.add_argument("--version", action="version", version=f"asm {constants.APP_VERSION}")
-    db = parser.add_subparsers(required=True).add_parser("db", help="Inspect, migrate or copy the ASM database.")
+    db = parser.add_subparsers(required=True).add_parser(
+        "db", help="Inspect, migrate, downgrade or copy the ASM database."
+    )
     commands = db.add_subparsers(dest="action", required=True)
     commands.add_parser("status", help="Show the database and schema without writing.")
     commands.add_parser("migrate", help="Create or upgrade the schema. Stop ASM first.")
@@ -75,9 +96,28 @@ def main(argv: list[str] | None = None) -> int:
     copy.add_argument("--to", metavar="URL", help="Target database (default: DATABASE_URL_FILE or DATABASE_URL).")
     copy.add_argument("--replace", action="store_true", help="Delete existing target data in the copy transaction.")
     copy.add_argument("--yes", action="store_true", help="Skip confirmation. Required without a TTY.")
+    downgrade = commands.add_parser(
+        "downgrade",
+        help="Downgrade the schema for an older ASM release. Stop ASM first.",
+        description="Stop ASM before downgrading the schema to the revision an older release needs.",
+        allow_abbrev=False,
+    )
+    downgrade.add_argument("--to", dest="target", metavar="REVISION", required=True, help="Target revision.")
+    downgrade.add_argument("--yes", action="store_true", help="Skip confirmation. Required without a TTY.")
     args = parser.parse_args(argv)
     try:
-        if args.action == "status":
+        if args.action == "downgrade":
+            if args.target not in schema.downgrade_targets():
+                downgrade.error(f"--to must be one of: {', '.join(schema.downgrade_targets())}")
+            if not args.yes:
+                if not sys.stdin.isatty():
+                    downgrade.error("confirmation requires a TTY or --yes")
+                status = schema.database_status()
+                if status.revision not in (None, args.target) and not _confirm_downgrade(status, args.target):
+                    print("Downgrade cancelled.", file=sys.stderr)
+                    return 1
+            _print_downgrade(schema.downgrade_schema(args.target), args.target)
+        elif args.action == "status":
             _print_status(schema.database_status())
         elif args.action == "copy":
             if not args.yes and not sys.stdin.isatty():
@@ -86,6 +126,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.source, args.to, args.replace, None if args.yes else _confirm_copy
             )
             print(f"Copied and verified: {_counts(counts)}.")
+            print("Connected MCP apps are not copied; users connect them again.")
             print("The SQLite file was not changed. Start ASM with DATABASE_URL set to use the new database.")
         else:
             _print_migration(schema.ensure_schema(explicit=True))

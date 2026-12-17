@@ -242,6 +242,8 @@ def authenticate_bearer(authorization: str, config_loader: Callable[[], dict]) -
     principal = principal_for(user["id"], expected_identity=account_identity(user))
     require_password_current(principal.user)
     config = config_loader()
+    if not pat_allowed(principal.user, policies.personal_tokens_policy(config)):
+        raise AuthenticationError(PAT_NOT_ALLOWED, PAT_NOT_ALLOWED_MESSAGE)
     projected_roles = allowed_roles(principal.to_user_dict(), config)
     tokens.touch_last_used(token.id)
     return BearerAuthentication(token, principal, projected_roles)
@@ -259,13 +261,22 @@ def _require_token_admin(actor: dict) -> None:
         raise TokenError("admin_required", "Admin access required")
 
 
-def _token_actor_guard(actor: dict, *, admin: bool = False, owner_id: int | None = None, owner_username=None):
+def _token_actor_guard(
+    actor: dict,
+    *,
+    admin: bool = False,
+    owner_id: int | None = None,
+    owner_username=None,
+    personal_tokens: str | None = None,
+):
     """S1: recheck the actor (and the owner of an admin issuance) inside the PAT writer transaction.
 
     A request authenticated before an epoch bump (link, unlink, Disable, password change)
     cannot create, update or revoke tokens. For admin issuance the owner must still exist
     under that id and, when the request names it, under that username: a SQLite id reused
     after a merge deleted the source must not hand the token to someone else.
+    With `personal_tokens` (issuance only) the token's owner must be allowed personal
+    tokens under that policy, checked on the same snapshot.
     Returns the actor id for ownership checks.
     """
     expected_identity = account_identity(actor)
@@ -288,10 +299,16 @@ def _token_actor_guard(actor: dict, *, admin: bool = False, owner_id: int | None
         require_password_current(current)
         if admin and not acting.is_admin:
             raise TokenError("admin_required", "Admin access required")
+        owner_is_admin = acting.is_admin
         if owner_id is not None:
             owner = session.get(User, owner_id)
             if owner is None or (owner_username is not None and owner.username != owner_username):
                 raise TokenError("user_not_found", f"User with id {owner_id} not found")
+            owner_is_admin = owner.is_admin
+        if personal_tokens is not None and not pat_allowed({"is_admin": owner_is_admin}, personal_tokens):
+            raise TokenError(
+                "pat_not_allowed", "Personal MCP tokens are turned off for this account in the server settings."
+            )
         return acting.id
 
     return guard
@@ -318,15 +335,21 @@ def create_account_token(
     owner_username: str | None = None,
 ) -> tuple[ApiToken, str]:
     """Issue a PAT; `owner_username` pins admin issuance to the account the admin picked."""
+    from another_s3_manager.config import load_config
+
+    # Read before the writer transaction: config lock before database writer lock.
+    policy = policies.personal_tokens_policy(load_config())
     if target_user_id is None:
-        guard = _token_actor_guard(actor)
+        guard = _token_actor_guard(actor, personal_tokens=policy)
         owner_id = None
     else:
         _require_token_admin(actor)
         # Check before INSERT so a missing owner is distinct from a name conflict.
         if users.username_for_id(target_user_id) is None:
             raise TokenError("user_not_found", f"User with id {target_user_id} not found")
-        guard = _token_actor_guard(actor, admin=True, owner_id=target_user_id, owner_username=owner_username)
+        guard = _token_actor_guard(
+            actor, admin=True, owner_id=target_user_id, owner_username=owner_username, personal_tokens=policy
+        )
         owner_id = target_user_id
     try:
         return tokens.create_token(owner_id, name, is_read_only, max_read_bytes, guard=guard)
@@ -539,6 +562,20 @@ def local_login_allowed(user, policy):
         and not user.get("is_disabled")
         and (policy == "all" or user.get("is_admin") is True)
     )
+
+
+PAT_NOT_ALLOWED = "PAT_NOT_ALLOWED"
+PAT_NOT_ALLOWED_MESSAGE = (
+    "Personal tokens are turned off for this account. Remove the Authorization header and connect with SSO."
+)
+
+
+def pat_allowed(user, policy):
+    """The one personal-token rule (`mcp_oauth.personal_tokens`), checked on use and on create.
+
+    The policy never revokes a token: switching it back makes existing tokens work again.
+    """
+    return policy == "all" or (policy == "admins" and user.get("is_admin") is True)
 
 
 def managed_by_sso(user):

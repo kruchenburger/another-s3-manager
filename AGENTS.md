@@ -308,8 +308,15 @@ call it and translate its error.
   upgrades SQLite through Alembic. Server startup
   uses a dedicated NullPool connection and a 60-second migration lock.
   It creates tables from the models only on a fresh database, checks the
-  catalog and stamps `c131a001`. Partial schemas require operator intervention.
-  Historical revisions are SQLite-only. Keep bounded
+  catalog and stamps the head (`database.SCHEMA_HEAD`, `c180a001`). A server
+  database at a known revision from `database.SERVER_BASELINE` (`c131a001`)
+  on is upgraded through Alembic under the same lock and connection, then
+  catalog-checked (`Schema upgraded from <prev> to <head>`); with
+  `ASM_DB_MIGRATE_ON_START=false` it is refused as not up to date. Partial
+  schemas require operator intervention. Revisions before `c131a001` are
+  SQLite-only; from `c180a001` on every revision must be portable (bounded
+  model types, PostgreSQL `SET LOCAL` lock/statement timeouts) and is admitted
+  on servers by the `server_upgrade` Alembic attribute that only `schema.py` sets. Keep bounded
   strings, double-precision ban times, microsecond timestamps, and one
   dialect-specific unique index on active token names. The SQLite parity
   test compares the models with the revision chain. PR CI checks rollback
@@ -334,11 +341,12 @@ call it and translate its error.
   `asm_test_` database. The `db_engine` job clears its data between tests and
   creates separate temporary databases for schema and lock checks.
   Mark pure and SQLite-specific cases in those files with `sqlite_only`.
-- Tables: `users`, `user_roles` (junction), `bans` (FK → users with CASCADE), `api_tokens` (FK CASCADE → users; stores SHA-256 hash of plaintext token, `is_read_only`, `max_read_bytes`, `revoked_at`), `user_identities`, `oidc_login_transactions`
+- Tables: `users`, `user_roles` (junction), `bans` (FK → users with CASCADE), `api_tokens` (FK CASCADE → users; stores SHA-256 hash of plaintext token, `is_read_only`, `max_read_bytes`, `revoked_at`), `user_identities`, `oidc_login_transactions`, `oauth_grants` (1.8.0, FK CASCADE → users; MCP apps connected through OAuth, refresh tokens stored only as SHA-256 hashes; never copied by `asm db copy`)
 - Users additionally store `auth_source`, `is_disabled`, `auth_generation`, `session_epoch`, nullable `sso_authz_valid_until` and nullable `mapping_mode_applied` (`sync`/`initial`). Applied-sync freshness and login-applied mode transitions are enforced by Access.
 - Generation storage stays nullable for N-1-shaped inserts. New users get a random generation; a legacy NULL is materialized atomically before a Principal is returned.
 - Identity links have unique issuer/subject and user/issuer constraints with user-delete cascade. The login ledger stores only SHA-256 hashes of consumed states and timestamps. Under the writer lock, consumption rechecks expiry, purges at most 100 expired hashes, and accepts a state once by updating an unconsumed legacy row or inserting an absent hash. Starts write no row.
 - Access uses `write_scope()` for dependent writes, including token creation, edits and revocation, grant pruning and the lazy admin seed (hash first, recheck emptiness under lock). `touch_last_used` remains a single conditional update. The login window lock covers only in-memory changes. `ban_user` checks the current account and admin exemption under the writer lock. It and `unban_user` remove expired rows. `load_bans` and `check_ban` only read active bans. Bulk `save_bans` is for legacy import and compatibility.
+- Migration `c180a001` follows `c131a001` and only adds `oauth_grants`; its downgrade drops that table and nothing else (`asm db downgrade --to c131a001`, required before starting 1.7.x on the same data).
 - Migration `c131a001` follows `35173f08b83b`. Downgrade is test/dev-only and loses the new security fields, identities and ledger. Both 1.5.0 and 1.4.2 use `c131a001` on SQLite. Rolling back between these images needs no schema downgrade. After serving users on a server database, restoring old SQLite can restore revoked access. Keep ASM closed to users until access is reviewed.
 - Module: `database.py` (engine + `session_scope()`), `models.py` (ORM)
 - SQLite alone imports `users.json` / `bans.json` on first startup (legacy files renamed to `*.migrated.bak`). Server engines warn and leave the files untouched.
@@ -357,11 +365,19 @@ this variable. Exit codes are 0 for success, 1 for refusal or failure and
 asm --version
 asm db status
 asm db migrate
+asm db downgrade --to <revision> [--yes]
 asm db copy [--from <sqlite path>] [--to <URL>] [--replace] [--yes]
 ```
 
+Stop ASM before running `asm db downgrade`. `--to` accepts only revisions this
+image knows below head, from `c131a001` on (`schema.downgrade_targets`); others
+are usage errors (2), as is a non-TTY run without `--yes`. It takes the
+migration lock, prints the dropped tables and answers `Schema is already at
+<revision>.` when nothing is to do. A fresh database is refused (1).
+
 Stop ASM before running `asm db copy`. It copies users, grants, bans, tokens,
-SSO identities and unexpired login-ledger rows from SQLite at
+SSO identities and unexpired login-ledger rows (never `oauth_grants`; `--replace`
+also deletes the target's) from SQLite at
 `<DATA_DIR>/another_s3_manager.db` to PostgreSQL or MySQL. The target defaults
 to `DATABASE_URL_FILE` or `DATABASE_URL`. Prefer the file to keep credentials
 out of shell history. The source must be at this version's revision.
@@ -575,6 +591,9 @@ Version is derived from git tag via `APP_VERSION` env var. In local development 
 Release playbook: the PR rollback job tests the previous release automatically.
 A release that adds stored state adds its rows to `scripts/ci/rollback-fixture.py`
 (and extends the config transform if old releases refuse new keys). A release
+that adds a revision sets `ROLLBACK_DB_REVISION` (the rollback step's env in
+`ci.yml`) to the previous release's schema head; the job downgrades to it with
+the current image before starting the previous one. A release
 that intentionally breaks rollback says so in its spec, sets the `ROLLBACK_BASE`
 repository variable and records it in the CHANGELOG. Repository variables are
 managed in the infra repository's Terraform tfvars, never by hand in the GitHub
@@ -646,7 +665,7 @@ before returning links. Proxy and browser DNS decisions are outside ASM.
 - React admin pages on `/admin/*`: separate AdminLayout with grouped sidebar (ACCOUNTS: Users / Bans, INFRASTRUCTURE: Roles / Settings) reachable from "Admin Console" in UserMenu. Users page (CRUD + reset password + self-protect for delete/demote/reset). Bans page (view + unban). Roles page (table + create wizard with type-conditional credential fields + edit form, secret_access_key preserve-on-blank). Settings page (typed global settings with read-only k8s ConfigMap mode, MB↔bytes conversion preserves byte-precision when MB field unchanged). Backend endpoints unchanged from Phase 1; React pages reuse them via TanStack Query plus a small `update_user` self-demote guard.
 - Self-service password change at `/change-password`: any authenticated user changes their own password via UserMenu → "Change password". Requires the current password (defence against stolen-cookie attacks) and rejects identical new password. Client-side validation: 8+ chars, confirm matches, current required.
 - **Admin password provenance**: `users.password_set_via` (`env`/`ui`/`cli`/`unknown`) tracks who last set the `admin` password. A startup hook (`sync_admin_password_from_env` in `users.py`) re-applies `ADMIN_PASSWORD` on every restart while the environment still governs it, but never overwrites a password set via the UI or the CLI. `ADMIN_PASSWORD_FORCE=1` is the one-shot override back to environment management. Break-glass reset: `docker compose exec app python -m another_s3_manager.reset_admin_password` (interactive prompt, or `--yes` + positional password for non-TTY use). See README "Admin password lifecycle".
-- **MCP server at `/mcp`** for AI agents (Claude Desktop, Cursor, Codex). Bearer auth via per-user MCP tokens; same role/permission model as web UI. `bucket_summary` tool gives agents a one-call bounded digest of any bucket (honest partial coverage on huge buckets); `list_files` page sizes are operator-bounded via `mcp_list_page_size`/`mcp_list_max_page_size`, the summary walk via `mcp_summary_max_keys`/`mcp_summary_prefix_scan_pages`; server-level instructions orient agents on connect (REST API is cookie-auth only — not usable with MCP tokens). Self-serve token management at `/api-tokens` (UI labels them "MCP tokens"; URL kept for backwards compatibility). User can edit token metadata (name, read-only flag, max read bytes) without revoke + recreate. Admin can issue tokens on behalf of users. See `docs/mcp-setup.md`.
+- **MCP server at `/mcp`** for AI agents (Claude Desktop, Cursor, Codex). Bearer auth via per-user MCP tokens; same role/permission model as web UI. `bucket_summary` tool gives agents a one-call bounded digest of any bucket (honest partial coverage on huge buckets); `list_files` page sizes are operator-bounded via `mcp_list_page_size`/`mcp_list_max_page_size`, the summary walk via `mcp_summary_max_keys`/`mcp_summary_prefix_scan_pages`; server-level instructions orient agents on connect (REST API is cookie-auth only — not usable with MCP tokens). `mcp_oauth.personal_tokens` (`all`/`admins`/`off`, default `all`; `access.pat_allowed` with `access.personal_tokens_policy`, the one rule) is checked on every PAT use (`PAT_NOT_ALLOWED`, an MCP tool error until the 1.8.0 OAuth transport) and on create (403, owner of an admin issuance in the writer transaction); tokens are never revoked by it. `mcp_oauth` is file-managed: web saves keep it and refuse a change (422 `Set mcp_oauth in config.json`); a bad value is `ConfigInvalid`. Every HTML response sends `Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options: DENY`; `/login`, `/oauth/consent` and `/oauth/error` also `no-store` and `no-referrer`. Self-serve token management at `/api-tokens` (UI labels them "MCP tokens"; URL kept for backwards compatibility). User can edit token metadata (name, read-only flag, max read bytes) without revoke + recreate. Admin can issue tokens on behalf of users. See `docs/mcp-setup.md`.
 - **Prometheus metrics** at `/metrics` (optional basic auth via `METRICS_PASSWORD`). All application metrics are namespaced `as3m_`; runtime metrics (`process_*`, `python_info`) keep their standard names. Covers HTTP, auth, S3 ops/objects/bytes/errors, STS + credential refresh, MCP tool calls and guard denials, DB timings. Metric inventory + scrape config: `docs/observability.md`. Ships a ready-made Grafana dashboard (`docs/grafana-dashboard.json`) + a one-command local Prometheus/Grafana stack (`docker compose -f docker-compose.yml -f docker/docker-compose.observability.yml up`); dashboard invariants are guarded by `tests/test_grafana_dashboard.py`.
 
 ### React API surface

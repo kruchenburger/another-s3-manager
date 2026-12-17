@@ -18,6 +18,9 @@ _TABLES = tuple(
     Base.metadata.tables[name]
     for name in ("users", "user_roles", "bans", "api_tokens", "user_identities", "oidc_login_transactions")
 )
+# Never copied: live refresh-token hashes must not move between databases. A replaced
+# target loses its rows with the users they belong to; users connect their apps again.
+_NOT_COPIED = (Base.metadata.tables["oauth_grants"],)
 _BATCH = 500
 # MySQL TEXT holds at most 65,535 bytes; PostgreSQL text has no practical bound.
 _TEXT_BYTES = {"mysql": 65535}
@@ -212,7 +215,7 @@ def _transfer(session: Session, cursor: sqlite3.Cursor, cutoff: datetime, replac
     counts = {table.name: session.scalar(select(func.count()).select_from(table)) for table in _TABLES}
     _check_counts(counts, replace, confirmed)
     if replace:
-        for table in reversed(_TABLES):
+        for table in (*_NOT_COPIED, *reversed(_TABLES)):
             with _writing(table, *_bounds(session, table)):
                 session.execute(table.delete())
     dialect = session.get_bind().dialect.name

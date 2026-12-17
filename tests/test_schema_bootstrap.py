@@ -19,12 +19,12 @@ def test_create_and_restart(disposable_database, mocker, caplog):
     create.assert_called_once()
     stamp.assert_called_once()
     messages = [r.getMessage() for r in caplog.records if r.name == schema.logger.name]
-    assert messages.count("Schema created at c131a001.") == 1
+    assert messages.count("Schema created at c180a001.") == 1
     target = database.database_target(engine.url).split("://", 1)[1]
     assert len([m for m in messages if m.startswith(f"database: {engine.name} ") and m.endswith(f" at {target}")]) == 2
     assert all("://" not in m for m in messages)
     with engine.connect() as conn:
-        assert conn.exec_driver_sql("SELECT version_num FROM alembic_version").all() == [("c131a001",)]
+        assert conn.exec_driver_sql("SELECT version_num FROM alembic_version").all() == [("c180a001",)]
         catalog = inspect(conn)
         assert set(catalog.get_table_names()) == {
             "users",
@@ -100,7 +100,7 @@ def test_broken_state(disposable_database, case):
                 "zero-empty-users": [],
                 "zero-populated-users": [],
                 "multiple": ["a", "b"],
-                "missing": ["c131a001"],
+                "missing": ["c180a001"],
                 "unknown": ["future"],
                 "sqlite-revision": ["35173f08b83b"],
             }[case]
@@ -112,7 +112,7 @@ def test_broken_state(disposable_database, case):
             elif len(revisions) != 1:
                 expected = f"The schema version table has {len(revisions)} rows; ASM needs exactly one. Restore a complete ASM backup."
             elif case == "missing":
-                expected = "The database is marked as revision c131a001 but the table api_tokens is missing. Restore a complete ASM backup."
+                expected = "The database is marked as revision c180a001 but the table api_tokens is missing. Restore a complete ASM backup."
             else:
                 expected = (
                     f"The database schema is at revision {revisions[0]}, which this ASM version does not know. "

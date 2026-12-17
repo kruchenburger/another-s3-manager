@@ -13,7 +13,7 @@ def test_db_engine_sanity(server_schema):
     assert engine.url == server_schema
     assert engine.url.database.startswith("asm_test_")
     with engine.connect() as conn:
-        assert conn.exec_driver_sql("SELECT version_num FROM alembic_version").all() == [("c131a001",)]
+        assert conn.exec_driver_sql("SELECT version_num FROM alembic_version").all() == [("c180a001",)]
         assert conn.get_isolation_level() == "READ COMMITTED"
         if expected == "postgresql":
             assert conn.exec_driver_sql("SHOW TimeZone").scalar_one() == "UTC"

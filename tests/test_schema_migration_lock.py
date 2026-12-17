@@ -37,7 +37,7 @@ def test_concurrent_bootstrap(disposable_database):
                 p.terminate()
                 p.join(5)
     with disposable_database.connect() as conn:
-        assert schema.schema_state(conn) == "c131a001"
+        assert schema.schema_state(conn) == "c180a001"
 
 
 def test_held_lock_times_out(disposable_database):

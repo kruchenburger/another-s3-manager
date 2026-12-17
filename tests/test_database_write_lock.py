@@ -39,7 +39,7 @@ def test_writer_waits(engine, release):
         time.sleep(0.25)
         assert not second.done()
         with engine.connect() as reader:
-            assert reader.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "c131a001"
+            assert reader.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "c180a001"
             if release == "disconnect":
                 if mysql:
                     reader.exec_driver_sql(f"KILL CONNECTION {int(pid)}")

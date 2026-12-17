@@ -1075,6 +1075,10 @@ def _enforce_password_policy(password: str) -> None:
 
 
 _OIDC_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
+# Every HTML document ASM serves refuses framing (clickjacking on sign-in and consent).
+_ANTI_FRAMING_HEADERS = {"Content-Security-Policy": "frame-ancestors 'none'", "X-Frame-Options": "DENY"}
+# SPA documents that also carry no-store and no-referrer.
+_PRIVATE_SPA_DOCUMENTS = frozenset({"login", "oauth/consent", "oauth/error"})
 
 
 @app.get("/api/auth/oidc/login")
@@ -1112,7 +1116,11 @@ async def oidc_callback(request: Request):
             + '"><a href="'
             + target
             + '">Continue</a>',
-            headers={**_OIDC_HEADERS, "Content-Security-Policy": "default-src 'none'"},
+            headers={
+                **_OIDC_HEADERS,
+                "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+                "X-Frame-Options": "DENY",
+            },
         )
         set_session_cookie(response, result.session, result.lifetime_minutes * 60)
     else:
@@ -3072,7 +3080,12 @@ async def serve_spa(full_path: str):
                 content_type, _ = mimetypes.guess_type(str(candidate))
                 if not content_type:
                     content_type = "application/octet-stream"
-                return Response(content=candidate.read_bytes(), media_type=content_type)
+                html_file = content_type == "text/html"
+                return Response(
+                    content=candidate.read_bytes(),
+                    media_type=content_type,
+                    headers=_ANTI_FRAMING_HEADERS if html_file else None,
+                )
         except (OSError, ValueError):
             pass  # fall through to index.html
 
@@ -3080,7 +3093,8 @@ async def serve_spa(full_path: str):
         raise HTTPException(status_code=404, detail="React SPA not built yet")
     with open(index_file, "r", encoding="utf-8") as f:
         html = web_base.inject_base(f.read(), config_module.base_path())
-    return HTMLResponse(content=html, headers=_OIDC_HEADERS if full_path == "login" else None)
+    headers = {**_ANTI_FRAMING_HEADERS, **(_OIDC_HEADERS if full_path in _PRIVATE_SPA_DOCUMENTS else {})}
+    return HTMLResponse(content=html, headers=headers)
 
 
 def _token_actor_error(error):

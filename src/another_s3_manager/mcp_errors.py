@@ -96,6 +96,12 @@ _MCP_ACCESS_ERRORS = {
             "Change the account password in the web UI before using MCP tokens",
             "invalid_token",
         ),
+        # mcp_oauth.personal_tokens refuses this account's PATs; they are kept, not revoked.
+        access_service.PAT_NOT_ALLOWED: (
+            "PAT_NOT_ALLOWED",
+            access_service.PAT_NOT_ALLOWED_MESSAGE,
+            "invalid_token",
+        ),
     },
 }
 for _code in access_service.CURRENT_ACCOUNT_DENIALS:

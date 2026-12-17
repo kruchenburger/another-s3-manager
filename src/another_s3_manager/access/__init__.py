@@ -34,6 +34,7 @@ from another_s3_manager.access.policies import (
     deletion_disabled,
     effective_allowed_roles,
     effective_read_cap,
+    personal_tokens_policy,
     read_cap_in_range,
 )
 from another_s3_manager.access.principal import (
@@ -43,6 +44,8 @@ from another_s3_manager.access.principal import (
 )
 from another_s3_manager.access.service import (
     PASSWORD_CHANGE_REQUIRED,
+    PAT_NOT_ALLOWED,
+    PAT_NOT_ALLOWED_MESSAGE,
     allowed_roles,
     authenticate_bearer,
     authenticate_local,
@@ -60,6 +63,7 @@ from another_s3_manager.access.service import (
     managed_by_sso,
     oidc_runtime,
     oidc_startup,
+    pat_allowed,
     principal_for,
     record_login_attempt,
     recover_local_account,
@@ -209,3 +213,4 @@ __all__ += [
     "link_sso_pending",
     "unlink_sso",
 ]
+__all__ += ["PAT_NOT_ALLOWED", "PAT_NOT_ALLOWED_MESSAGE", "pat_allowed", "personal_tokens_policy"]

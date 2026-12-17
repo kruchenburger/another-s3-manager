@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Limit who may use personal MCP tokens.** `mcp_oauth.personal_tokens` in
+  `config.json` is `all` (default), `admins` or `off`. A token its owner may
+  not use answers `PAT_NOT_ALLOWED`, and creating one answers 403. Tokens are
+  never revoked by the setting: switching back makes them work again. The
+  admin Settings page keeps the setting and refuses to change it.
+- **`asm db downgrade --to <revision> [--yes]`** downgrades the schema for an
+  older release, with ASM stopped, and prints what it dropped. Going back to
+  1.7.x needs `asm db downgrade --to c131a001` first
+  ([Going back](docs/database.md#going-back)).
+
+### Changed
+
+- **PostgreSQL and MySQL databases upgrade in place.** A server database
+  created by 1.7.x is upgraded on start (or by `asm db migrate` with
+  `ASM_DB_MIGRATE_ON_START=false`) instead of being refused as "created by a
+  newer ASM". The new schema `c180a001` adds one table for MCP apps connected
+  with SSO; `asm db status` counts it and `asm db copy` never copies it.
+
+### Upgrade notes
+
+- Rolling back to 1.7.x: stop ASM, run
+  `asm db downgrade --to c131a001 --yes` with this image, then start 1.7.x.
+  **Rolling back re-enables every personal token**, because 1.7.x ignores
+  `mcp_oauth.personal_tokens`.
+
+### Security
+
+- **Pages refuse to be framed.** Every HTML page ASM serves, including sign-in,
+  sends `Content-Security-Policy: frame-ancestors 'none'` and
+  `X-Frame-Options: DENY`.
+
 ## [1.7.1] - 2026-12-17
 
 ### Security

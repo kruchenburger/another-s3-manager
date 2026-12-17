@@ -68,3 +68,20 @@ def write_denial(token_is_read_only: bool, tool_name: str, config: dict) -> str 
     if tool_name == "delete_file" and not deletion_allowed(config, None):
         return "deletion_disabled"
     return None
+
+
+PERSONAL_TOKEN_POLICIES = ("all", "admins", "off")
+
+
+def personal_tokens_policy(config: dict) -> str:
+    """`mcp_oauth.personal_tokens` (all, admins, off; default all), read even when MCP OAuth is off.
+
+    Raises ValueError for a malformed value, so a bad config.json is the invalid-config path.
+    """
+    section = config.get("mcp_oauth", {})
+    if type(section) is not dict:
+        raise ValueError("mcp_oauth must be an object")
+    policy = section.get("personal_tokens", "all")
+    if policy not in PERSONAL_TOKEN_POLICIES:
+        raise ValueError("mcp_oauth.personal_tokens must be all, admins or off")
+    return policy

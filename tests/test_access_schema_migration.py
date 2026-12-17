@@ -82,7 +82,7 @@ def test_populated_access_round_trip_preserves_children_and_invalidates_old_gene
                 ids.append(ast.literal_eval(node.value))
     assert len(ids) == len(set(ids))
     scripts = ScriptDirectory.from_config(cfg)
-    assert scripts.get_heads() == ["c131a001"]
+    assert scripts.get_heads() == ["c180a001"]
     revisions = [r.revision for r in scripts.walk_revisions()]
     assert len(revisions) == len(set(revisions))
     command.upgrade(cfg, "c131a001")

@@ -37,6 +37,17 @@ def test_storage_types_and_mysql_options():
         "user_identities.subject": 255,
         "user_identities.email_at_link": 320,
         "oidc_login_transactions.state_hash": 64,
+        "oauth_grants.auth_generation": 64,
+        "oauth_grants.amr": 8,
+        "oauth_grants.client_id": 255,
+        "oauth_grants.client_kind": 16,
+        "oauth_grants.client_name": 100,
+        "oauth_grants.redirect_host": 255,
+        "oauth_grants.scope": 32,
+        "oauth_grants.resource": 2048,
+        "oauth_grants.refresh_hash": 64,
+        "oauth_grants.refresh_prev_hash": 64,
+        "oauth_grants.revoked_reason": 32,
     }
     assert isinstance(Ban.reason.type, Text)
     for column in (Ban.banned_at, Ban.banned_until):

@@ -101,6 +101,7 @@ _TOKEN_ERROR_STATUS = {
     "no_fields": 400,
     "read_cap_out_of_range": 400,
     "admin_required": 403,
+    "pat_not_allowed": 403,
     "revoke_forbidden": 403,
     "update_forbidden": 403,
     "user_not_found": 404,

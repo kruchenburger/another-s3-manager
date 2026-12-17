@@ -125,6 +125,7 @@ def load_config(force_reload: bool = False) -> Dict[str, Any]:
             if not isinstance(new_config, dict):
                 raise ValueError("Configuration must be an object")
             access.oidc_settings(new_config)
+            access.personal_tokens_policy(new_config)
             _check_env_role_conflicts(new_config)
             for role in new_config.get("roles", []):
                 name = role.get("name")
@@ -1004,6 +1005,7 @@ def _save_config_internal(config: Dict[str, Any], skip_migration: bool = False, 
         if not authoritative:
             config = _preserve_auth_fields(config, _config_cache)
         access.oidc_settings(config)
+        access.personal_tokens_policy(config)
         config = deepcopy(config)
         # Defensive: an environment role (and its secret) never reaches the file, even
         # through a load -> save round trip. Names only in the log.
@@ -1145,10 +1147,26 @@ def _require_file_managed_email_linking(result, old):
         raise ValueError("Set auth.oidc.email_linking in config.json")
 
 
+def _require_file_managed_mcp_oauth(result, old):
+    """mcp_oauth is set in config.json only: an omission keeps it, a change is refused.
+
+    GET /api/config answers {} for an absent object, so a save that sends {} back
+    for it is no change and leaves the file without the key.
+    """
+    stored = old.get("mcp_oauth", {})
+    if result.get("mcp_oauth", {}) != stored:
+        raise ValueError("Set mcp_oauth in config.json")
+    if "mcp_oauth" in old:
+        result["mcp_oauth"] = deepcopy(stored)
+    else:
+        result.pop("mcp_oauth", None)
+
+
 def merge_and_validate_update(new, old):
     """Validate updates and clean mappings without writing effective defaults."""
     result = _preserve_auth_fields(new, old)
     _require_file_managed_email_linking(result, old)
+    _require_file_managed_mcp_oauth(result, old)
     env_names = env_role_names()
     old_file_roles = [r for r in old.get("roles", []) if r.get("name") not in env_names]
     if "roles" not in result:
