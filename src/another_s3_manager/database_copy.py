@@ -265,6 +265,13 @@ def copy_database(
             counts = _preflight(cursor, cutoff, _TEXT_BYTES.get(url.get_backend_name()))
             opened = True
             status = schema.database_status(url=url)
+            if status.revision not in (None, database.SCHEMA_HEAD):
+                # Before any write: a refused copy must never migrate a database an older
+                # ASM may still need, and a behind schema has no counts to confirm.
+                raise CopyError(
+                    f"The target database is at revision {status.revision}; this ASM version needs "
+                    f"{database.SCHEMA_HEAD}. Run asm db migrate against it first, then run the copy again."
+                )
             previous = dict(status.counts)
             confirmed = {table.name: previous.get(table.name, 0) for table in _TABLES}
             _check_counts(confirmed, replace)

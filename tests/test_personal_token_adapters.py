@@ -1,5 +1,7 @@
 """Thin adapter mappings for the personal-token policy (1.8.0); the rule is tested in tests/access."""
 
+import json
+
 import pytest
 
 from another_s3_manager import access, api_tokens, config
@@ -45,3 +47,12 @@ def test_web_create_answers_403(app_client):
     )
     assert response.status_code == 403
     assert response.json()["detail"] == "Personal MCP tokens are turned off for this account in the server settings."
+
+
+def test_bad_policy_answers_503_with_the_reason(app_client):
+    """docs/mcp.md: a bad value keeps ASM running and answers 503 until config.json is fixed."""
+    current = config.load_config(force_reload=True)
+    config.CONFIG_FILE.write_text(json.dumps({**current, "mcp_oauth": {"personal_tokens": "nobody"}}))
+    response = app_client.post("/api/login", data={"username": "admin", "password": "x"})
+    assert response.status_code == 503, response.text
+    assert "mcp_oauth.personal_tokens must be all, admins or off" in response.json()["detail"]

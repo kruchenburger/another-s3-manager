@@ -150,24 +150,43 @@ def _classify(backend: str, names: set[str], query) -> str | None:
             )
         raise DatabaseStartupError(message)
     revision = rows[0][0]
+    expected = _TABLES
     if revision != database.SCHEMA_HEAD:
         # A known older revision is upgraded by the caller. Server databases start at
         # SERVER_BASELINE: the revisions before it are SQLite-only and never apply there.
-        if revision in _upgradable_revisions(backend):
+        if revision not in _upgradable_revisions(backend):
+            raise DatabaseStartupError(
+                f"The database schema is at revision {revision}, which this ASM version does not know. "
+                "A newer ASM created it: run that version or restore a backup."
+            )
+        expected = _tables_at(revision)
+        if expected is None:
+            # SQLite history before SERVER_BASELINE: Alembic's upgrade is the check.
             return revision
-        raise DatabaseStartupError(
-            f"The database schema is at revision {revision}, which this ASM version does not know. "
-            "A newer ASM created it: run that version or restore a backup."
-        )
-    missing = _TABLES - names
+    missing = expected - names
     if missing:
         raise DatabaseStartupError(
             f"The database is marked as revision {revision} but the table {min(missing)} is missing. "
             "Restore a complete ASM backup."
         )
     if backend == "mysql":
-        _require_innodb(query, _TABLES | {"alembic_version"})
+        _require_innodb(query, expected | {"alembic_version"})
     return revision
+
+
+# Tables each revision from SERVER_BASELINE on adds; a damaged older database is refused
+# with the backup advice before any upgrade touches it.
+_TABLES_ADDED_BY = {"c180a001": frozenset({"oauth_grants"})}
+
+
+def _tables_at(revision: str) -> frozenset[str] | None:
+    """The model tables a database at `revision` must hold, or None below SERVER_BASELINE."""
+    scripts = _scripts()
+    server_range = {s.revision for s in scripts.iterate_revisions("heads", database.SERVER_BASELINE, inclusive=True)}
+    if revision not in server_range:
+        return None
+    later = (s.revision for s in scripts.iterate_revisions("heads", revision))
+    return _TABLES - frozenset().union(*(_TABLES_ADDED_BY.get(r, frozenset()) for r in later))
 
 
 def _scripts() -> ScriptDirectory:
@@ -451,6 +470,9 @@ def ensure_schema(*, lock_timeout: int = 60, explicit: bool = False, url: URL | 
             raise DatabaseStartupError(_schema_diagnostic(connection, error)) from None
 
 
+_NOTHING_TO_DOWNGRADE = "The database is not initialised; there is nothing to downgrade."
+
+
 def downgrade_schema(target: str, *, lock_timeout: int = 60) -> Downgrade | None:
     """Downgrade a stopped ASM's schema to an older published revision.
 
@@ -462,6 +484,9 @@ def downgrade_schema(target: str, *, lock_timeout: int = 60) -> Downgrade | None
         raise DatabaseStartupError(f"Cannot downgrade to {target}: choose one of {', '.join(downgrade_targets())}.")
     try:
         url = database.startup_url(read_only=False)
+        # Connecting would create a missing SQLite file: refuse before that.
+        if url.get_backend_name() == "sqlite" and not (url.database and Path(url.database).is_file()):
+            raise DatabaseStartupError(_NOTHING_TO_DOWNGRADE)
         cfg = _alembic_config()
         connection = database.migration_connection(url=url)
     except DatabaseStartupError:
@@ -492,7 +517,7 @@ def downgrade_schema(target: str, *, lock_timeout: int = 60) -> Downgrade | None
 def _downgrade(connection: Connection, cfg: Config, target: str) -> Downgrade | None:
     previous = schema_state(connection)
     if previous is None:
-        raise DatabaseStartupError("The database is not initialised; there is nothing to downgrade.")
+        raise DatabaseStartupError(_NOTHING_TO_DOWNGRADE)
     if previous == target:
         return None
     if target not in {script.revision for script in _scripts().iterate_revisions(previous, "base")}:

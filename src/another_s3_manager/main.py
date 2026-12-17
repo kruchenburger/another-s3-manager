@@ -972,6 +972,22 @@ async def _config_invalid_guard(request: Request, call_next):
         return await config_invalid_handler(request, exc)
 
 
+# The one home of anti-framing (S11): every text/html response, whatever produced
+# it (SPA, OIDC callback page, /docs, /redoc, error pages), refuses to be framed.
+# Registered after _config_invalid_guard, so it is outside it and sees its answers too.
+@app.middleware("http")
+async def _anti_framing(request: Request, call_next):
+    response = await call_next(request)
+    if response.headers.get("content-type", "").startswith("text/html"):
+        policy = response.headers.get("content-security-policy")
+        if policy is None:
+            response.headers["Content-Security-Policy"] = "frame-ancestors 'none'"
+        elif "frame-ancestors" not in policy:
+            response.headers["Content-Security-Policy"] = f"{policy}; frame-ancestors 'none'"
+        response.headers.setdefault("X-Frame-Options", "DENY")
+    return response
+
+
 def _check_metrics_auth(request: Request) -> None:
     """Enforce optional basic auth on /metrics. Open when METRICS_PASSWORD is unset."""
     expected = os.getenv("METRICS_PASSWORD")
@@ -1075,9 +1091,7 @@ def _enforce_password_policy(password: str) -> None:
 
 
 _OIDC_HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
-# Every HTML document ASM serves refuses framing (clickjacking on sign-in and consent).
-_ANTI_FRAMING_HEADERS = {"Content-Security-Policy": "frame-ancestors 'none'", "X-Frame-Options": "DENY"}
-# SPA documents that also carry no-store and no-referrer.
+# SPA documents that carry no-store and no-referrer (anti-framing is _anti_framing's, for all HTML).
 _PRIVATE_SPA_DOCUMENTS = frozenset({"login", "oauth/consent", "oauth/error"})
 
 
@@ -1116,11 +1130,8 @@ async def oidc_callback(request: Request):
             + '"><a href="'
             + target
             + '">Continue</a>',
-            headers={
-                **_OIDC_HEADERS,
-                "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
-                "X-Frame-Options": "DENY",
-            },
+            # _anti_framing adds frame-ancestors and X-Frame-Options.
+            headers={**_OIDC_HEADERS, "Content-Security-Policy": "default-src 'none'"},
         )
         set_session_cookie(response, result.session, result.lifetime_minutes * 60)
     else:
@@ -3080,12 +3091,7 @@ async def serve_spa(full_path: str):
                 content_type, _ = mimetypes.guess_type(str(candidate))
                 if not content_type:
                     content_type = "application/octet-stream"
-                html_file = content_type == "text/html"
-                return Response(
-                    content=candidate.read_bytes(),
-                    media_type=content_type,
-                    headers=_ANTI_FRAMING_HEADERS if html_file else None,
-                )
+                return Response(content=candidate.read_bytes(), media_type=content_type)
         except (OSError, ValueError):
             pass  # fall through to index.html
 
@@ -3093,8 +3099,7 @@ async def serve_spa(full_path: str):
         raise HTTPException(status_code=404, detail="React SPA not built yet")
     with open(index_file, "r", encoding="utf-8") as f:
         html = web_base.inject_base(f.read(), config_module.base_path())
-    headers = {**_ANTI_FRAMING_HEADERS, **(_OIDC_HEADERS if full_path in _PRIVATE_SPA_DOCUMENTS else {})}
-    return HTMLResponse(content=html, headers=headers)
+    return HTMLResponse(content=html, headers=_OIDC_HEADERS if full_path in _PRIVATE_SPA_DOCUMENTS else None)
 
 
 def _token_actor_error(error):

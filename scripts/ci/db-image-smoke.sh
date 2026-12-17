@@ -199,6 +199,14 @@ mcp_tool() { # mcp_tool <token> <id> <tool name> <arguments json>
 
 echo "== setup ($ENGINE, $IMAGE)"
 
+# The schema head of the image under test, not of this checkout: the same script
+# smokes older published images and the release candidate.
+IMAGE_HEAD="$(docker run --rm --entrypoint python "$IMAGE" -c \
+  'from another_s3_manager.database import SCHEMA_HEAD; print(SCHEMA_HEAD)' 2>/dev/null)" ||
+  die "cannot read the schema head from $IMAGE"
+grep -Eq '^[0-9a-f]{12}$|^c[0-9]{3}a[0-9]{3}$' <<<"$IMAGE_HEAD" || die "unexpected schema head from $IMAGE: '$IMAGE_HEAD'"
+note "image schema head: $IMAGE_HEAD"
+
 # .env from .env.example (docker-compose.yml reads it via env_file).
 JWT="$(openssl rand -hex 32)"
 ADMIN_PW="Adm-$(openssl rand -hex 12)-X1"
@@ -298,7 +306,7 @@ check "running app uses the published image" "$IMAGE" \
   "$(docker inspect -f '{{.Config.Image}}' "$(A ps -q app)")"
 STATUS="$(A exec -T app asm db status 2>&1 || true)"
 contains "SQLite: asm db status shows sqlite" "database:  sqlite" "$STATUS"
-contains "SQLite: schema is current" "c131a001 (up to date)" "$STATUS"
+contains "SQLite: schema is current" "$IMAGE_HEAD (up to date)" "$STATUS"
 
 check "admin login (SQLite)" 200 "$(login "$BASE" "$ADMIN_JAR" admin "$ADMIN_PW")"
 ADMIN_CSRF="$(csrf "$BASE" "$ADMIN_JAR")"
@@ -395,7 +403,7 @@ check "\$C exec app asm db status exits 0" 0 "$STATUS_RC"
 DIALECT="$ENGINE"
 if [ "$ENGINE" = postgres ]; then DIALECT=postgresql; fi
 contains "asm db status shows $DIALECT" "database:  $DIALECT" "$STATUS"
-contains "asm db status: schema is current" "c131a001 (up to date)" "$STATUS"
+contains "asm db status: schema is current" "$IMAGE_HEAD (up to date)" "$STATUS"
 contains "asm db status counts the token" "api_tokens 1" "$STATUS"
 check "user smoke is a row in the $ENGINE database" smoke \
   "$(db_query C "SELECT username FROM users WHERE username = 'smoke'" | tr -d '[:space:]')"
@@ -497,7 +505,7 @@ set -e
 indent "$STATUS"
 check "fresh: asm db status exits 0" 0 "$STATUS_RC"
 contains "fresh: asm db status shows $DIALECT" "database:  $DIALECT" "$STATUS"
-contains "fresh: schema is current" "c131a001 (up to date)" "$STATUS"
+contains "fresh: schema is current" "$IMAGE_HEAD (up to date)" "$STATUS"
 contains "fresh: exactly one user (admin)" "users 1" "$STATUS"
 check "fresh: admin is a row in the $ENGINE database" admin \
   "$(db_query F "SELECT username FROM users WHERE username = 'admin'" | tr -d '[:space:]')"

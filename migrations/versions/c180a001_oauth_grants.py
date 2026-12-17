@@ -12,6 +12,11 @@ It uses the models' bounded types so the server catalog check matches.
 Downgrade drops oauth_grants and nothing else. It is irreversible for the
 grants: every connected MCP app is lost and its user connects it again.
 Personal MCP tokens, accounts and every other table are untouched.
+
+MySQL commits every DDL statement on its own, so a failed upgrade can leave the
+table (with some of its indexes) while the stamp is still c131a001. Nothing used
+that table yet, so the upgrade drops such a leftover and starts again: running
+`asm db migrate` again is safe. PostgreSQL and SQLite roll the whole step back.
 """
 
 import sqlalchemy as sa
@@ -43,6 +48,10 @@ def _bounded_waits():
 
 def upgrade():
     _bounded_waits()
+    bind = op.get_bind()
+    if bind.dialect.name == "mysql" and sa.inspect(bind).has_table("oauth_grants"):
+        # Leftover of an interrupted MySQL upgrade (see the module docstring); never holds data.
+        op.drop_table("oauth_grants")
     op.create_table(
         "oauth_grants",
         sa.Column("id", sa.Integer(), primary_key=True, autoincrement=True),

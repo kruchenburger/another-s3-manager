@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 
 import pytest
 from sqlalchemy import Engine, event, select, text
+from sqlalchemy import inspect as sqlalchemy_inspect
 from sqlalchemy.orm import Session
 
 from another_s3_manager import access, api_tokens, cli, config, database, database_copy, schema, users
@@ -666,3 +667,35 @@ def test_write_diagnostic(disposable_database, source, capsys, caplog):
     assert "MARK_" not in error + caplog.text
     assert "Traceback" not in error
     assert not any(snapshot(disposable_database).values())
+
+
+def _behind_message():
+    return (
+        "The target database is at revision c131a001; this ASM version needs c180a001. "
+        "Run asm db migrate against it first, then run the copy again."
+    )
+
+
+@pytest.mark.sqlite_only
+def test_behind_target_is_refused_before_any_write(source, mocker, capsys):
+    mocker.patch.object(schema, "database_status", return_value=schema.DatabaseStatus("unused", "c131a001"))
+    ensure = mocker.patch.object(schema, "ensure_schema")
+    seed(source, 1)
+    assert run(capsys, "--from", str(source), "--to", TARGET, "--yes", code=1) == _behind_message()
+    ensure.assert_not_called()
+
+
+def test_behind_server_target_stays_at_its_revision(disposable_database, source, capsys):
+    """A 1.7.x target with data: refused with and without --replace, never migrated."""
+    seed(source, 1)
+    with disposable_database.begin() as conn:
+        Base.metadata.create_all(conn, tables=[t for t in Base.metadata.sorted_tables if t.name != "oauth_grants"])
+        conn.exec_driver_sql("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL PRIMARY KEY)")
+        conn.exec_driver_sql("INSERT INTO alembic_version VALUES ('c131a001')")
+        conn.execute(User.__table__.insert().values(username="kept", password_hash="hash", is_admin=False))
+    for extra in ((), ("--replace",)):
+        assert run(capsys, "--from", str(source), "--yes", *extra, code=1) == _behind_message()
+    with disposable_database.connect() as conn:
+        assert conn.execute(text("SELECT version_num FROM alembic_version")).all() == [("c131a001",)]
+        assert "oauth_grants" not in sqlalchemy_inspect(conn).get_table_names()
+        assert conn.execute(text("SELECT username FROM users")).scalars().all() == ["kept"]

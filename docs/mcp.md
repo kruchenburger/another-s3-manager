@@ -51,8 +51,9 @@ personal MCP tokens:
   you switch, so check the admin token list first.
 - An admin's own token keeps working under `admins`, also without SSO.
 - The setting lives in `config.json` only. The admin Settings page keeps it
-  and refuses to change it. Any other value stops the instance with an
-  invalid-config error until fixed.
+  and refuses to change it. With any other value ASM keeps running, but every
+  request that reads the configuration answers 503 with the reason until the
+  file is fixed.
 - Rolling back to 1.7.x re-enables every token ([Going back](database.md#going-back)).
 
 ## If the agent needs writes

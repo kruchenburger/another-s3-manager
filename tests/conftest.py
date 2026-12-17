@@ -73,6 +73,8 @@ DB_ENGINE_REQUIRED = {
     "tests/test_cli_db_copy.py::test_copy_leaves_data_directory[delete]",
     "tests/test_cli_db.py::test_database_commands",
     "tests/test_cli_db_copy.py::test_oauth_grants_are_not_copied",
+    "tests/test_cli_db_copy.py::test_behind_server_target_stays_at_its_revision",
+    "tests/test_schema_upgrade.py::test_damaged_previous_release_gets_the_backup_advice",
     "tests/test_schema_upgrade.py::test_upgrade_from_previous_release",
     "tests/test_schema_upgrade.py::test_explicit_migrate_upgrades_previous_release",
     "tests/test_schema_upgrade.py::test_downgrade_round_trip",

@@ -30,3 +30,19 @@ def test_assets_are_unchanged(app_client, spa_dir):
     assert response.status_code == 200
     assert "x-frame-options" not in response.headers
     assert "content-security-policy" not in response.headers
+
+
+@pytest.mark.parametrize("path", ["/docs", "/redoc", "/docs/oauth2-redirect"])
+def test_framework_html_refuses_framing(app_client, path):
+    response = app_client.get(path)
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/html")
+    assert response.headers["content-security-policy"] == "frame-ancestors 'none'"
+    assert response.headers["x-frame-options"] == "DENY"
+
+
+def test_html_asset_refuses_framing(app_client, spa_dir):
+    (spa_dir / "extra.html").write_text("<html>x</html>", encoding="utf-8")
+    response = app_client.get("/extra.html")
+    assert response.headers["content-security-policy"] == "frame-ancestors 'none'"
+    assert response.headers["x-frame-options"] == "DENY"

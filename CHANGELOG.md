@@ -26,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ASM_DB_MIGRATE_ON_START=false`) instead of being refused as "created by a
   newer ASM". The new schema `c180a001` adds one table for MCP apps connected
   with SSO; `asm db status` counts it and `asm db copy` never copies it.
+- **`asm db copy` refuses a target behind this release** before writing
+  anything: run `asm db migrate` against it first.
 
 ### Upgrade notes
 

@@ -265,7 +265,18 @@ Downgrading to `c131a001` drops `oauth_grants` and nothing else: every
 connected MCP app is lost and its user connects it again. Accounts, personal
 MCP tokens, grants and SSO identities stay. A database already at the target
 prints `Schema is already at <revision>.` and exits 0. Without a TTY and
-without `--yes`, the command exits with code 2.
+without `--yes`, the command exits with code 2. A missing SQLite file is not
+created: the command prints `The database is not initialised; there is nothing
+to downgrade.` and exits 1.
+
+MySQL commits each DDL statement on its own, so an interrupted migration can
+stop halfway. An interrupted upgrade to `c180a001` is safe to run again:
+`asm db migrate` drops the unused, half-created `oauth_grants` and starts over.
+If a downgrade to `c131a001` stops after dropping `oauth_grants` but before
+updating the stamp, ASM reports that `oauth_grants` is missing at `c180a001`.
+The table was the only change, so finish the downgrade by hand with
+`UPDATE alembic_version SET version_num = 'c131a001';`, or restore your backup.
+PostgreSQL and SQLite roll an interrupted step back completely.
 
 Server connections retry for up to 30 seconds. The migration lock has a
 60-second timeout. ASM refuses partial schemas, unknown revisions and missing

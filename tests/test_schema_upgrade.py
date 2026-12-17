@@ -149,3 +149,28 @@ def test_downgrade_prompt(empty_database, monkeypatch, capsys):
     capsys.readouterr()
     assert cli.main(["db", "downgrade", "--to", PREVIOUS]) == 0
     assert f"Schema downgraded from {HEAD} to {PREVIOUS}." in capsys.readouterr().out
+
+
+def test_damaged_previous_release_gets_the_backup_advice(empty_database, monkeypatch):
+    """A 1.7.x stamp without one of its own tables is damage, not a database to upgrade."""
+    engine = empty_database
+    previous_release_schema(engine)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("DROP TABLE bans")
+    with pytest.raises(schema.DatabaseStartupError) as error:
+        schema.ensure_schema(explicit=True)
+    assert str(error.value) == (
+        f"The database is marked as revision {PREVIOUS} but the table bans is missing. Restore a complete ASM backup."
+    )
+    assert "oauth_grants" not in inspect(engine).get_table_names()
+
+
+@pytest.mark.sqlite_only
+def test_downgrade_does_not_create_a_missing_file(monkeypatch, tmp_path, capsys):
+    database.reset_engine_for_tests()
+    path = tmp_path / "missing.db"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{path}")
+    assert run(capsys, "downgrade", "--to", PREVIOUS, "--yes", code=1) == (
+        "The database is not initialised; there is nothing to downgrade."
+    )
+    assert not path.exists()
