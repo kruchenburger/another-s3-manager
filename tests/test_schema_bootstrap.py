@@ -33,6 +33,7 @@ def test_create_and_restart(disposable_database, mocker, caplog):
             "bans",
             "user_identities",
             "oidc_login_transactions",
+            "oauth_grants",
             "alembic_version",
         }
         for table, field in (("users", "username"), ("api_tokens", "token_hash")):
