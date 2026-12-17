@@ -546,44 +546,51 @@ jobs:
           docker stop asm-rollback >/dev/null
           docker rm asm-rollback >/dev/null
 
-          # The base must refuse the untransformed config (admit, email_linking):
-          # it either stops at startup or answers config reads with 503. Either
-          # way only the config reason counts, not an unrelated crash or 503.
-          reason='Unsupported authentication setting|Invalid mapping rule'
-          run_image "$image"
-          refused=
-          for _ in $(seq 1 30); do
-            if [ "$(docker inspect -f '{{.State.Running}}' asm-rollback)" != true ]; then
-              logs=$(docker logs asm-rollback 2>&1 || true)
-              if grep -Eq "$reason" <<< "$logs"; then
-                refused=exited
+          # Bases older than 1.7.0 refuse 1.7 config keys (admit, email_linking):
+          # prove the refusal, then apply the documented downgrade transform.
+          # 1.7.0 and later accept the config unchanged.
+          if [ "$(printf '%s\n' "${release#v}" 1.7.0 | sort -V | head -n1)" != 1.7.0 ]; then
+            # The base must refuse the untransformed config (admit, email_linking):
+            # it either stops at startup or answers config reads with 503. Either
+            # way only the config reason counts, not an unrelated crash or 503.
+            reason='Unsupported authentication setting|Invalid mapping rule'
+            run_image "$image"
+            refused=
+            for _ in $(seq 1 30); do
+              if [ "$(docker inspect -f '{{.State.Running}}' asm-rollback)" != true ]; then
+                logs=$(docker logs asm-rollback 2>&1 || true)
+                if grep -Eq "$reason" <<< "$logs"; then
+                  refused=exited
+                fi
+                break
               fi
-              break
-            fi
-            if curl -fs --max-time 2 "$base/health" >/dev/null 2>&1; then
-              code=$(curl -s -o "$lists/refusal" -w '%{http_code}' --max-time 5 --data-urlencode username=admin \
-                --data-urlencode "password=$ADMIN_PASSWORD" "$base/api/login" || true)
-              if [ "$code" = 503 ] && grep -Eq "$reason" "$lists/refusal"; then
-                refused=503
-              else
-                echo "::error::$image answered $code without the config refusal reason"
-                head -c 500 "$lists/refusal" || true
+              if curl -fs --max-time 2 "$base/health" >/dev/null 2>&1; then
+                code=$(curl -s -o "$lists/refusal" -w '%{http_code}' --max-time 5 --data-urlencode username=admin \
+                  --data-urlencode "password=$ADMIN_PASSWORD" "$base/api/login" || true)
+                if [ "$code" = 503 ] && grep -Eq "$reason" "$lists/refusal"; then
+                  refused=503
+                else
+                  echo "::error::$image answered $code without the config refusal reason"
+                  head -c 500 "$lists/refusal" || true
+                fi
+                break
               fi
-              break
+              sleep 1
+            done
+            if [ -z "$refused" ]; then
+              echo "::error::$image did not refuse a config with admit and email_linking"
+              docker logs asm-rollback 2>&1 | tail -n 40
+              exit 1
             fi
-            sleep 1
-          done
-          if [ -z "$refused" ]; then
-            echo "::error::$image did not refuse a config with admit and email_linking"
-            docker logs asm-rollback 2>&1 | tail -n 40
-            exit 1
-          fi
-          echo "$image refused the untransformed config ($refused)"
-          docker rm -f asm-rollback >/dev/null
+            echo "$image refused the untransformed config ($refused)"
+            docker rm -f asm-rollback >/dev/null
 
-          # The documented downgrade transform (docs/sso.md, "Rolling back to 1.6").
-          docker run --rm -i -v "$volume:/app/data" --entrypoint python asm:pr-check \
-            - /app/data/config.json < scripts/ci/rollback_config_transform.py
+            # The documented downgrade transform (docs/sso.md, "Rolling back to 1.6").
+            docker run --rm -i -v "$volume:/app/data" --entrypoint python asm:pr-check \
+              - /app/data/config.json < scripts/ci/rollback_config_transform.py
+          else
+            echo "$image accepts the 1.7 config unchanged; no downgrade transform"
+          fi
 
           start_image "$image"
           login admin "$ADMIN_PASSWORD" >/dev/null
