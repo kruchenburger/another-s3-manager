@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.1] - 2026-12-17
+
 ### Security
 
 - **MCP calls are authorized per request.** Every MCP request is now checked
@@ -18,6 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   no session map to grow), ignores a session id a client still sends, and
   answers `405` to session `DELETE`. MCP clients keep working without
   changes. The MCP SDK no longer logs session ids at INFO.
+
+### Changed
+
+- The CI rollback check applies the 1.6 config refusal and downgrade transform
+  only when the previous release is older than 1.7.0.
 
 ## [1.7.0] - 2026-12-16
 
@@ -1325,7 +1332,8 @@ in _s3_clients_cache` before indexing into it — two separate,
 - CSRF protection
 - Login attempt rate limiting
 
-[Unreleased]: https://github.com/kruchenburger/another-s3-manager/compare/v1.7.0...HEAD
+[Unreleased]: https://github.com/kruchenburger/another-s3-manager/compare/v1.7.1...HEAD
+[1.7.1]: https://github.com/kruchenburger/another-s3-manager/compare/v1.7.0...v1.7.1
 [1.7.0]: https://github.com/kruchenburger/another-s3-manager/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/kruchenburger/another-s3-manager/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/kruchenburger/another-s3-manager/compare/v1.4.2...v1.5.0
