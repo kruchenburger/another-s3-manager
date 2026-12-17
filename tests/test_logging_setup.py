@@ -180,6 +180,18 @@ def test_noisy_libs_stay_at_warning_with_debug_log_level(monkeypatch):
         assert logging.getLogger(name).getEffectiveLevel() == logging.WARNING
 
 
+@pytest.mark.parametrize("level", ["info", "debug"])
+def test_mcp_session_manager_never_logs_session_ids(monkeypatch, caplog, level):
+    """The SDK logs each new MCP session id at INFO; a session id must not reach the logs (1.7.1)."""
+    monkeypatch.setenv("LOG_LEVEL", level)
+    configure_logging()
+    sdk_logger = logging.getLogger("mcp.server.streamable_http_manager")
+    assert sdk_logger.getEffectiveLevel() == logging.WARNING
+    with caplog.at_level(logging.DEBUG):  # lowers only the root logger, not the SDK pin
+        sdk_logger.info("Created new transport with session ID: %s", "deadbeefcafe")
+    assert "deadbeefcafe" not in caplog.text
+
+
 def test_default_log_level_is_info_when_env_unset(monkeypatch):
     monkeypatch.delenv("LOG_LEVEL", raising=False)
     monkeypatch.delenv("LOG_FORMAT", raising=False)

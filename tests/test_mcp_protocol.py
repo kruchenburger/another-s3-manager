@@ -240,7 +240,7 @@ def _parse_sse_json(text: str) -> dict:
     raise AssertionError(f"no SSE 'data:' line found in response body: {text!r}")
 
 
-def _build_protocol_test_app():
+def _build_protocol_test_app(stateless: bool | None = None):
     """Build a fresh, never-run Streamable HTTP ASGI app wrapping the SAME
     real _mcp_server (real tool registrations, real `instructions`) that the
     production mcp_asgi_app wraps — see the module comment above for why
@@ -250,6 +250,9 @@ def _build_protocol_test_app():
     multiple tests can each get one independent, never-run manager bound to
     the same underlying tool registry (the "run() only once per instance"
     constraint is per-manager, not per-_mcp_server).
+
+    ``stateless`` defaults to the production setting; pass False to drive the
+    SDK's stateful session mode (per-request auth must hold there too).
     """
     import contextlib
 
@@ -263,7 +266,7 @@ def _build_protocol_test_app():
     session_manager = StreamableHTTPSessionManager(
         app=mcp._mcp_server,
         json_response=mcp.settings.json_response,
-        stateless=mcp.settings.stateless_http,
+        stateless=mcp.settings.stateless_http if stateless is None else stateless,
         security_settings=mcp.settings.transport_security,
     )
 
@@ -307,22 +310,23 @@ def test_mcp_protocol_round_trip_initialize_and_tools_list():
             },
         )
         assert init_resp.status_code == 200
-        session_id = init_resp.headers["mcp-session-id"]
+        # Stateless transport (production setting): no session is created or announced.
+        assert "mcp-session-id" not in init_resp.headers
         instructions = _parse_sse_json(init_resp.text)["result"]["instructions"]
         assert "bucket_summary" in instructions
         assert "next_continuation_token" in instructions
 
-        # Required handshake step before the session accepts further calls.
+        # Real clients still send the handshake notification; it is accepted.
         notif_resp = client.post(
             "/",
-            headers={**headers, "mcp-session-id": session_id},
+            headers=headers,
             json={"jsonrpc": "2.0", "method": "notifications/initialized"},
         )
         assert notif_resp.status_code == 202
 
         list_resp = client.post(
             "/",
-            headers={**headers, "mcp-session-id": session_id},
+            headers=headers,
             json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
         )
         assert list_resp.status_code == 200
@@ -368,19 +372,9 @@ def test_mcp_protocol_tools_call_surfaces_role_not_allowed_in_text_content(alice
 
     mcp_asgi_app = _build_protocol_test_app()
 
-    # FastMCP's Streamable HTTP session runs its message-processing loop in a
-    # single task spawned while handling the FIRST (`initialize`) POST — see
-    # StreamableHTTPSessionManager._handle_stateful_request: the task group
-    # is started (capturing a snapshot of the request-scoped contextvars,
-    # including _current_request) BEFORE that request returns, and every
-    # later message for this session (notifications/initialized, tools/call)
-    # is processed inside that SAME long-lived task, not the task that
-    # handles each individual POST. So _get_current_request() inside a tool
-    # body resolves to whatever request was current when the session task
-    # was spawned — the `initialize` call — not the request each subsequent
-    # POST is made with. A real client sends the same Authorization header
-    # on every request for a session; this test mirrors that by sending it
-    # from the start rather than only on the tools/call POST.
+    # Every MCP message is authorized with the request that carried it (see
+    # test_mcp_auth_per_request.py); a real client sends the same
+    # Authorization header on every request, which this test mirrors.
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json, text/event-stream",
@@ -402,19 +396,17 @@ def test_mcp_protocol_tools_call_surfaces_role_not_allowed_in_text_content(alice
             },
         )
         assert init_resp.status_code == 200
-        session_id = init_resp.headers["mcp-session-id"]
 
-        # Required handshake step before the session accepts further calls.
         notif_resp = client.post(
             "/",
-            headers={**headers, "mcp-session-id": session_id},
+            headers=headers,
             json={"jsonrpc": "2.0", "method": "notifications/initialized"},
         )
         assert notif_resp.status_code == 202
 
         call_resp = client.post(
             "/",
-            headers={**headers, "mcp-session-id": session_id},
+            headers=headers,
             json={
                 "jsonrpc": "2.0",
                 "id": 3,

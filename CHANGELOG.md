@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **MCP calls are authorized per request.** Every MCP request is now checked
+  against the Bearer token it carries. Before, tool calls were authorized with
+  the token of the request that opened the MCP session, so anyone who learned a
+  session id could call tools as that session's owner without a token, and a
+  session opened without a token refused later calls that carried a valid one.
+  The `/mcp` endpoint is now stateless: it creates no sessions (so there is
+  no session map to grow), ignores a session id a client still sends, and
+  answers `405` to session `DELETE`. MCP clients keep working without
+  changes. The MCP SDK no longer logs session ids at INFO.
+
 ## [1.7.0] - 2026-12-16
 
 ### Added
