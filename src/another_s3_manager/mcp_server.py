@@ -15,6 +15,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.lowlevel.server import request_ctx as _mcp_message_ctx
 from mcp.types import ToolAnnotations
 from pydantic import Field
 from starlette.concurrency import run_in_threadpool
@@ -53,16 +54,24 @@ logger = logging.getLogger(__name__)
 # HTTP request context propagation
 # ---------------------------------------------------------------------------
 
-# Starlette Request captured from the ASGI scope, used by tool bodies to read
-# the Authorization header. Set per-request by _RequestCaptureMiddleware.
+# Every MCP message is authorized with the credentials of the HTTP request that
+# carried it. The SDK attaches that request to each message and exposes it through
+# its per-message request context (mcp.server.lowlevel.server.request_ctx), which is
+# the authoritative source. A ContextVar set by ASGI middleware is NOT safe on its
+# own in stateful mode: the session task is spawned inside the first (initialize)
+# request and inherits a copy of that request's contextvars, so every later message
+# of the session would see the initialize request's headers.
+
+# Fallback for code that runs outside MCP message dispatch (tool bodies called
+# directly). Set per-request by _RequestCaptureMiddleware.
 _current_request: ContextVar[Request | None] = ContextVar("mcp_request", default=None)
 
 
 class _RequestCaptureMiddleware:
     """ASGI middleware that captures the Starlette Request into a ContextVar.
 
-    This lets MCP tool bodies access HTTP headers (e.g. the Bearer token)
-    even though FastMCP does not expose the HTTP request through its Context.
+    Only a fallback for calls outside MCP message dispatch; inside dispatch the
+    per-message request from the SDK wins (see _get_current_request).
     """
 
     def __init__(self, app: Any) -> None:
@@ -81,11 +90,18 @@ class _RequestCaptureMiddleware:
 
 
 def _get_current_request() -> Request:
-    """Return the current HTTP request from the contextvar.
+    """Return the HTTP request that carried the MCP message being handled.
 
-    Raises McpError if called outside an HTTP request context.
+    Inside MCP message dispatch this is the SDK's per-message request and nothing
+    else: a message without one is refused rather than falling back to a request
+    captured earlier. Raises McpError when no request is available.
     """
-    req = _current_request.get()
+    try:
+        message_ctx = _mcp_message_ctx.get()
+    except LookupError:
+        req = _current_request.get()
+    else:
+        req = message_ctx.request
     if req is None:
         raise McpError("INTERNAL_ERROR", "No HTTP request context available")
     return req
@@ -496,7 +512,18 @@ tools instead. Do not attempt REST calls with the MCP token.
 # streamable_http_path="/" so that mounting on FastAPI as app.mount("/mcp", …)
 # produces the canonical /mcp endpoint instead of the awkward /mcp/mcp.
 # (FastMCP's default streamable_http_path is "/mcp", which double-prefixes.)
-mcp = FastMCP("another-s3-manager", instructions=MCP_SERVER_INSTRUCTIONS, streamable_http_path="/")
+#
+# stateless_http=True: no tool keeps per-session state (no progress, sampling,
+# elicitation, subscriptions or server-to-client requests), so every POST gets a
+# fresh transport and there is no session map to grow without bound or to hijack
+# with a known Mcp-Session-Id. A client still sending an old session id is served
+# by its bearer alone; DELETE answers 405 and a GET stream stays idle.
+mcp = FastMCP(
+    "another-s3-manager",
+    instructions=MCP_SERVER_INSTRUCTIONS,
+    streamable_http_path="/",
+    stateless_http=True,
+)
 
 
 def _observe_response_size(tool: str, token: Any, payload: dict) -> dict:
@@ -1447,8 +1474,8 @@ async def presigned_url(
 
 # ---------------------------------------------------------------------------
 # Module-level ASGI app — mounted on FastAPI at /mcp.
-# Wrapping with _RequestCaptureMiddleware lets tool bodies pull the HTTP
-# request out of contextvars to read the Authorization header.
+# _RequestCaptureMiddleware only feeds the fallback in _get_current_request;
+# tools authorize with the per-message request the SDK attaches.
 # ---------------------------------------------------------------------------
 mcp_asgi_app = _RequestCaptureMiddleware(mcp.streamable_http_app())
 

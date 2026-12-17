@@ -18,7 +18,9 @@ from another_s3_manager.web_base import internal_path
 
 _VALID_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 
-_QUIET_LOGGERS = ("boto3", "botocore", "urllib3", "s3transfer")
+# mcp.server.streamable_http_manager logs every new MCP session id at INFO; a session id
+# must never reach the logs, so the SDK's session manager is pinned to WARNING too.
+_QUIET_LOGGERS = ("boto3", "botocore", "urllib3", "s3transfer", "mcp.server.streamable_http_manager")
 
 # Name tag for the handler this function installs on the root logger. Removing by name
 # (rather than blindly clearing every handler, which is what logging.config.dictConfig/
