@@ -452,6 +452,31 @@ def test_connected_apps_show_paused_when_oauth_is_off_and_can_still_disconnect(m
     assert _refused(body["access_token"]) == "oauth_invalid_token"
 
 
+def test_connected_apps_off_show_the_real_state_of_dead_connections(monkeypatch):
+    _configure(monkeypatch, grant_days=7)
+    actor = _actor()
+    _connected(actor)
+    _configure(monkeypatch, enabled=False, grant_days=7)
+    monkeypatch.setattr(flow, "_now", lambda: datetime.now(UTC) + timedelta(days=8))
+    assert _listed(actor) == ("expired", None)
+    monkeypatch.setattr(flow, "_now", lambda: datetime.now(UTC))
+    _change_user(actor["id"], session_epoch=99)
+    assert _listed(actor) == ("ended", "session_epoch")
+    assert _grant_row()[0] is None
+
+
+def test_connected_apps_paused_by_mcp_off_say_so(monkeypatch):
+    from another_s3_manager.constants import CONFIG_FILE
+
+    _configure(monkeypatch)
+    actor = _actor()
+    _connected(actor)
+    stored = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+    CONFIG_FILE.write_text(json.dumps({**stored, "mcp_enabled": False}), encoding="utf-8")
+    config.load_config(force_reload=True)
+    assert _listed(actor) == ("paused", "mcp_disabled")
+
+
 def test_connected_apps_check_a_legacy_account_without_a_generation(oauth_on):
     actor = _actor()
     _connected(actor)
@@ -459,6 +484,8 @@ def test_connected_apps_check_a_legacy_account_without_a_generation(oauth_on):
     # The next use would materialize a new generation that cannot match the grant.
     assert _listed(actor) == ("ended", "account")
     assert _grant_row()[0] is None  # listing never revokes or materializes
+    with session_scope() as session:
+        assert session.get(User, actor["id"]).auth_generation is None
 
 
 def test_connected_apps_show_a_password_grant_ended_by_local_login(oauth_on):

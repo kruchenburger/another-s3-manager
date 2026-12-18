@@ -6,7 +6,7 @@ writer transaction (config lock before database writer lock).
 """
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import and_, delete, func, or_, select, update
@@ -473,12 +473,23 @@ def client_of(grant_id: int) -> str | None:
         return session.scalar(select(OAuthGrant.client_id).where(OAuthGrant.id == grant_id))
 
 
+def _as_if_available(grant: GrantFacts, settings: OAuthSettings, config: dict) -> tuple[OAuthSettings, dict]:
+    """Settings and config with OAuth and MCP turned on and the grant's own resource."""
+    public_url = grant.resource.removesuffix("/mcp")
+    return replace(settings, enabled=True, public_url=public_url), {**config, "mcp_enabled": True}
+
+
+def _paused_reason(config: dict) -> str:
+    return "mcp_disabled" if not config.get("mcp_enabled", True) else "oauth_disabled"
+
+
 def list_for_user(user_id: int, settings: OAuthSettings, config: dict, now: datetime) -> list[dict]:
     """The user's connected apps, newest use first (C14); revoked and expired rows included.
 
     `status` and `expires_at` are the effective state (spec 3.8, 6.4), from the same check
     every use runs, without revoking anything: `active`, `paused` (OAuth or MCP is turned
-    off; the grant is kept and works again if it is turned back on before it expires),
+    off, `ended_reason` says which; the grant passes every other condition, so it works
+    again if it is turned back on before it expires),
     `expired` (its time ran out, including a lowered `grant_days`) or `ended` with
     `ended_reason` (a stored revocation, or a condition the next use would refuse, such as
     a bumped session epoch or a policy). Paused and active rows can be disconnected.
@@ -496,11 +507,16 @@ def list_for_user(user_id: int, settings: OAuthSettings, config: dict, now: date
                 # materializes a fresh random generation, which can never match the one this
                 # grant was bound to, so the use refuses it with `account` (after the same
                 # earlier conditions). Reading must not write, so no materialization here.
-                refusal = check(grant, user if usable else None, settings, config, now)
+                snapshot = user if usable else None
+                refusal = check(grant, snapshot, settings, config, now)
+                paused = refusal == "oauth_disabled"
+                if paused:
+                    # Paused only if it would work again once OAuth and MCP are back on:
+                    # run the same check with the availability gate (and the resource,
+                    # which is unknown while off) lifted, and report its real outcome.
+                    refusal = check(grant, snapshot, *_as_if_available(grant, settings, config), now)
                 if refusal is None:
-                    status, reason = "active", None
-                elif refusal == "oauth_disabled":
-                    status, reason = "paused", refusal
+                    status, reason = ("paused", _paused_reason(config)) if paused else ("active", None)
                 elif refusal == "expired":
                     status, reason = "expired", None
                 else:

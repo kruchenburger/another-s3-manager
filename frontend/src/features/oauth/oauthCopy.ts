@@ -141,6 +141,7 @@ const REVOKED_REASON_TEXT: Record<string, string> = {
   refresh_reuse: "Ended for safety: its sign-in was used twice",
   code_reuse: "Ended for safety: its sign-in was used twice",
   oauth_disabled: "Connecting apps is turned off on this server",
+  mcp_disabled: "MCP is turned off on this server",
   resource_changed: "The server's address changed. Connect the app again",
 };
 
