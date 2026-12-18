@@ -87,3 +87,12 @@ def test_me_reports_mcp_turned_off(app_client):
     assert response.status_code == 200, response.text
     mcp = app_client.get("/api/me").json()["mcp"]
     assert (mcp["enabled"], mcp["connect_apps"]) == (False, False)
+
+
+def test_me_reports_how_the_session_signed_in(app_client):
+    from another_s3_manager import users
+
+    users.create_user("viewer", access.hash_password("Viewer-pass-1"), is_admin=False, must_change_password=False)
+    response = app_client.post("/api/login", data={"username": "viewer", "password": "Viewer-pass-1"})
+    assert response.status_code == 200
+    assert app_client.get("/api/me").json()["session_amr"] == "pwd"

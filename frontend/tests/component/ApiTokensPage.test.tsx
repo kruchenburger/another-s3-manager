@@ -122,6 +122,8 @@ describe("ApiTokensPage MCP access (1.8.0)", () => {
             expires_at: new Date(Date.now() + 86_400_000).toISOString(),
             revoked_at: null,
             revoked_reason: null,
+            status: "ended",
+            ended_reason: "oauth_disabled",
           },
         ],
       },

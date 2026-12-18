@@ -20,12 +20,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   switches it), a box to let the app change and delete files (unticked, so the
   app can only read), and when the connection ends (7 days by default, not
   extended by use). Approving needs a sign-in from the last 15 minutes ("Confirm
-  it's you"). Expired, already answered and refused requests explain what
+  it's you"). A busy server keeps the request for a retry. Expired, already
+  answered and refused requests explain what
   happened and what to do; so does `/oauth/error`.
 - **Connected apps on the MCP tokens page**, above the personal tokens: each
-  app's access, where it sends access, last use, expiry and why it ended, with
-  Disconnect. `/api/me` reports `mcp` (`enabled`, `connect_apps`,
-  `personal_tokens`) for these pages.
+  app's access, where it sends access, last use, its effective expiry and
+  state (a lowered `grant_days`, ended sessions or a policy change show at
+  once, with the reason), with Disconnect. `/api/me` reports `mcp`
+  (`enabled`, `connect_apps`, `personal_tokens`) and `session_amr` (how the
+  session signed in, so "Confirm it's you" repeats a password sign-in while SSO
+  is down) for these pages.
 - **The MCP tokens page explains refused personal tokens** with a banner (the
   tokens are kept; connect with SSO instead when it is on) and disables Create.
 - **`asm db downgrade --to <revision> [--yes]`** downgrades the schema for an

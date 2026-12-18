@@ -103,6 +103,8 @@ export interface MeResponse {
   /** MCP state for this account (1.8.0): the kill switch, whether apps can connect
    *  through the instance's sign-in, and whether this account's personal tokens work. */
   mcp?: McpAccess;
+  /** How this session signed in; "Confirm it's you" on the consent page repeats it. */
+  session_amr?: "pwd" | "oidc";
 }
 
 export interface McpAccess {
@@ -507,6 +509,10 @@ export interface ConnectedApp {
   expires_at: string;
   revoked_at: string | null;
   revoked_reason: string | null;
+  /** The effective state from the server's validity check (never revoking). */
+  status: "active" | "expired" | "ended";
+  /** Why an ended app stopped working: a stored revocation or a refused condition. */
+  ended_reason: string | null;
 }
 
 export interface ConnectedAppsResponse {

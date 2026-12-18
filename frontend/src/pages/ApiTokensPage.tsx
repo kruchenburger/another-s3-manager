@@ -102,13 +102,16 @@ export function ApiTokensPage() {
                 label="Personal tokens are turned off for your account"
                 disabled={personalTokensAllowed}
               >
-                <Button
-                  leftSection={<Plus size={16} />}
-                  onClick={create.open}
-                  disabled={!personalTokensAllowed}
-                >
-                  Create token
-                </Button>
+                {/* A disabled button gets no pointer events: the span carries the tooltip. */}
+                <span style={{ display: "inline-block" }} tabIndex={personalTokensAllowed ? -1 : 0}>
+                  <Button
+                    leftSection={<Plus size={16} />}
+                    onClick={create.open}
+                    disabled={!personalTokensAllowed}
+                  >
+                    Create token
+                  </Button>
+                </span>
               </Tooltip>
             </Group>
             <Text size="sm" c="dimmed">

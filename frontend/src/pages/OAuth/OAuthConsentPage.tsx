@@ -1,7 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import {
   Alert,
-  Anchor,
   Button,
   Checkbox,
   Group,
@@ -16,6 +15,7 @@ import { AuthCard } from "@/components/AuthCard/AuthCard";
 import { oidcStartUrl } from "@/features/auth/api/authApi";
 import { useLogout } from "@/features/auth/hooks/useLogout";
 import { useMe } from "@/features/auth/hooks/useMe";
+import { useSessionIdentity } from "@/features/auth/hooks/useSessionIdentity";
 import {
   CONSENT_PATH,
   captureConsentRequest,
@@ -61,6 +61,27 @@ export function consentErrorCode(
   return null;
 }
 
+function stateLine(code: string): string {
+  const text = oauthStateText(code);
+  return `${text.title}. ${text.message}`;
+}
+
+/** The inline text for a decision error the page does not turn into a whole state. */
+function decisionErrorText(error: unknown, mcp: MeResponse["mcp"]): string | null {
+  if (!error) return null;
+  if (!(error instanceof ApiError)) {
+    // The session coordinator refused it: the account changed in another tab.
+    return "Your sign-in changed in another tab. Reload this page.";
+  }
+  const state = consentErrorCode(error, mcp);
+  // A busy decision keeps the request, so the buttons stay and the person retries here.
+  if (state === "BUSY") return stateLine("DECISION_BUSY");
+  if (state) return null;
+  const code = getErrorCode(error);
+  if (code === "OAUTH_RECENT_SIGN_IN_REQUIRED" || code === "PASSWORD_CHANGE_REQUIRED") return null;
+  return getErrorMessage(error);
+}
+
 function Waiting({ label }: { label: string }) {
   return (
     <Group gap="sm" justify="center" aria-busy="true" aria-live="polite" py="md">
@@ -101,12 +122,14 @@ export function OAuthConsentPage() {
   const navigate = useNavigate();
   const [requestId] = useState(() => captureConsentRequest(location.hash));
   const me = useMe();
+  const { blocked } = useSessionIdentity();
   const { data: appInfo } = useAppInfo();
   const logout = useLogout();
   const [allowWrite, setAllowWrite] = useState(false);
   const [leaving, setLeaving] = useState(false);
   const [finalCode, setFinalCode] = useState<string | null>(null);
   const [refusalOverride, setRefusalOverride] = useState<string | null>(null);
+  const [ssoUnavailable, setSsoUnavailable] = useState(false);
 
   const mcp = me.data?.mcp;
   const mustChangePassword =
@@ -136,11 +159,15 @@ export function OAuthConsentPage() {
     });
   };
 
+  // Repeat the way this session signed in: an admin who used the password while SSO
+  // is down must not be sent to SSO.
   const confirmItsYou = () => {
-    const sso =
-      me.data?.auth_source === "oidc" && appInfo?.auth?.oidc_available === true;
-    if (sso) {
-      window.location.assign(oidcStartUrl(CONSENT_PATH));
+    if (me.data?.session_amr === "oidc") {
+      if (appInfo?.auth?.oidc_available === true) {
+        window.location.assign(oidcStartUrl(CONSENT_PATH));
+      } else {
+        setSsoUnavailable(true);
+      }
       return;
     }
     signOutAndContinue();
@@ -160,6 +187,11 @@ export function OAuthConsentPage() {
           const code = getErrorCode(error);
           if (code === "OAUTH_RECENT_SIGN_IN_REQUIRED") {
             void request.refetch();
+            return;
+          }
+          if (code === "PASSWORD_CHANGE_REQUIRED") {
+            // Reset mid-consent: reload the account so the page offers the password change.
+            void me.refetch();
             return;
           }
           if (code === "OAUTH_NOT_ALLOWED" || code === "OAUTH_GRANT_LIMIT") {
@@ -191,6 +223,9 @@ export function OAuthConsentPage() {
 
   if (leaving) {
     body = <Waiting label="Returning you to the app…" />;
+  } else if (blocked) {
+    // Another tab is switching accounts; wait for the session to settle (as AuthGuard does).
+    body = <Waiting label="Checking your sign-in…" />;
   } else if (me.isPending) {
     body = <Waiting label="Loading the request…" />;
   } else if (me.error) {
@@ -208,12 +243,17 @@ export function OAuthConsentPage() {
     const text = oauthStateText("PASSWORD_CHANGE");
     body = (
       <StateMessage title={text.title} message={text.message}>
-        <Button
-          component={Link}
-          to={`/change-password?return_to=${encodeURIComponent(CONSENT_PATH)}`}
-        >
-          Change password
-        </Button>
+        <Group gap="sm">
+          <Button
+            component={Link}
+            to={`/change-password?return_to=${encodeURIComponent(CONSENT_PATH)}`}
+          >
+            Change password
+          </Button>
+          <Button variant="default" onClick={signOutAndContinue} loading={logout.isPending}>
+            Sign out and continue
+          </Button>
+        </Group>
       </StateMessage>
     );
   } else if (request.isPending) {
@@ -253,15 +293,7 @@ export function OAuthConsentPage() {
           onSignOut={signOutAndContinue}
           pending={decision.isPending ? (decision.variables?.approve ? "approve" : "deny") : null}
           signingOut={logout.isPending}
-          error={
-            decision.error && consentErrorCode(decision.error, mcp) === "BUSY"
-              ? oauthStateText("BUSY").title + ". " + oauthStateText("BUSY").message
-              : decision.error &&
-                  !consentErrorCode(decision.error, mcp) &&
-                  getErrorCode(decision.error) !== "OAUTH_RECENT_SIGN_IN_REQUIRED"
-                ? getErrorMessage(decision.error)
-                : null
-          }
+          error={ssoUnavailable ? stateLine("SSO_UNAVAILABLE") : decisionErrorText(decision.error, mcp)}
         />
       );
   }
@@ -331,12 +363,24 @@ function ConsentForm({
   const busy = pending !== null || signingOut;
   return (
     <Stack gap="md">
-      <Stack gap={4}>
-        <Title order={3}>Connect {info.client_name}?</Title>
-        <Text size="sm" c="dimmed">
-          {clientLabel(info)}
-        </Text>
-      </Stack>
+      {info.client_kind === "unknown" ? (
+        // An unknown app's name is only what it claims: quote it and lead with the warning.
+        <Stack gap="xs">
+          <Title order={3}>Connect “{info.client_name}”?</Title>
+          <Alert color="yellow" icon={<ShieldAlert size={16} />}>
+            <Text size="sm" style={{ overflowWrap: "anywhere" }}>
+              {clientLabel(info)}
+            </Text>
+          </Alert>
+        </Stack>
+      ) : (
+        <Stack gap={4}>
+          <Title order={3}>Connect {info.client_name}?</Title>
+          <Text size="sm" c="dimmed">
+            {clientLabel(info)}
+          </Text>
+        </Stack>
+      )}
 
       <Stack gap={0}>
         <Text size="sm">After you approve, access goes to</Text>
@@ -350,9 +394,15 @@ function ConsentForm({
           Signed in as <strong>{info.account.username}</strong> · {roles}{" "}
           {roles === 1 ? "role" : "roles"}
         </Text>
-        <Anchor component="button" type="button" size="sm" onClick={onSignOut} disabled={busy}>
+        <Button
+          variant="subtle"
+          size="compact-sm"
+          onClick={onSignOut}
+          loading={signingOut}
+          disabled={pending !== null}
+        >
           Not you? Sign out and continue
-        </Anchor>
+        </Button>
       </Group>
 
       {roles === 0 && (

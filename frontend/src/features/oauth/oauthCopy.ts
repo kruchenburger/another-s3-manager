@@ -1,7 +1,7 @@
 // The one text table for the MCP app-connection screens (spec 9): the error page and
 // every consent state are keyed by the same fixed codes. Plain words only: the UI never
 // says grant, CIMD, PKCE or OAuth.
-import type { ConnectedApp, OAuthClientKind, OAuthRefusal } from "@/types/api";
+import type { OAuthClientKind, OAuthRefusal } from "@/types/api";
 
 export interface StateText {
   title: string;
@@ -35,6 +35,15 @@ export const OAUTH_STATE_TEXT: Record<string, StateText> = {
   BUSY: {
     title: "Too many sign-ins are in progress",
     message: "Wait a minute, then start again from your app.",
+  },
+  // A busy decision keeps the request: the person retries on the same page.
+  DECISION_BUSY: {
+    title: "Too many sign-ins are in progress",
+    message: "Wait a minute, then try again.",
+  },
+  SSO_UNAVAILABLE: {
+    title: "Single sign-on is unavailable right now",
+    message: "Try again shortly, or contact your administrator.",
   },
   CLIENT_DOCUMENT_UNAVAILABLE: {
     title: "This app's details could not be loaded",
@@ -131,18 +140,10 @@ const REVOKED_REASON_TEXT: Record<string, string> = {
   sso_freshness: "Your SSO access changed",
   refresh_reuse: "Ended for safety: its sign-in was used twice",
   code_reuse: "Ended for safety: its sign-in was used twice",
+  oauth_disabled: "Connecting apps is turned off on this server",
+  resource_changed: "The server's address changed. Connect the app again",
 };
 
 export function revokedReasonText(reason: string | null): string {
   return (reason && REVOKED_REASON_TEXT[reason]) || "Ended by the server";
-}
-
-export type ConnectedAppStatus = "active" | "expired" | "ended";
-
-export function connectedAppStatus(
-  app: ConnectedApp,
-  now: number = Date.now(),
-): ConnectedAppStatus {
-  if (app.revoked_at) return "ended";
-  return new Date(app.expires_at).getTime() <= now ? "expired" : "active";
 }

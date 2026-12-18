@@ -17,13 +17,23 @@ vi.mock("@/features/auth/hooks/useMe", () => ({ useMe: () => useMeMock() }));
 vi.mock("@/features/auth/hooks/useLogout", () => ({
   useLogout: () => ({ mutate: logoutMutate, isPending: false }),
 }));
+const ssoAvailable = { value: true };
 vi.mock("@/hooks/useAppInfo", () => ({
   useAppInfo: () => ({
     data: {
       app_name: "Another S3 Manager",
-      auth: { oidc_enabled: true, oidc_available: true, oidc_display_name: "Keycloak", local_login: "admins" },
+      auth: {
+        oidc_enabled: true,
+        oidc_available: ssoAvailable.value,
+        oidc_display_name: "Keycloak",
+        local_login: "admins",
+      },
     },
   }),
+}));
+const sessionBlocked = { value: false };
+vi.mock("@/features/auth/hooks/useSessionIdentity", () => ({
+  useSessionIdentity: () => ({ blocked: sessionBlocked.value }),
 }));
 vi.mock("@/features/oauth/hooks/useOAuthRequest", () => ({
   useOAuthRequest: (...args: unknown[]) => useOAuthRequestMock(...args),
@@ -107,6 +117,8 @@ const assign = vi.fn();
 
 beforeEach(() => {
   clearConsentRequest();
+  ssoAvailable.value = true;
+  sessionBlocked.value = false;
   useMeMock.mockReturnValue(me());
   requestState({ data: info() });
   decisionMutate.mockReset();
@@ -209,8 +221,8 @@ describe("OAuthConsentPage", () => {
     expect(screen.getByText("You have no storage roles yet, so this app will see nothing.")).toBeInTheDocument();
   });
 
-  it("asks an old sign-in to confirm it's you and starts SSO for an SSO account", async () => {
-    useMeMock.mockReturnValue(me({ auth_source: "oidc" }));
+  it("asks an old SSO session to confirm it's you through SSO", async () => {
+    useMeMock.mockReturnValue(me({ auth_source: "oidc", session_amr: "oidc" }));
     requestState({ data: info({ needs_recent_sign_in: true }) });
     renderPage();
     expect(screen.queryByRole("button", { name: "Allow" })).not.toBeInTheDocument();
@@ -220,11 +232,24 @@ describe("OAuthConsentPage", () => {
     );
   });
 
-  it("signs a password session out to confirm it's you", async () => {
+  it("signs a password session out to confirm it's you, even for an SSO account", async () => {
+    // The break-glass admin signed in with a password while SSO is down.
+    useMeMock.mockReturnValue(me({ auth_source: "oidc", session_amr: "pwd", is_admin: true }));
     requestState({ data: info({ needs_recent_sign_in: true }) });
     renderPage();
     await userEvent.click(screen.getByRole("button", { name: "Confirm it's you" }));
     expect(logoutMutate).toHaveBeenCalled();
+    expect(assign).not.toHaveBeenCalled();
+  });
+
+  it("says SSO is unavailable instead of signing an SSO session out", async () => {
+    ssoAvailable.value = false;
+    useMeMock.mockReturnValue(me({ auth_source: "oidc", session_amr: "oidc" }));
+    requestState({ data: info({ needs_recent_sign_in: true }) });
+    renderPage();
+    await userEvent.click(screen.getByRole("button", { name: "Confirm it's you" }));
+    expect(screen.getByText(/Single sign-on is unavailable right now/)).toBeInTheDocument();
+    expect(logoutMutate).not.toHaveBeenCalled();
     expect(assign).not.toHaveBeenCalled();
   });
 
@@ -279,9 +304,10 @@ describe("OAuthConsentPage", () => {
     expect(useOAuthRequestMock).toHaveBeenCalledWith(REQUEST_ID, false);
   });
 
-  it("sends a required password change to the password page and back", () => {
+  it("sends a required password change to the password page and back, or signs out", () => {
     useMeMock.mockReturnValue(me({ must_change_password: true }));
     renderPage();
+    expect(screen.getByRole("button", { name: "Sign out and continue" })).toBeInTheDocument();
     expect(screen.getByText("Change your password first")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Change password" })).toHaveAttribute(
       "href",
@@ -320,6 +346,58 @@ describe("OAuthConsentPage", () => {
     renderPage();
     await userEvent.click(screen.getByRole("button", { name: "Allow" }));
     expect(screen.getByText(/limit of connected apps/)).toBeInTheDocument();
+  });
+
+  it("keeps the request on a busy decision so the person can try again", async () => {
+    useOAuthDecisionMock.mockReturnValue({
+      mutate: decisionMutate,
+      isPending: false,
+      error: new ApiError(503, "Busy", { detail: { code: "BUSY", message: "" } }),
+      variables: { approve: true, allow_write: false },
+    });
+    renderPage();
+    expect(screen.getByText("Too many sign-ins are in progress. Wait a minute, then try again.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Allow" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Deny" })).toBeEnabled();
+  });
+
+  it("reloads the account when a password change is required mid-consent", async () => {
+    const state = me();
+    useMeMock.mockReturnValue(state);
+    decisionMutate.mockImplementation((_payload, options) =>
+      options.onError(
+        new ApiError(403, "Forbidden", { detail: { code: "PASSWORD_CHANGE_REQUIRED", message: "Change it" } }),
+      ),
+    );
+    renderPage();
+    await userEvent.click(screen.getByRole("button", { name: "Allow" }));
+    expect(state.refetch).toHaveBeenCalled();
+  });
+
+  it("says the sign-in changed in another tab", () => {
+    useOAuthDecisionMock.mockReturnValue({
+      mutate: decisionMutate,
+      isPending: false,
+      error: new Error("Session changed"),
+      variables: { approve: true, allow_write: false },
+    });
+    renderPage();
+    expect(screen.getByText("Your sign-in changed in another tab. Reload this page.")).toBeInTheDocument();
+  });
+
+  it("waits while another tab switches accounts", () => {
+    sessionBlocked.value = true;
+    renderPage();
+    expect(screen.getByText("Checking your sign-in…")).toBeInTheDocument();
+  });
+
+  it("quotes an unknown app's claimed name and leads with the warning", () => {
+    requestState({
+      data: info({ client_kind: "unknown", client_id: "https://tool.example.org/c", client_host: "tool.example.org" }),
+    });
+    renderPage();
+    expect(screen.getByRole("heading", { name: "Connect “Claude Code”?" })).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("Unknown app, says it is https://tool.example.org/c");
   });
 
   it("shows a final state that arrives with the decision", async () => {

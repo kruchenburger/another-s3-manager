@@ -20,6 +20,8 @@ function app(overrides: Partial<ConnectedApp> = {}): ConnectedApp {
     expires_at: new Date(Date.now() + 6 * DAY).toISOString(),
     revoked_at: null,
     revoked_reason: null,
+    status: "active",
+    ended_reason: null,
     ...overrides,
   };
 }
@@ -63,19 +65,35 @@ describe("ConnectedAppsTable", () => {
     expect(onDisconnect).toHaveBeenCalledWith(expect.objectContaining({ id: 1 }));
   });
 
-  it("says why an app ended and offers no Disconnect for it", () => {
+  it("shows the server's state: why an app ended, no expiry and no Disconnect for it", () => {
     renderTable([
-      app({ revoked_at: new Date().toISOString(), revoked_reason: "local_login" }),
-      app({ id: 3, client_name: "Old", expires_at: new Date(Date.now() - DAY).toISOString() }),
+      app({ status: "ended", ended_reason: "local_login" }),
+      app({ id: 3, client_name: "Old", status: "expired" }),
     ]);
-    expect(screen.getByText("Ended")).toBeInTheDocument();
-    expect(screen.getByText("Password sign-in is no longer allowed for your account")).toBeInTheDocument();
-    expect(screen.getByText("Expired")).toBeInTheDocument();
+    const rows = screen.getAllByRole("row").slice(1);
+    expect(within(rows[0]).getByText("Ended")).toBeInTheDocument();
+    expect(within(rows[0]).getByText("Password sign-in is no longer allowed for your account")).toBeInTheDocument();
+    expect(within(rows[0]).getByText("—")).toBeInTheDocument();
+    expect(within(rows[0]).queryByText("in 5 days")).not.toBeInTheDocument();
+    expect(within(rows[1]).getByText("Expired")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Disconnect/ })).not.toBeInTheDocument();
   });
 
+  it("trusts the server over the stored expiry (a lowered limit or a policy change)", () => {
+    renderTable([app({ status: "ended", ended_reason: "session_epoch" })]);
+    expect(screen.queryByText("Active")).not.toBeInTheDocument();
+    expect(screen.getByText("All your sessions were ended")).toBeInTheDocument();
+  });
+
+  it("shows a stored revocation reason", () => {
+    renderTable([
+      app({ status: "ended", revoked_at: new Date().toISOString(), revoked_reason: "disconnected", ended_reason: "disconnected" }),
+    ]);
+    expect(screen.getByText("You disconnected it")).toBeInTheDocument();
+  });
+
   it("falls back to a plain reason for an unknown one", () => {
-    renderTable([app({ revoked_at: new Date().toISOString(), revoked_reason: "something_new" })]);
+    renderTable([app({ status: "ended", ended_reason: "something_new" })]);
     expect(screen.getByText("Ended by the server")).toBeInTheDocument();
   });
 

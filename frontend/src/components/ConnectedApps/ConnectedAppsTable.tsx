@@ -11,7 +11,6 @@ import {
 import { Unplug } from "lucide-react";
 import {
   clientLabel,
-  connectedAppStatus,
   destinationLabel,
   revokedReasonText,
 } from "@/features/oauth/oauthCopy";
@@ -66,7 +65,8 @@ export function ConnectedAppsTable({
       </Table.Thead>
       <Table.Tbody>
         {apps.map((app) => {
-          const status = connectedAppStatus(app);
+          // The server's effective state (the same check every use runs).
+          const status = app.status;
           const active = status === "active";
           return (
             <Table.Tr key={app.id} c={active ? undefined : "dimmed"} className={classes.row}>
@@ -103,9 +103,13 @@ export function ConnectedAppsTable({
                 </Tooltip>
               </Table.Td>
               <Table.Td>
-                <Tooltip label={formatAbsolute(app.expires_at)}>
-                  <span>{formatRelative(app.expires_at)}</span>
-                </Tooltip>
+                {status === "ended" ? (
+                  "—"
+                ) : (
+                  <Tooltip label={formatAbsolute(app.expires_at)}>
+                    <span>{formatRelative(app.expires_at)}</span>
+                  </Tooltip>
+                )}
               </Table.Td>
               <Table.Td>
                 {status === "active" && <Badge color="green">Active</Badge>}
@@ -114,7 +118,7 @@ export function ConnectedAppsTable({
                   <Stack gap={2}>
                     <Badge color="gray">Ended</Badge>
                     <Text size="xs" c="dimmed">
-                      {revokedReasonText(app.revoked_reason)}
+                      {revokedReasonText(app.ended_reason ?? app.revoked_reason)}
                     </Text>
                   </Stack>
                 )}
