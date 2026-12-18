@@ -340,7 +340,7 @@ def test_mcp_guard_rejections_across_junk_suffixes_collapse_to_one_series(app_cl
     assert after - before == 2
 
 
-def test_mcp_body_guard_does_not_reject_small_tool_calls():
+def test_mcp_body_guard_does_not_reject_small_tool_calls(alice_with_token):
     """A normal, small MCP call (list_roles-shaped JSON-RPC body) must sail
     past the body guard untouched — it must not receive 411/413.
 
@@ -355,8 +355,13 @@ def test_mcp_body_guard_does_not_reject_small_tool_calls():
     of which also satisfy "not in (411, 413)" but are not "the guard let a
     small call through untouched".
     """
+    # Since 1.8.0 /mcp answers 401 before the SDK without a valid bearer, so the call carries a PAT.
     client = _mount_client()
-    headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+        "Authorization": f"Bearer {alice_with_token[1]}",
+    }
     body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_roles", "arguments": {}}}
 
     response = client.post("/mcp", headers=headers, json=body)

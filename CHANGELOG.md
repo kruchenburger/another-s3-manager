@@ -28,6 +28,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with SSO; `asm db status` counts it and `asm db copy` never copies it.
 - **`asm db copy` refuses a target behind this release** before writing
   anything: run `asm db migrate` against it first.
+- **`/mcp` answers HTTP 401 for a refused bearer** (missing, unknown, expired
+  or revoked token, `PAT_NOT_ALLOWED`, password change required) with
+  `WWW-Authenticate: Bearer`, instead of a tool error inside an MCP response.
+  The body keeps the MCP code and message. MCP sign-in with SSO is off by
+  default (`mcp_oauth.enabled`); when on, the challenge names the protected
+  resource metadata URL. Tests `test_mcp_body_guard_does_not_reject_small_tool_calls`
+  and `test_bare_mcp_under_base_is_served_not_redirected` now send a token.
 
 ### Upgrade notes
 

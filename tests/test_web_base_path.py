@@ -202,15 +202,17 @@ async def test_passthrough_without_base_identical():
     assert scope["path"] == "/teamx/api"
 
 
-def test_bare_mcp_under_base_is_served_not_redirected(app_client, based):
+def test_bare_mcp_under_base_is_served_not_redirected(app_client, based, alice_with_token):
     # main.py serves a bare /mcp directly (no 307), and so does /teamx/mcp: the request
     # reaches the MCP mount (whose session manager only runs inside the lifespan, hence 500).
+    # Since 1.8.0 a request without a valid bearer is answered 401 first, so it carries a PAT.
     from fastapi.testclient import TestClient
 
     import another_s3_manager.main as main
 
     client = TestClient(main.app, raise_server_exceptions=False)
-    response = client.get(BASE + "/mcp", follow_redirects=False)
+    headers = {"Authorization": f"Bearer {alice_with_token[1]}"}
+    response = client.get(BASE + "/mcp", headers=headers, follow_redirects=False)
     assert response.status_code == 500 and "location" not in response.headers
 
 
