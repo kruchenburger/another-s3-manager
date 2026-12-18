@@ -237,6 +237,7 @@ def test_consent_requires_the_same_browser_and_decides_once(oauth_on):
     assert _token_error(access.read_authorization_request, actor, start.request_id, "other") == "OAUTH_OTHER_BROWSER"
     shown = access.read_authorization_request(actor, start.request_id, start.binding)
     assert shown["client_name"] == "CLI" and shown["redirect_host"] == "loopback" and shown["allowed"] is True
+    assert shown["access_days"] == 7  # the consent page states the hard lifetime (D2)
     access.decide_authorization(actor, start.request_id, start.binding, approve=False, allow_write=False)
     assert (
         _token_error(
@@ -398,6 +399,50 @@ def test_connected_apps_list_and_disconnect(oauth_on):
     assert _token_error(access.disconnect_app, other, apps[0]["id"]) == "GRANT_NOT_FOUND"
     access.disconnect_app(actor, apps[0]["id"])
     assert _refused(body["access_token"]) == "oauth_invalid_token"
+
+
+def _listed(actor):
+    (app,) = access.list_connected_apps(actor)
+    return app["status"], app["ended_reason"]
+
+
+def test_connected_apps_show_the_effective_state_without_revoking(oauth_on):
+    actor = _actor()
+    _connected(actor)
+    assert _listed(actor) == ("active", None)
+    _change_user(actor["id"], session_epoch=99)
+    assert _listed(actor) == ("ended", "session_epoch")
+    assert _grant_row()[0] is None  # listing never revokes; the next use does
+
+
+def test_connected_apps_show_a_lowered_grant_days_expiry(monkeypatch):
+    _configure(monkeypatch, grant_days=7)
+    actor = _actor()
+    _connected(actor)
+    (before,) = access.list_connected_apps(actor)
+    _configure(monkeypatch, grant_days=1)
+    (after,) = access.list_connected_apps(actor)
+    assert after["expires_at"] == before["created_at"] + timedelta(days=1) < before["expires_at"]
+    monkeypatch.setattr(flow, "_now", lambda: datetime.now(UTC) + timedelta(days=2))
+    assert _listed(actor) == ("expired", None)
+
+
+def test_connected_apps_show_a_policy_change_and_a_stored_revocation(monkeypatch):
+    _configure(monkeypatch)
+    actor = _actor()
+    _connected(actor)
+    _configure(monkeypatch, clients=[])
+    assert _listed(actor) == ("ended", "client_policy")
+    _configure(monkeypatch)
+    access.disconnect_app(actor, access.list_connected_apps(actor)[0]["id"])
+    assert _listed(actor) == ("ended", "disconnected")
+
+
+def test_connected_apps_show_a_password_grant_ended_by_local_login(oauth_on):
+    actor = _actor()
+    _connected(actor)
+    oauth_on.setenv("LOCAL_LOGIN", "admins")
+    assert _listed(actor) == ("ended", "local_login")
 
 
 # --- the single validity check (6.4) --------------------------------------------------------
@@ -681,6 +726,17 @@ def test_a_full_store_sends_busy_back_to_the_client(oauth_on, monkeypatch):
     query = parse_qs(urlsplit(error.value.redirect).query)
     assert error.value.redirect.startswith("http://127.0.0.1:33418/callback?")
     assert query["error"] == ["temporarily_unavailable"] and query["state"] == ["st"]
+
+
+def test_busy_at_the_decision_keeps_the_request_for_a_retry(oauth_on, monkeypatch):
+    actor = _actor()
+    start = _authorize()
+    monkeypatch.setattr(pending, "MAX_CODES", 0)
+    decide = access.decide_authorization
+    assert _token_error(decide, actor, start.request_id, start.binding, approve=True, allow_write=False) == "BUSY"
+    monkeypatch.setattr(pending, "MAX_CODES", 500)
+    redirect = decide(actor, start.request_id, start.binding, approve=True, allow_write=False)
+    assert "code" in parse_qs(urlsplit(redirect).query)
 
 
 def test_a_pat_that_happens_to_start_like_an_access_token_stays_a_pat(oauth_on):

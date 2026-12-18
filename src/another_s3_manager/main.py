@@ -1244,6 +1244,11 @@ async def get_current_user_info(current_user: Dict[str, Any] = Depends(get_curre
         "password_policy": {key: config.get(key, 0) for key in _PASSWORD_POLICY_KEYS},
         "disable_deletion": disable_deletion,
         "max_file_size": max_file_size,
+        # The consent page and the MCP tokens page explain MCP state from here (1.8.0).
+        "mcp": access_service.mcp_access_summary(current_user, config),
+        # How this session signed in ("pwd" or "oidc"): "Confirm it's you" repeats it, so an
+        # admin's password sign-in works while SSO is down.
+        "session_amr": current_user.get("amr"),
         "app_name": APP_NAME,  # Return app name for client
         "app_version": APP_VERSION,
     }

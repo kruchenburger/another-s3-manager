@@ -67,6 +67,7 @@ from another_s3_manager.access.service import (
     list_connected_apps,
     local_login_allowed,
     managed_by_sso,
+    mcp_access_summary,
     mcp_oauth_root_paths,
     mcp_oauth_settings,
     mcp_resource_metadata_url,
@@ -241,4 +242,5 @@ __all__ += [
     "mcp_oauth_settings",
     "mcp_resource_metadata_url",
     "mcp_oauth_root_paths",
+    "mcp_access_summary",
 ]

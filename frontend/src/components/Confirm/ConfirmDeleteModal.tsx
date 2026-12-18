@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { Button, Group, List, Modal, Stack, Text } from "@mantine/core";
 
 interface ConfirmDeleteModalProps {
@@ -8,6 +9,11 @@ interface ConfirmDeleteModalProps {
   items: string[];
   loading?: boolean;
   extraWarning?: string;
+  /** Overrides for a non-delete destructive action (e.g. disconnecting an app). */
+  title?: string;
+  confirmLabel?: string;
+  /** Replaces the "Delete … ? This cannot be undone." sentence. */
+  message?: ReactNode;
 }
 
 export function ConfirmDeleteModal({
@@ -17,13 +23,18 @@ export function ConfirmDeleteModal({
   items,
   loading,
   extraWarning,
+  title = "Confirm deletion",
+  confirmLabel = "Delete",
+  message,
 }: ConfirmDeleteModalProps) {
   const single = items.length === 1;
 
   return (
-    <Modal opened={opened} onClose={onClose} title="Confirm deletion" centered>
+    <Modal opened={opened} onClose={onClose} title={title} centered>
       <Stack gap="md">
-        {single ? (
+        {message ? (
+          <Text>{message}</Text>
+        ) : single ? (
           <Text>
             Delete <Text span fw={600}>{items[0]}</Text>? This cannot be undone.
           </Text>
@@ -48,7 +59,7 @@ export function ConfirmDeleteModal({
             Cancel
           </Button>
           <Button color="red" onClick={onConfirm} loading={loading}>
-            Delete
+            {confirmLabel}
           </Button>
         </Group>
       </Stack>

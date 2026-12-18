@@ -8,7 +8,7 @@ import {
 } from "@mantine/core";
 import { AlertTriangle, Info } from "lucide-react";
 import { useForm } from "@mantine/form";
-import { Navigate, useNavigate } from "react-router-dom";
+import { Navigate, useLocation, useNavigate } from "react-router-dom";
 import { useChangeMyPassword } from "@/features/auth/hooks/useChangeMyPassword";
 import { useMe } from "@/features/auth/hooks/useMe";
 import { usePasswordPolicy } from "@/features/auth/hooks/usePasswordPolicy";
@@ -17,9 +17,13 @@ import {
   meetsPolicy,
 } from "@/components/Auth/PasswordRequirementsList";
 import { runWithToasts } from "@/utils/mutationToast";
+import { safeReturnTo } from "@/features/auth/utils/safeReturnTo";
 
 export function ChangePasswordPage() {
   const navigate = useNavigate();
+  const returnTo = safeReturnTo(
+    new URLSearchParams(useLocation().search).get("return_to"),
+  );
   const mutation = useChangeMyPassword();
   const { data: me } = useMe();
   const { data: policy, isError: policyFailed } = usePasswordPolicy();
@@ -46,7 +50,12 @@ export function ChangePasswordPage() {
       mutation,
       { current_password: values.current, new_password: values.next },
       "Password changed. Sign in again with your new password.",
-      () => navigate("/login", { replace: true }),
+      // A return target (the MCP app consent page) survives the forced re-sign-in.
+      () =>
+        navigate(
+          returnTo === "/" ? "/login" : `/login?return_to=${encodeURIComponent(returnTo)}`,
+          { replace: true },
+        ),
     );
   };
 

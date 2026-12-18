@@ -8,6 +8,8 @@ import { RequireFreshPassword } from "@/components/Auth/RequireFreshPassword";
 import { ErrorPage } from "@/pages/ErrorPage";
 import { HomePage } from "@/pages/HomePage";
 import { LoginPage } from "@/pages/LoginPage/LoginPage";
+import { OAuthConsentPage } from "@/pages/OAuth/OAuthConsentPage";
+import { OAuthErrorPage } from "@/pages/OAuth/OAuthErrorPage";
 import { NotFoundPage } from "@/pages/NotFoundPage";
 import { RolePage } from "@/pages/RolePage";
 import { BucketPage } from "@/pages/BucketPage";
@@ -24,6 +26,19 @@ export const router = createBrowserRouter(
     {
       path: "/login",
       element: <LoginPage />,
+      errorElement: <ErrorPage />,
+    },
+    // MCP app connection (1.8.0). Outside AuthGuard: the consent page keeps the request
+    // from the URL fragment before it sends the visitor to sign in, and the error page
+    // needs no session.
+    {
+      path: "/oauth/consent",
+      element: <OAuthConsentPage />,
+      errorElement: <ErrorPage />,
+    },
+    {
+      path: "/oauth/error",
+      element: <OAuthErrorPage />,
       errorElement: <ErrorPage />,
     },
     {

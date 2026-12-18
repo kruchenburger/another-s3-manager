@@ -213,6 +213,31 @@ def test_store_binds_requests_to_the_browser_and_decides_once():
         store.peek("unknown", "b")
 
 
+def test_store_decide_leaves_the_request_undecided_when_codes_are_full(monkeypatch):
+    store = pending.Store()
+    request_id = store.add_request(_request())
+    request = store.peek(request_id, "b")
+    code = pending.PendingCode(request, 1, "g", 0, "pwd", "mcp:read", 0.0)
+    monkeypatch.setattr(pending, "MAX_CODES", 0)
+    with pytest.raises(pending.StoreFull):
+        store.decide(request_id, "b", request, code)
+    assert store.peek(request_id, "b") == request  # still live: a retry can approve
+    monkeypatch.setattr(pending, "MAX_CODES", 500)
+    raw = store.decide(request_id, "b", request, code)
+    assert store.redeem(raw) == (code, True)
+    with pytest.raises(pending.RequestRefused, match="OAUTH_REQUEST_DECIDED"):
+        store.decide(request_id, "b", request, None)
+
+
+def test_store_decide_denies_without_a_code():
+    store = pending.Store()
+    request_id = store.add_request(_request())
+    request = store.peek(request_id, "b")
+    assert store.decide(request_id, "b", request, None) is None
+    with pytest.raises(pending.RequestRefused, match="OAUTH_REQUEST_DECIDED"):
+        store.peek(request_id, "b")
+
+
 def test_store_expires_requests_and_codes():
     now = [1000.0]
     store = pending.Store(clock=lambda: now[0])

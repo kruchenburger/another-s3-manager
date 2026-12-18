@@ -100,6 +100,17 @@ export interface MeResponse {
    * just sees a generic 400 after the file has already streamed over the wire.
    */
   max_file_size: number;
+  /** MCP state for this account (1.8.0): the kill switch, whether apps can connect
+   *  through the instance's sign-in, and whether this account's personal tokens work. */
+  mcp?: McpAccess;
+  /** How this session signed in; "Confirm it's you" on the consent page repeats it. */
+  session_amr?: "pwd" | "oidc";
+}
+
+export interface McpAccess {
+  enabled: boolean;
+  connect_apps: boolean;
+  personal_tokens: boolean;
 }
 
 export interface AppInfo {
@@ -443,3 +454,67 @@ export interface UpdateTokenPayload {
 
 // Admin uses the same shape as self-serve. Aliased for call-site clarity.
 export type AdminUpdateTokenPayload = UpdateTokenPayload;
+
+// --- MCP apps connected through the instance's sign-in (OAuth, 1.8.0) ---
+
+export type OAuthClientKind = "known" | "configured" | "unknown";
+
+/** Why an account may not connect an app (GET /api/oauth/request `refusal`,
+ *  POST /api/oauth/decision `detail.reason`). */
+export type OAuthRefusal =
+  | "PASSWORD_SIGN_IN_NOT_ALLOWED"
+  | "ADMIN_NOT_ALLOWED"
+  | "CLIENT_NOT_ALLOWED"
+  | "GRANT_LIMIT"
+  | "NOT_ALLOWED";
+
+/** GET /api/oauth/request: what the consent page shows. */
+export interface OAuthRequestInfo {
+  /** Untrusted text from the app's description, already length-capped and cleaned. */
+  client_name: string;
+  client_kind: OAuthClientKind;
+  /** The full app address, only for an `unknown` app. */
+  client_id: string | null;
+  client_host: string;
+  /** Where access goes after approval: a host name, or `loopback` (this computer). */
+  redirect_host: string;
+  account: { username: string; roles: number; is_admin: boolean };
+  /** The hard lifetime of a connection in days; activity never extends it. */
+  access_days: number;
+  needs_recent_sign_in: boolean;
+  allowed: boolean;
+  refusal: OAuthRefusal | null;
+}
+
+export interface OAuthDecisionPayload {
+  approve: boolean;
+  allow_write: boolean;
+}
+
+export interface OAuthDecisionResponse {
+  /** The app's own validated return address; opened with location.assign. */
+  redirect: string;
+}
+
+/** One row of GET /api/me/connected-apps (newest use first). */
+export interface ConnectedApp {
+  id: number;
+  client_name: string;
+  client_kind: OAuthClientKind;
+  client_host: string;
+  redirect_host: string;
+  access: "read_only" | "read_write";
+  created_at: string;
+  last_used_at: string | null;
+  expires_at: string;
+  revoked_at: string | null;
+  revoked_reason: string | null;
+  /** The effective state from the server's validity check (never revoking). */
+  status: "active" | "expired" | "ended";
+  /** Why an ended app stopped working: a stored revocation or a refused condition. */
+  ended_reason: string | null;
+}
+
+export interface ConnectedAppsResponse {
+  apps: ConnectedApp[];
+}

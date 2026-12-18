@@ -14,6 +14,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not use answers `PAT_NOT_ALLOWED`, and creating one answers 403. Tokens are
   never revoked by the setting: switching back makes them work again. The
   admin Settings page keeps the setting and refuses to change it.
+- **Approve an MCP app in the browser.** When an app connects with SSO, ASM
+  shows an approval page: the app (known, added by your administrator, or
+  unknown), where access goes, the account you are signed in as ("Not you?"
+  switches it), a box to let the app change and delete files (unticked, so the
+  app can only read), and when the connection ends (7 days by default, not
+  extended by use). Approving needs a sign-in from the last 15 minutes ("Confirm
+  it's you"). A busy server keeps the request for a retry. Expired, already
+  answered and refused requests explain what
+  happened and what to do; so does `/oauth/error`.
+- **Connected apps on the MCP tokens page**, above the personal tokens: each
+  app's access, where it sends access, last use, its effective expiry and
+  state (a lowered `grant_days`, ended sessions or a policy change show at
+  once, with the reason), with Disconnect. `/api/me` reports `mcp`
+  (`enabled`, `connect_apps`, `personal_tokens`) and `session_amr` (how the
+  session signed in, so "Confirm it's you" repeats a password sign-in while SSO
+  is down) for these pages.
+- **The MCP tokens page explains refused personal tokens** with a banner (the
+  tokens are kept; connect with SSO instead when it is on) and disables Create.
 - **`asm db downgrade --to <revision> [--yes]`** downgrades the schema for an
   older release, with ASM stopped, and prints what it dropped. Going back to
   1.7.x needs `asm db downgrade --to c131a001` first
