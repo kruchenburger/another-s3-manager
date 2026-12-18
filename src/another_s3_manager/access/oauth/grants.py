@@ -9,12 +9,13 @@ import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import and_, delete, func, or_, select
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.orm import selectinload
 
 from another_s3_manager.access import users
 from another_s3_manager.access.errors import AuthenticationError
 from another_s3_manager.access.policies import DEFAULT_TOKEN_READ_BYTES
+from another_s3_manager.database import session_scope
 from another_s3_manager.models import OAuthGrant, User
 
 from . import clients
@@ -117,7 +118,9 @@ def check(grant: GrantFacts, user: dict | None, settings: OAuthSettings, config:
         return "account"
     try:  # 4
         service.principal_for(user["id"], expected_identity=(grant.user_id, grant.auth_generation), _snapshot=user)
-    except AuthenticationError:
+    except AuthenticationError as error:
+        if error.code == "SSO_AUTHZ_EXPIRED":
+            return _sso_freshness_reason(grant, user, settings)
         return "account"
     if user["session_epoch"] != grant.session_epoch:  # 5
         return "session_epoch"
@@ -134,6 +137,20 @@ def check(grant: GrantFacts, user: dict | None, settings: OAuthSettings, config:
     return None
 
 
+def _sso_freshness_reason(grant: GrantFacts, user: dict, settings: OAuthSettings) -> str:
+    """An expired SSO sync window ends the grant (condition 4) under its own reason.
+
+    The window is the web sign-in plus the session freshness, and the approval comes up to
+    `recent_sign_in_minutes` after that sign-in, so the window can close just before the
+    grant's own expiry: that is reported as `expired`, the natural end, not as a sync change.
+    """
+    deadline = utc(user.get("sso_authz_valid_until"))
+    natural_end = effective_expiry(grant, settings) - timedelta(minutes=settings.recent_sign_in_minutes)
+    if isinstance(deadline, datetime) and deadline >= natural_end:
+        return "expired"
+    return "sso_freshness"
+
+
 def _user_snapshot(session, user_id: int) -> dict | None:
     row = session.execute(select(User).options(selectinload(User.roles)).where(User.id == user_id)).scalar_one_or_none()
     return users._user_to_dict(users.materialize_generation(session, row)) if row is not None else None
@@ -145,13 +162,34 @@ def _revoke(row: OAuthGrant, reason: str, now: datetime) -> None:
         row.revoked_reason = reason[:32]
 
 
-def _live(now: datetime):
-    return and_(OAuthGrant.revoked_at.is_(None), OAuthGrant.expires_at > now)
+def _read_user(session, user_id: int) -> tuple[dict | None, bool]:
+    """A fresh user snapshot without the writer lock: (snapshot, usable).
+
+    A legacy row without an account generation needs the writer (materialize_generation
+    writes), so it is reported unusable and the caller takes the locked path.
+    """
+    row = session.execute(select(User).options(selectinload(User.roles)).where(User.id == user_id)).scalar_one_or_none()
+    if row is None:
+        return None, True
+    if row.auth_generation is None:
+        return None, False
+    return users._user_to_dict(row), True
 
 
-def count_live(user_id: int, now: datetime) -> int:
-    with users.write_scope() as session:
-        return session.scalar(select(func.count(OAuthGrant.id)).where(OAuthGrant.user_id == user_id, _live(now)))
+def _live(now: datetime, settings: OAuthSettings):
+    """Grants that count toward the limit: not revoked and not past their effective expiry."""
+    return and_(
+        OAuthGrant.revoked_at.is_(None),
+        OAuthGrant.expires_at > now,
+        OAuthGrant.created_at > now - timedelta(days=settings.grant_days),
+    )
+
+
+def count_live(user_id: int, now: datetime, settings: OAuthSettings) -> int:
+    with session_scope() as session:
+        return session.scalar(
+            select(func.count(OAuthGrant.id)).where(OAuthGrant.user_id == user_id, _live(now, settings))
+        )
 
 
 def _purge(session, now: datetime) -> None:
@@ -184,7 +222,7 @@ def insert(new: NewGrant, settings: OAuthSettings, config: dict, now: datetime) 
         reason = check(new.facts, user, settings, config, now)
         if reason is None:
             live = session.scalar(
-                select(func.count(OAuthGrant.id)).where(OAuthGrant.user_id == new.facts.user_id, _live(now))
+                select(func.count(OAuthGrant.id)).where(OAuthGrant.user_id == new.facts.user_id, _live(now, settings))
             )
             if live >= MAX_LIVE_GRANTS_PER_USER:
                 reason = "grant_limit"
@@ -235,8 +273,73 @@ class Use:
 def use(grant_id: int, issued_at_us: int, settings: OAuthSettings, config: dict, now: datetime) -> Use:
     """Load the grant on every use (revocation is instant), check it, mark the successor used.
 
-    Raises GrantRefused; a revoking refusal is committed before the exception leaves.
+    No writer lock on the common path: one read, the check, and at most one conditional
+    UPDATE (a minute's `last_used_at`, or the first use after a rotation). A revocation
+    committed during the read counts as one that arrived just after this request, as on
+    the PAT path. Raises GrantRefused; a revoking refusal is committed before it leaves.
     """
+    with session_scope() as session:
+        row = session.get(OAuthGrant, grant_id)
+        if row is None:
+            raise GrantRefused("unknown_grant")
+        user, usable = _read_user(session, row.user_id)
+        grant = facts(row)
+        seen_rotated_at = row.refresh_rotated_at
+        successor_used = row.refresh_successor_used
+        last_used = utc(row.last_used_at)
+        result = Use(
+            GrantToken(row.id, "mcp:write" not in row.scope.split()), user, row.client_kind, row.client_id, row.amr
+        )
+    if not usable:
+        # Outside the read transaction: never hold a reader while waiting for the writer.
+        return _use_locked(grant_id, issued_at_us, settings, config, now)
+    refusal = check(grant, user, settings, config, now)
+    if refusal is not None:
+        if refusal not in KEEP_ON_REFUSAL:
+            revoke(grant_id, refusal, now)
+        raise GrantRefused(refusal)
+    mark_successor = (
+        seen_rotated_at is not None and not successor_used and issued_at_us >= to_microseconds(seen_rotated_at)
+    )
+    touch = last_used is None or last_used < now - LAST_USED_THROTTLE
+    if mark_successor or touch:
+        _record_use(grant_id, seen_rotated_at if mark_successor else None, touch, now)
+    return result
+
+
+def _record_use(grant_id: int, seen_rotated_at, touch: bool, now: datetime) -> None:
+    """Conditional UPDATEs without the writer lock (like the PAT `touch_last_used`).
+
+    The successor flag is set only while `refresh_rotated_at` is still the value this
+    request read: a rotation committed in between gets a fresh successor, which an older
+    generation's access token must never mark as used.
+    """
+    with session_scope() as session:
+        if seen_rotated_at is not None:
+            session.execute(
+                update(OAuthGrant)
+                .where(
+                    OAuthGrant.id == grant_id,
+                    OAuthGrant.revoked_at.is_(None),
+                    OAuthGrant.refresh_rotated_at == seen_rotated_at,
+                )
+                .values(refresh_successor_used=True),
+                execution_options={"synchronize_session": False},
+            )
+        if touch:
+            session.execute(
+                update(OAuthGrant)
+                .where(
+                    OAuthGrant.id == grant_id,
+                    or_(OAuthGrant.last_used_at.is_(None), OAuthGrant.last_used_at < now - LAST_USED_THROTTLE),
+                )
+                .values(last_used_at=now),
+                execution_options={"synchronize_session": False},
+            )
+
+
+def _use_locked(grant_id: int, issued_at_us: int, settings: OAuthSettings, config: dict, now: datetime) -> Use:
+    """The serialized path for an account row that still needs its generation materialized."""
     refusal = None
     with users.write_scope() as session:
         row = session.get(OAuthGrant, grant_id)
@@ -291,6 +394,9 @@ def rotate(
     `concurrent` without revoking and without issuing anything; any other previous-token
     presentation is reuse and revokes the grant.
     """
+    # An unknown token never takes the writer lock (anonymous endpoint, S6).
+    if find_by_refresh(presented_hash) is None:
+        raise GrantRefused("unknown_refresh_token")
     refusal = None
     with users.write_scope() as session:
         row = session.execute(select(OAuthGrant).where(OAuthGrant.refresh_hash == presented_hash)).scalar_one_or_none()
@@ -333,12 +439,13 @@ def rotate(
             elif refusal is None:
                 granted = row.scope.split()
                 if scope is not None:
+                    # The intersection with the asked scope: a client resending its original wider
+                    # request after a read-only consent keeps working. Narrowing is for good (the
+                    # access token carries no scope); an empty intersection is refused.
                     asked = scope.split()
-                    if not asked or any(item not in granted for item in asked):
+                    granted = [item for item in granted if item in asked]
+                    if not granted:
                         refusal = "invalid_scope"
-                    else:
-                        # A narrower scope narrows the grant for good (the access token carries none).
-                        granted = [item for item in granted if item in asked]
                 if refusal is None:
                     row.scope = " ".join(granted)
                     row.refresh_prev_hash = row.refresh_hash
@@ -352,8 +459,8 @@ def rotate(
 
 
 def find_by_refresh(presented_hash: str) -> int | None:
-    """The grant a current or previous refresh token belongs to (RFC 7009 revocation)."""
-    with users.write_scope() as session:
+    """The grant a current or previous refresh token belongs to; a read without the writer lock."""
+    with session_scope() as session:
         return session.scalar(
             select(OAuthGrant.id).where(
                 or_(OAuthGrant.refresh_hash == presented_hash, OAuthGrant.refresh_prev_hash == presented_hash)
@@ -362,13 +469,13 @@ def find_by_refresh(presented_hash: str) -> int | None:
 
 
 def client_of(grant_id: int) -> str | None:
-    with users.write_scope() as session:
+    with session_scope() as session:
         return session.scalar(select(OAuthGrant.client_id).where(OAuthGrant.id == grant_id))
 
 
 def list_for_user(user_id: int) -> list[dict]:
     """The user's connected apps, newest use first (C14); revoked and expired rows included."""
-    with users.write_scope() as session:
+    with session_scope() as session:
         rows = session.scalars(select(OAuthGrant).where(OAuthGrant.user_id == user_id)).all()
         items = [
             {

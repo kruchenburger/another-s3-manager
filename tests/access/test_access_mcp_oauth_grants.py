@@ -355,7 +355,10 @@ def test_refresh_may_narrow_but_never_widen(oauth_on):
     first = _connected(_actor())
     narrowed = _refresh(first["refresh_token"], scope="mcp:read")
     assert narrowed["scope"] == "mcp:read" and _use(narrowed["access_token"]).token.is_read_only is True
-    assert _token_error(_refresh, narrowed["refresh_token"], scope="mcp:read mcp:write") == "invalid_scope"
+    # A wider request keeps the intersection (clients resend their original scope); never widens.
+    again = _refresh(narrowed["refresh_token"], scope="mcp:read mcp:write")
+    assert again["scope"] == "mcp:read"
+    assert _token_error(_refresh, again["refresh_token"], scope="mcp:write") == "invalid_scope"
 
 
 def test_refresh_by_another_client_is_refused(oauth_on):
@@ -376,13 +379,13 @@ def test_token_kinds_do_not_cross(oauth_on):
 @pytest.mark.parametrize("kind", ["access_token", "refresh_token"])
 def test_revoking_either_token_revokes_the_grant(oauth_on, kind):
     body = _connected(_actor())
-    access.revoke_oauth_token([("token", body[kind]), ("client_id", CLIENT)])
+    access.revoke_oauth_token([("token", body[kind]), ("client_id", CLIENT)], IP)
     assert _refused(body["access_token"]) == "oauth_invalid_token"
     assert _grant_row()[0] == "client_revoked"
 
 
 def test_unknown_token_revocation_is_silent(oauth_on):
-    access.revoke_oauth_token([("token", "nonsense")])
+    access.revoke_oauth_token([("token", "nonsense")], IP)
 
 
 def test_connected_apps_list_and_disconnect(oauth_on):
@@ -476,3 +479,222 @@ def test_expired_access_token_is_refused(oauth_on, monkeypatch):
     monkeypatch.setattr(flow, "_now", lambda: later)
     assert _refused(body["access_token"]) == "oauth_invalid_token"
     assert _grant_row()[0] is None
+
+
+# --- condition 7 and the client re-check (spec 12, S4.3) ------------------------------------
+
+
+@pytest.mark.parametrize(
+    "policy,admin,revoked",
+    [("all", False, False), ("admins", False, True), ("admins", True, False), ("off", True, True)],
+)
+def test_local_login_policy_revokes_password_grants(oauth_on, policy, admin, revoked):
+    body = _connected(_actor("root" if admin else "alice", admin=admin))
+    oauth_on.setenv("LOCAL_LOGIN", policy)
+    if revoked:
+        assert _refused(body["access_token"]) == "oauth_invalid_token"
+        assert _grant_row()[0] == "local_login"
+    else:
+        assert _use(body["access_token"]).kind == "oauth"
+
+
+def _connect_cimd(monkeypatch):
+    from another_s3_manager.access.oauth import cimd
+
+    document = {
+        "client_id": "https://claude.ai/client",
+        "client_name": "Claude",
+        "redirect_uris": ["https://claude.ai/api/callback"],
+    }
+    monkeypatch.setattr(cimd, "_download", lambda url: document)
+    start = _authorize(client_id="https://claude.ai/client", redirect_uri="https://claude.ai/api/callback")
+    redirect = access.decide_authorization(_actor(), start.request_id, start.binding, approve=True, allow_write=True)
+    code = parse_qs(urlsplit(redirect).query)["code"][0]
+    return _exchange(code, client_id="https://claude.ai/client", redirect_uri="https://claude.ai/api/callback")
+
+
+def test_switching_to_configured_mode_revokes_cimd_grants(monkeypatch):
+    _configure(monkeypatch)
+    body = _connect_cimd(monkeypatch)
+    _configure(monkeypatch, clients_allowed="configured")
+    assert _refused(body["access_token"]) == "oauth_invalid_token"
+    assert _grant_row()[0] == "client_policy"
+
+
+def test_untrusting_a_host_revokes_its_known_grants(monkeypatch):
+    _configure(monkeypatch)
+    body = _connect_cimd(monkeypatch)
+    _configure(monkeypatch, trusted_client_hosts=["vscode.dev"])
+    assert _refused(body["access_token"]) == "oauth_invalid_token"
+    assert _grant_row()[0] == "client_policy"
+
+
+# --- races (6.3, P1-1) -------------------------------------------------------------------
+
+
+def test_two_refreshes_at_once_one_wins_and_nothing_is_revoked(oauth_on):
+    import threading
+
+    first = _connected(_actor())
+    barrier = threading.Barrier(2)
+    outcomes = []
+
+    def refresh():
+        barrier.wait()
+        try:
+            outcomes.append(_refresh(first["refresh_token"])["scope"])
+        except access.OAuthError as error:
+            outcomes.append(error.code)
+
+    threads = [threading.Thread(target=refresh) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sorted(outcomes) == ["invalid_grant", "mcp:read mcp:write"]
+    assert _grant_row()[0] is None
+
+
+def test_a_rotation_during_use_keeps_its_successor_unused(oauth_on, monkeypatch):
+    """The use path reads without a lock; a rotation that commits between its read and its
+    UPDATE must not get its fresh successor marked used by the older generation's token."""
+    first = _connected(_actor())
+    second = _refresh(first["refresh_token"])
+    original = grants.check
+    rotated = {}
+
+    def check_with_a_rotation_in_between(*args, **kwargs):
+        if not rotated:
+            rotated["started"] = True  # the rotation runs this check too
+            rotated["third"] = _refresh(second["refresh_token"])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(grants, "check", check_with_a_rotation_in_between)
+    _use(second["access_token"])
+    monkeypatch.setattr(grants, "check", original)
+    with session_scope() as session:
+        assert session.execute(select(OAuthGrant.refresh_successor_used)).scalar_one() is False
+    # The previous token (second) inside the window with an unused successor: refused, not revoked.
+    assert _token_error(_refresh, second["refresh_token"]) == "invalid_grant"
+    assert _grant_row()[0] is None
+    assert _use(rotated["third"]["access_token"]).kind == "oauth"
+
+
+def test_use_takes_no_writer_lock(oauth_on, monkeypatch):
+    from another_s3_manager.access import users as access_users
+
+    body = _connected(_actor())
+    _use(body["access_token"])  # first use records last_used_at
+
+    def no_writer():
+        raise AssertionError("the use path took the writer lock")
+
+    monkeypatch.setattr(access_users, "write_scope", no_writer)
+    assert _use(body["access_token"]).kind == "oauth"
+
+
+# --- inline purge (6.5) --------------------------------------------------------------------
+
+
+def test_inline_purge_removes_only_old_rows_in_batches(oauth_on, monkeypatch):
+    actor = _actor()
+    now = datetime.now(UTC)
+    old, recent = now - timedelta(days=31), now - timedelta(days=29)
+
+    def add(name, **times):
+        with session_scope() as session:
+            session.add(
+                OAuthGrant(
+                    user_id=actor["id"],
+                    auth_generation=actor["auth_generation"],
+                    session_epoch=actor["session_epoch"],
+                    amr="pwd",
+                    client_id=CLIENT,
+                    client_kind="configured",
+                    client_name=name,
+                    redirect_host="loopback",
+                    scope="mcp:read",
+                    resource=PUBLIC + "/mcp",
+                    refresh_hash=hashlib.sha256(name.encode()).hexdigest(),
+                    created_at=times.get("created_at", old - timedelta(days=7)),
+                    expires_at=times["expires_at"],
+                    revoked_at=times.get("revoked_at"),
+                    revoked_reason="test" if times.get("revoked_at") else None,
+                )
+            )
+
+    add("revoked-old-1", expires_at=now + timedelta(days=1), revoked_at=old, created_at=now)
+    add("revoked-old-2", expires_at=now + timedelta(days=1), revoked_at=old, created_at=now)
+    add("revoked-recent", expires_at=now + timedelta(days=1), revoked_at=recent, created_at=now)
+    add("expired-recent", expires_at=recent)
+    monkeypatch.setattr(grants, "PURGE_BATCH", 1)
+
+    def names():
+        with session_scope() as session:
+            return sorted(session.scalars(select(OAuthGrant.client_name)).all())
+
+    _connected(actor)
+    assert len([n for n in names() if n.startswith("revoked-old")]) == 1
+    _connected(actor)
+    assert names() == ["CLI", "CLI", "expired-recent", "revoked-recent"]
+
+
+# --- anonymous endpoint limits (S6) -----------------------------------------------------------
+
+
+def test_revocation_is_rate_limited_per_ip(oauth_on, monkeypatch):
+    from another_s3_manager.access.oauth import limits
+
+    monkeypatch.setattr(limits, "revoke_limiter", limits.RateLimiter(2))
+    access.revoke_oauth_token([("token", "x")], IP)
+    access.revoke_oauth_token([("token", "x")], IP)
+    assert _token_error(access.revoke_oauth_token, [("token", "x")], IP) == "rate_limited"
+    access.revoke_oauth_token([("token", "x")], "198.51.100.1")
+
+
+def test_token_limit_also_binds_per_ip_across_client_ids(oauth_on, monkeypatch):
+    from another_s3_manager.access.oauth import limits
+
+    monkeypatch.setattr(limits, "token_ip_limiter", limits.RateLimiter(2))
+    for index in range(2):
+        form = [("grant_type", "refresh_token"), ("client_id", f"adm_x{index}"), ("refresh_token", "x")]
+        assert _token_error(access.exchange_token, form, IP) == "invalid_grant"
+    form = [("grant_type", "refresh_token"), ("client_id", "adm_x9"), ("refresh_token", "x")]
+    assert _token_error(access.exchange_token, form, IP) == "rate_limited"
+
+
+def test_unknown_refresh_token_takes_no_writer_lock(oauth_on, monkeypatch):
+    from another_s3_manager.access import users as access_users
+    from another_s3_manager.access.oauth import tokens
+
+    monkeypatch.setattr(access_users, "write_scope", lambda: pytest.fail("writer lock for an unknown token"))
+    assert _token_error(_refresh, tokens.new_refresh()[0]) == "invalid_grant"
+    access.revoke_oauth_token([("token", tokens.new_refresh()[0])], IP)
+
+
+def test_a_full_store_sends_busy_back_to_the_client(oauth_on, monkeypatch):
+    monkeypatch.setattr(pending, "MAX_PENDING", 0)
+    with pytest.raises(access.OAuthError) as error:
+        _authorize()
+    assert error.value.code == "BUSY" and error.value.redirectable
+    query = parse_qs(urlsplit(error.value.redirect).query)
+    assert error.value.redirect.startswith("http://127.0.0.1:33418/callback?")
+    assert query["error"] == ["temporarily_unavailable"] and query["state"] == ["st"]
+
+
+def test_a_pat_that_happens_to_start_like_an_access_token_stays_a_pat(oauth_on):
+    with pytest.raises(access.AuthenticationError) as error:
+        access.authenticate_mcp_bearer("Bearer as3m_oat_" + "x" * 34, config.load_config)
+    assert error.value.code != "oauth_invalid_token"
+
+
+def test_sso_window_closing_at_the_grant_end_reads_expired():
+    from another_s3_manager.access.oauth.settings import OAuthSettings
+
+    settings = OAuthSettings(True, PUBLIC, "known", frozenset(), {}, 7, 60, 15, True)
+    now = datetime.now(UTC)
+    grant = grants.GrantFacts(1, "g", 0, "oidc", CLIENT, "configured", PUBLIC + "/mcp", now, now + timedelta(days=7))
+    near_end = {"sso_authz_valid_until": now + timedelta(days=7) - timedelta(minutes=10)}
+    early = {"sso_authz_valid_until": now + timedelta(days=2)}
+    assert grants._sso_freshness_reason(grant, near_end, settings) == "expired"
+    assert grants._sso_freshness_reason(grant, early, settings) == "sso_freshness"

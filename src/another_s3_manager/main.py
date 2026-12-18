@@ -3235,7 +3235,7 @@ async def oauth_revoke(request: Request):
     """RFC 7009: either token kind revokes the whole grant; always 200."""
     pairs = await _form_pairs(request)
     try:
-        await run_in_threadpool(access_service.revoke_oauth_token, pairs or [])
+        await run_in_threadpool(access_service.revoke_oauth_token, pairs or [], _client_ip(request))
     except access_service.OAuthError as error:
         return _oauth_answer(error, "token")
     return Response(status_code=200, headers=_OAUTH_TOKEN_HEADERS)

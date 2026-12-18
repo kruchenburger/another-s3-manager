@@ -72,7 +72,7 @@ def resolve(client_id: str, settings: OAuthSettings) -> Client:
         return Client(client_id, kind, clean_name(entry.name, client_id), entry.redirect_uris, None)
     host = cimd.client_id_host(client_id)
     try:
-        document = cimd.fetch(client_id)
+        document = cimd.fetch(client_id, trusted=kind == "known")
     except cimd.DocumentUnavailable:
         raise OAuthError("CLIENT_DOCUMENT_UNAVAILABLE", "The app's description could not be loaded.") from None
     trusted = kind == "known"

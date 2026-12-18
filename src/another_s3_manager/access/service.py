@@ -1178,10 +1178,12 @@ def authenticate_mcp_bearer(authorization: str, config_loader: Callable[[], dict
     AuthenticationError; the MCP adapter answers HTTP 401 for all of them.
     """
     from .oauth import flow
-    from .oauth.tokens import ACCESS_PREFIX
+    from .oauth.tokens import ACCESS_PREFIX, ACCESS_TOKEN_LENGTH
 
-    if authorization.startswith("Bearer " + ACCESS_PREFIX):
-        return flow.authenticate_access_token(authorization[len("Bearer ") :], config_loader)
+    token = authorization[len("Bearer ") :] if authorization.startswith("Bearer ") else ""
+    # The length too: a PAT (as3m_ + 43 characters) may begin with as3m_oat_ by chance.
+    if token.startswith(ACCESS_PREFIX) and len(token) == ACCESS_TOKEN_LENGTH:
+        return flow.authenticate_access_token(token, config_loader)
     return authenticate_bearer(authorization, config_loader)
 
 
@@ -1237,10 +1239,10 @@ def exchange_token(form, client_ip: str) -> dict:
     return flow.exchange_token(form, client_ip)
 
 
-def revoke_oauth_token(form) -> None:
+def revoke_oauth_token(form, client_ip: str) -> None:
     from .oauth import flow
 
-    flow.revoke_token(form)
+    flow.revoke_token(form, client_ip)
 
 
 def list_connected_apps(actor: dict) -> list[dict]:

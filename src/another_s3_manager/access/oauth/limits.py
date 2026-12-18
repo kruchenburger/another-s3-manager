@@ -12,6 +12,10 @@ from collections import OrderedDict
 
 AUTHORIZE_PER_MINUTE = 30
 TOKEN_PER_MINUTE = 60
+# The token endpoint also counts per IP alone: `client_id` is attacker-chosen, so a key of
+# client_id+IP alone would hand every made-up id a fresh budget.
+TOKEN_PER_IP_PER_MINUTE = 120
+REVOKE_PER_MINUTE = 60
 MAX_KEYS = 10_000
 
 
@@ -51,3 +55,5 @@ class RateLimiter:
 
 authorize_limiter = RateLimiter(AUTHORIZE_PER_MINUTE)
 token_limiter = RateLimiter(TOKEN_PER_MINUTE)
+token_ip_limiter = RateLimiter(TOKEN_PER_IP_PER_MINUTE)
+revoke_limiter = RateLimiter(REVOKE_PER_MINUTE)

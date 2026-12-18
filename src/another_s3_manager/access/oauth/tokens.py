@@ -22,7 +22,8 @@ REFRESH_PREFIX = "as3m_ort_"
 _INFO = b"asm-mcp-oauth-access-v1"
 _BODY = struct.Struct(">QQQ")
 _MAC_BYTES = 32
-_ENCODED_LENGTH = len(ACCESS_PREFIX) + 75  # 56 bytes, base64url without padding
+ACCESS_TOKEN_LENGTH = len(ACCESS_PREFIX) + 75  # 56 bytes, base64url without padding
+_ENCODED_LENGTH = ACCESS_TOKEN_LENGTH
 _REFRESH_LENGTH = len(REFRESH_PREFIX) + 43
 
 

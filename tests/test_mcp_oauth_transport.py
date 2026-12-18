@@ -353,3 +353,45 @@ def test_read_only_grant_has_its_own_refusal():
     with pytest.raises(McpError) as pat:
         assert_write_allowed(Pat(), "upload_file", {})
     assert pat.value.code != "READ_ONLY_GRANT"
+
+
+def test_read_only_grant_cannot_upload_over_the_transport(client, monkeypatch):
+    from another_s3_manager import mcp_server
+    from another_s3_manager.mcp_server import _BearerChallengeMiddleware, _RequestCaptureMiddleware
+    from tests.test_mcp_auth_per_request import _open_session
+    from tests.test_mcp_protocol import _build_protocol_test_app, _parse_sse_json
+
+    def no_storage(*args, **kwargs):
+        raise AssertionError("storage was reached")
+
+    for name in dir(mcp_server):
+        if name.startswith(("upload_object", "put_object")):
+            monkeypatch.setattr(mcp_server, name, no_storage)
+    tokens = _connect(client, write=False)
+    bearer = {"Authorization": "Bearer " + tokens["access_token"]}
+    upload = {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": {
+            "name": "upload_file",
+            "arguments": {"role": "Default", "bucket": "b", "path": "x.txt", "content_base64": "aGk="},
+        },
+    }
+    app = _RequestCaptureMiddleware(_BearerChallengeMiddleware(_build_protocol_test_app().app))
+    with TestClient(app) as mcp_client:
+        session = _open_session(mcp_client, bearer)
+        response = mcp_client.post("/", headers={**MCP_HEADERS, **session, **bearer}, json=upload)
+    result = _parse_sse_json(response.text)["result"]
+    assert result["isError"] is True
+    assert "READ_ONLY_GRANT" in result["content"][0]["text"]
+
+
+def test_a_newer_authorize_overwrites_the_binding(client):
+    actor = _signed_in(client)
+    first = _request_id(_authorize(client))
+    second = _request_id(_authorize(client))
+    old = client.get("/api/oauth/request", headers={"X-CSRF-Token": actor["csrf_token"], "X-OAuth-Request": first})
+    assert old.status_code == 403 and old.json()["detail"]["code"] == "OAUTH_OTHER_BROWSER"
+    new = client.get("/api/oauth/request", headers={"X-CSRF-Token": actor["csrf_token"], "X-OAuth-Request": second})
+    assert new.status_code == 200

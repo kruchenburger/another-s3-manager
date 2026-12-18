@@ -369,6 +369,8 @@ def isolated_environment(monkeypatch, tmp_path, request):
     pending.store.reset()
     limits.authorize_limiter.reset()
     limits.token_limiter.reset()
+    limits.token_ip_limiter.reset()
+    limits.revoke_limiter.reset()
     cimd.reset()
     cimd._transport = None
     monkeypatch.delenv("ADMIN_PASSWORD_FORCE", raising=False)

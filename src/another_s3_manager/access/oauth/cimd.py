@@ -48,6 +48,8 @@ class Document:
 _cache: "OrderedDict[str, tuple[float, Document | None]]" = OrderedDict()
 _cache_lock = threading.Lock()
 _slots = threading.BoundedSemaphore(MAX_CONCURRENT_FETCHES)
+# Trusted hosts get their own slots: slow unknown hosts in `any` mode cannot starve them.
+_trusted_slots = threading.BoundedSemaphore(2)
 # Tests inject an httpx transport here; production always uses the pinned transport.
 _transport = None
 _clock = time.monotonic
@@ -101,7 +103,7 @@ def _validate(url: str, body: dict) -> Document:
     return Document(url, tuple(uris), name if isinstance(name, str) else None)
 
 
-def fetch(url: str) -> Document:
+def fetch(url: str, *, trusted: bool = False) -> Document:
     """The validated document for a syntactically valid `client_id` (cached), or DocumentUnavailable.
 
     Callers apply the client policy first: an untrusted host is never fetched in `known` mode.
@@ -114,7 +116,8 @@ def fetch(url: str) -> Document:
             if cached[1] is None:
                 raise DocumentUnavailable("cached_failure")
             return cached[1]
-    if not _slots.acquire(blocking=False):
+    slots = _trusted_slots if trusted else _slots
+    if not slots.acquire(blocking=False):
         raise DocumentUnavailable("busy")
     try:
         try:
@@ -129,7 +132,7 @@ def fetch(url: str) -> Document:
         _remember(url, document, SUCCESS_TTL)
         return document
     finally:
-        _slots.release()
+        slots.release()
 
 
 def _remember(url: str, document: Document | None, ttl: float) -> None:

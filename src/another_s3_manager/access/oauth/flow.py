@@ -254,7 +254,14 @@ def start_authorization(params: Iterable[tuple[str, str]], client_ip: str) -> Au
         )
     except pending.StoreFull:
         record("authorize", "busy", **_client_fields(client.client_id, client.kind))
-        raise _page_error("BUSY", "Too many sign-ins are in progress; try again in a minute.") from None
+        # The redirect is validated by now: the error goes back to the client (RFC 6749 §4.1.2.1).
+        params = {"error": "temporarily_unavailable", "state": state, "iss": settings.public_url}
+        raise OAuthError(
+            "BUSY",
+            "Too many sign-ins are in progress; try again in a minute.",
+            redirectable=True,
+            redirect=redirects.with_query(redirect_uri, params),
+        ) from None
     record("authorize", "ok", **_client_fields(client.client_id, client.kind))
     return AuthorizationStart(request_id, binding)
 
@@ -295,7 +302,7 @@ def _connect_refusal(actor, request, settings, config, now) -> str | None:
 
     current = service.principal_for(actor["id"], expected_identity=(actor["id"], actor["auth_generation"])).user
     reason = grants.check(_session_facts(actor, request, settings, now), current, settings, config, now)
-    if reason is None and grants.count_live(actor["id"], now) >= grants.MAX_LIVE_GRANTS_PER_USER:
+    if reason is None and grants.count_live(actor["id"], now, settings) >= grants.MAX_LIVE_GRANTS_PER_USER:
         reason = "grant_limit"
     return reason
 
@@ -426,7 +433,7 @@ def exchange_token(form: Iterable[tuple[str, str]], client_ip: str) -> dict:
     if not isinstance(client_id, str) or not clients.syntax_ok(client_id):
         raise _token_error("invalid_request", "client_id is required.")
     key = f"{client_id}\0{client_ip}"
-    if not limits.token_limiter.allow(key):
+    if not limits.token_ip_limiter.allow("ip:" + client_ip) or not limits.token_limiter.allow(key):
         record("token", "rate_limited")
         raise _token_error("rate_limited", "Too many token requests; retry in a minute.")
     if not available(settings, config):
@@ -537,9 +544,12 @@ def _refresh(values: dict, client_id: str, settings: OAuthSettings, config: dict
 # ---------------------------------------------------------------------------
 
 
-def revoke_token(form: Iterable[tuple[str, str]]) -> None:
+def revoke_token(form: Iterable[tuple[str, str]], client_ip: str) -> None:
     """Either token kind revokes the whole grant. Always succeeds from the client's view."""
     settings, _config = _require_available()
+    if not limits.revoke_limiter.allow("ip:" + client_ip):
+        record("revoke", "rate_limited")
+        raise _token_error("rate_limited", "Too many revocation requests; retry in a minute.")
     try:
         values = _single_values(form, lambda: _token_error("invalid_request"))
     except OAuthError:
