@@ -89,6 +89,7 @@ def load_config(force_reload: bool = False) -> Dict[str, Any]:
         # Default config if file doesn't exist
         default_config = _get_default_config()
         access.oidc_settings(default_config)
+        access.mcp_oauth_settings(default_config)
         _check_env_role_conflicts(default_config)
         if not _config_cache:
             _config_cache = default_config
@@ -125,7 +126,7 @@ def load_config(force_reload: bool = False) -> Dict[str, Any]:
             if not isinstance(new_config, dict):
                 raise ValueError("Configuration must be an object")
             access.oidc_settings(new_config)
-            access.personal_tokens_policy(new_config)
+            access.mcp_oauth_settings(new_config)
             _check_env_role_conflicts(new_config)
             for role in new_config.get("roles", []):
                 name = role.get("name")
@@ -1005,7 +1006,7 @@ def _save_config_internal(config: Dict[str, Any], skip_migration: bool = False, 
         if not authoritative:
             config = _preserve_auth_fields(config, _config_cache)
         access.oidc_settings(config)
-        access.personal_tokens_policy(config)
+        access.mcp_oauth_settings(config)
         config = deepcopy(config)
         # Defensive: an environment role (and its secret) never reaches the file, even
         # through a load -> save round trip. Names only in the log.

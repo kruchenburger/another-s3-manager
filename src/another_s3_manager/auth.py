@@ -246,6 +246,38 @@ def clear_session_cookie(response) -> None:
     _delete_legacy_session_cookie(response)
 
 
+# MCP OAuth browser binding (S5): one cookie holds at most one pending authorization request,
+# so a newer authorize overwrites it. SameSite=Lax: the browser arrives by top-level navigation.
+_OAUTH_REQUEST_COOKIE = "asm_oauth_req"
+OAUTH_REQUEST_COOKIE_MAX_AGE = 600
+
+
+def oauth_request_cookie_name() -> str:
+    return cookie_name((_HOST_PREFIX if cookies_secure() else "") + _OAUTH_REQUEST_COOKIE)
+
+
+def oauth_request_cookie(request: Request) -> str | None:
+    return request.cookies.get(oauth_request_cookie_name())
+
+
+def set_oauth_request_cookie(response, value: str) -> None:
+    response.set_cookie(
+        oauth_request_cookie_name(),
+        value,
+        max_age=OAUTH_REQUEST_COOKIE_MAX_AGE,
+        httponly=True,
+        secure=cookies_secure(),
+        samesite="lax",
+        path="/",
+    )
+
+
+def clear_oauth_request_cookie(response) -> None:
+    response.delete_cookie(
+        oauth_request_cookie_name(), path="/", httponly=True, secure=cookies_secure(), samesite="lax"
+    )
+
+
 def oidc_transaction_cookies(request: Request) -> Dict[str, str]:
     """Transaction cookies under Access's names; cookies of the other mode or another base path are ignored."""
     prefix = (_HOST_PREFIX if cookies_secure() else "") + access.TX_COOKIE_PREFIX
