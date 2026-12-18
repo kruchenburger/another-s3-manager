@@ -35,6 +35,7 @@ export default defineConfig({
   testIgnore: [
     ...ministackIgnore,
     ...(!process.env.OIDC_E2E ? ["**/oidc-login.spec.ts"] : []),
+    ...(!process.env.OIDC_OAUTH_E2E ? ["**/oidc-oauth.spec.ts"] : []),
   ],
   outputDir: process.env.OIDC_E2E
     ? process.env.OIDC_PRIVATE_OUTPUT
@@ -57,7 +58,11 @@ export default defineConfig({
   projects: [
     {
       name: "chromium",
-      testIgnore: [...ministackIgnore, "**/oidc-login.spec.ts"],
+      testIgnore: [
+        ...ministackIgnore,
+        "**/oidc-login.spec.ts",
+        "**/oidc-oauth.spec.ts",
+      ],
       use: { ...devices["Desktop Chrome"] },
     },
     ...(process.env.OIDC_E2E
@@ -65,6 +70,17 @@ export default defineConfig({
           {
             name: "oidc",
             testMatch: "**/oidc-login.spec.ts",
+            use: {
+              ...devices["Desktop Chrome"],
+              trace: "off" as const,
+              video: "off" as const,
+              screenshot: "off" as const,
+            },
+          },
+          {
+            // The MCP OAuth round trip: a second phase of the same lane (1.8.0).
+            name: "oidc-oauth",
+            testMatch: "**/oidc-oauth.spec.ts",
             use: {
               ...devices["Desktop Chrome"],
               trace: "off" as const,
