@@ -118,10 +118,16 @@ export function OAuthConsentPage() {
   );
   const decision = useOAuthDecision(requestId);
 
-  // Drop the fragment from the address bar once the ID is stored.
+  const authError =
+    (me.error instanceof ApiError && me.error.isAuthError()) ||
+    (request.error instanceof ApiError && request.error.isAuthError()) ||
+    (decision.error instanceof ApiError && decision.error.isAuthError());
+
+  // Drop the fragment from the address bar once the ID is stored (not while the page
+  // is sending the visitor to sign in: that navigation wins).
   useEffect(() => {
-    if (location.hash) navigate(CONSENT_PATH, { replace: true });
-  }, [location.hash, navigate]);
+    if (location.hash && !authError) navigate(CONSENT_PATH, { replace: true });
+  }, [location.hash, authError, navigate]);
 
   const signOutAndContinue = () => {
     logout.mutate(undefined, {
@@ -167,10 +173,6 @@ export function OAuthConsentPage() {
     );
   };
 
-  const authError =
-    (me.error instanceof ApiError && me.error.isAuthError()) ||
-    (request.error instanceof ApiError && request.error.isAuthError()) ||
-    (decision.error instanceof ApiError && decision.error.isAuthError());
   if (authError) {
     return <Navigate to="/login" replace state={{ from: CONSENT_PATH }} />;
   }

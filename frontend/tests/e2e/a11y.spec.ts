@@ -16,6 +16,17 @@ test.describe("a11y baseline", () => {
     await expectNoSeriousAxeViolations(page, "/login");
   });
 
+  test("MCP app connection error page", async ({ page }) => {
+    await page.goto("/oauth/error?code=CLIENT_NOT_ALLOWED");
+    await expectNoSeriousAxeViolations(page, "/oauth/error");
+  });
+
+  test("MCP app consent page (no pending request)", async ({ page }) => {
+    await loginAsAdmin(page);
+    await page.goto("/oauth/consent");
+    await expectNoSeriousAxeViolations(page, "/oauth/consent");
+  });
+
   test("home (after login)", async ({ page }) => {
     await loginAsAdmin(page);
     await expectNoSeriousAxeViolations(page, "/");
