@@ -34,7 +34,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The body keeps the MCP code and message. MCP sign-in with SSO is off by
   default (`mcp_oauth.enabled`); when on, the challenge names the protected
   resource metadata URL. Tests `test_mcp_body_guard_does_not_reject_small_tool_calls`
-  and `test_bare_mcp_under_base_is_served_not_redirected` now send a token.
+  and `test_bare_mcp_under_base_is_served_not_redirected` now send a token, and
+  `test_authentication_delegates_to_access` stubs the new dispatcher. A base
+  path may no longer start with `oauth` or `.well-known`.
 
 ### Upgrade notes
 

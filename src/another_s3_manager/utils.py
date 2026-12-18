@@ -64,6 +64,9 @@ RESERVED_BASE_SEGMENTS = frozenset(
         "admin",
         "change-password",
         "api-tokens",
+        # MCP OAuth (1.8.0): /oauth/* and the RFC 8414 / RFC 9728 well-known documents.
+        "oauth",
+        ".well-known",
     }
 )
 _BASE_PATH_SEGMENT = re.compile(r"[A-Za-z0-9._~-]+")

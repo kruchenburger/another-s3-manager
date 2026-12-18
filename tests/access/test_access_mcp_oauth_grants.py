@@ -486,7 +486,8 @@ def test_expired_access_token_is_refused(oauth_on, monkeypatch):
 
 @pytest.mark.parametrize(
     "policy,admin,revoked",
-    [("all", False, False), ("admins", False, True), ("admins", True, False), ("off", True, True)],
+    # "off" needs a configured OIDC provider (config refuses it otherwise), so it is not here.
+    [("all", False, False), ("all", True, False), ("admins", False, True), ("admins", True, False)],
 )
 def test_local_login_policy_revokes_password_grants(oauth_on, policy, admin, revoked):
     body = _connected(_actor("root" if admin else "alice", admin=admin))

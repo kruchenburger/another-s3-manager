@@ -257,7 +257,8 @@ async def test_authentication_delegates_to_access(monkeypatch):
             ["Default"],
         )
 
-    monkeypatch.setattr(access, "authenticate_bearer", authenticate)
+    # Since 1.8.0 the one /mcp bearer dispatcher (PAT or OAuth) is authenticate_mcp_bearer.
+    monkeypatch.setattr(access, "authenticate_mcp_bearer", authenticate)
     result, user = await authenticate_mcp_request(SimpleNamespace(headers={"authorization": "Bearer as3m_example"}))
     assert result is token
     assert user == {
