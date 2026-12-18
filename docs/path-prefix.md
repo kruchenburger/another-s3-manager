@@ -55,12 +55,28 @@ startup.
 - FastAPI's `/teamx/docs` page loads but can't fetch its schema. The UI does
   not use it.
 
-## Single sign-on
+## Single sign-on and MCP apps
 
 `PUBLIC_URL` must include the prefix: `PUBLIC_URL=https://host/teamx`.
 Register `https://host/teamx/api/auth/oidc/callback` at the identity provider.
 When the two disagree, ASM refuses to start and prints the URL to register.
 See [single sign-on](sso.md).
+
+With [MCP app sign-in](mcp.md#sign-in-through-asm-oauth) on, apps look for two
+documents at the **host root**, outside the prefix. Route them to the instance
+unchanged (ASM logs both paths at startup):
+
+```nginx
+location = /.well-known/oauth-authorization-server/teamx {
+    proxy_pass http://asm-teamx:8080;
+}
+location = /.well-known/oauth-protected-resource/teamx/mcp {
+    proxy_pass http://asm-teamx:8080;
+}
+```
+
+Each instance answers only for its own prefix, so several instances on one
+host name each get their own pair.
 
 ## Allowed prefixes
 
@@ -69,7 +85,8 @@ See [single sign-on](sso.md).
 - At most 256 characters, the leading `/` included.
 - The first segment can't be a path ASM serves itself: `api`, `mcp`,
   `health`, `metrics`, `assets`, `favicon.ico`, `docs`, `redoc`,
-  `openapi.json`, `login`, `r`, `admin`, `change-password`, `api-tokens`.
+  `openapi.json`, `login`, `r`, `admin`, `change-password`, `api-tokens`,
+  `oauth`, `.well-known`.
   Letter case is ignored: `/API` is refused too.
 - An invalid prefix stops startup, and the log names the variable.
 

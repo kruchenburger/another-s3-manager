@@ -510,8 +510,8 @@ export interface ConnectedApp {
   revoked_at: string | null;
   revoked_reason: string | null;
   /** The effective state from the server's validity check (never revoking). */
-  status: "active" | "expired" | "ended";
-  /** Why an ended app stopped working: a stored revocation or a refused condition. */
+  status: "active" | "paused" | "expired" | "ended";
+  /** Why an ended or paused app does not work: a stored revocation or a refused condition. */
   ended_reason: string | null;
 }
 

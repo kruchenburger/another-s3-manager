@@ -207,7 +207,9 @@ is verified. Rules on any claim outside the allowlist above, including
 when the configuration is loaded or saved. Use a group or app-role claim for
 access instead.
 Reverse proxies must redact `code`, `state`, `token`, `id_token_hint`,
-`client_secret`, `code_verifier`, `refresh_token` and cookies. Application
+`client_secret`, `code_verifier`, `refresh_token`, the `Authorization` header
+and cookies. The same names cover MCP app sign-in (`/oauth/*`); its request ID
+travels in the URL fragment, which never reaches the proxy. Application
 redaction does not sanitize browser traces; do not collect authentication traces,
 videos, screenshots, raw network logs or HTML reports for OIDC smoke.
 
@@ -368,6 +370,30 @@ The same drawer shows the account's sign-in state and the one action it allows:
   tokens and every other field. The person's next SSO sign-in creates a new
   account.
 
+### MCP apps
+
+With [`mcp_oauth.enabled`](mcp.md#sign-in-through-asm-oauth), people connect
+MCP apps by signing in through SSO instead of pasting a personal token. The
+connection follows the account: what ends a web sign-in ends the app.
+
+- **Disable** ends every connected app of the account at its next request.
+  Enabling the account again does not bring them back.
+- **Unlink SSO** and linking end every connected app (both end all sessions).
+- **`LOCAL_LOGIN` tightened** ends apps that were approved after a password
+  sign-in, once the account may no longer sign in with a password. Apps
+  approved through SSO keep working.
+- **SSO access expiry** (`sync` mapping, 7 days after the last SSO sign-in)
+  ends the account's apps too. A connection lasts at most `grant_days`, so a
+  person removed from the IdP keeps MCP access for at most `grant_days` plus
+  `recent_sign_in_minutes` (7 days and 15 minutes by default). Disable the
+  account to cut it at once.
+- **IdP outage.** Connected apps keep working: refreshing a connection never
+  calls the IdP. New connections need a recent sign-in, so only accounts allowed
+  a password can connect, such as the break-glass admin under
+  `LOCAL_LOGIN=admins`.
+- `personal_tokens: admins` limits the personal tokens that bypass the IdP to
+  admins: [Limit who may use personal tokens](mcp.md#limit-who-may-use-personal-tokens).
+
 ### `email_linking`
 
 Pre-linking is off unless `config.json` says:
@@ -520,7 +546,7 @@ matching a display name/email.
 
 Release real-provider smoke covers Keycloak and Authentik only. Google/Entra
 recipes are not runtime verification claims. There is no UserInfo merge, no
-automatic or self-service linking, no RP logout and no MCP OAuth.
+automatic or self-service linking and no RP logout.
 
 ## Isolated, no-build release smoke
 
@@ -535,13 +561,13 @@ Offline tests do not prove that the stand has booted or login works.
 
 Selected against official sources on 2026-11-14; no image pulls/startup are implied:
 
-| Component                   | Pin and official reference                                                                                                                                                                                                                        |
-| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Keycloak                    | `quay.io/keycloak/keycloak:26.8.2` — [release](https://github.com/keycloak/keycloak/releases/tag/26.8.2); dev H2 persists in its own volume.                                                                                                      |
-| Authentik server and worker | `ghcr.io/goauthentik/server:2026.8.5` — [release](https://github.com/goauthentik/authentik/releases/tag/version%2F2026.8.5), [versioned Compose](https://github.com/goauthentik/authentik/blob/version/2026.8.5/lifecycle/container/compose.yml). |
-| PostgreSQL                  | `postgres:16.16-alpine3.23` — same major as the versioned Authentik Compose, exact tag from the [official image manifest](https://github.com/docker-library/official-images/blob/master/library/postgres).                                        |
-| ASM, seed, volume init      | Required `ASM_SMOKE_IMAGE`, the manager's tested remote-built OIDC image. No latest default or invented APP_VERSION.                                                                                                                              |
-| MinIO and client            | Unchanged digest pins from the [existing overlay](https://github.com/kruchenburger/another-s3-manager/blob/main/docker/docker-compose.minio.yml) and [seeder](https://github.com/kruchenburger/another-s3-manager/blob/main/scripts/ci/seed-minio.sh).                                                                                                                  |
+| Component                   | Pin and official reference                                                                                                                                                                                                                             |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Keycloak                    | `quay.io/keycloak/keycloak:26.8.2` — [release](https://github.com/keycloak/keycloak/releases/tag/26.8.2); dev H2 persists in its own volume.                                                                                                           |
+| Authentik server and worker | `ghcr.io/goauthentik/server:2026.8.5` — [release](https://github.com/goauthentik/authentik/releases/tag/version%2F2026.8.5), [versioned Compose](https://github.com/goauthentik/authentik/blob/version/2026.8.5/lifecycle/container/compose.yml).      |
+| PostgreSQL                  | `postgres:16.16-alpine3.23` — same major as the versioned Authentik Compose, exact tag from the [official image manifest](https://github.com/docker-library/official-images/blob/master/library/postgres).                                             |
+| ASM, seed, volume init      | Required `ASM_SMOKE_IMAGE`, the manager's tested remote-built OIDC image. No latest default or invented APP_VERSION.                                                                                                                                   |
+| MinIO and client            | Unchanged digest pins from the [existing overlay](https://github.com/kruchenburger/another-s3-manager/blob/main/docker/docker-compose.minio.yml) and [seeder](https://github.com/kruchenburger/another-s3-manager/blob/main/scripts/ci/seed-minio.sh). |
 
 Authentik's versioned Compose requires PostgreSQL, server and worker, without
 Redis. This OIDC stand needs no Docker socket/outpost. Source contracts:

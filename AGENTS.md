@@ -125,6 +125,26 @@ from the workspace root when shared tooling is required.
   videos/screenshots/HTML reports/raw logs uploaded, including failure/retry.
   Full suites/builds and image-size measurement remain remote CI obligations.
 
+## MCP OAuth (1.8.0, ASM-18)
+
+- Access owns it in `access/oauth/`: `settings` (the validated `mcp_oauth` view),
+  `clients`/`cimd`/`redirects` (client kinds, CIMD fetch, exact redirect matching),
+  `pending` (authorize requests and codes, in memory only, lost on restart),
+  `grants` (the `oauth_grants` table and the one validity check `grants.check`,
+  run on every use, refresh, redemption and decision), `tokens`, `limits` and `flow`.
+  Routes in `main.py` and `/mcp` are thin adapters over the Access root.
+- `mcp_oauth` keys: `enabled`, `clients_allowed` (`known`/`any`/`configured`),
+  `trusted_client_hosts`, `clients[]` (`adm_…`), `grant_days` (1–30, 7, a hard
+  limit from approval), `access_token_minutes`, `recent_sign_in_minutes`,
+  `allow_admin_accounts`, `personal_tokens`. File-managed; `MCP_OAUTH_ENABLED`
+  overrides `enabled`. Enabled needs `PUBLIC_URL`: https, plain http only on
+  `localhost`/`127.0.0.1`/`[::1]`; every emitted URL comes from it.
+- Off (or `mcp_enabled=false`) keeps grants: `/mcp` refuses them, refresh answers
+  `invalid_grant`, OAuth paths 404, Connected apps shows `paused` with Disconnect.
+- CI: `scripts/ci/run-oidc-e2e.sh` runs a second phase on `http://127.0.0.1:8080`
+  (the loopback exception) with the `oidc-oauth` Playwright project: authorize →
+  SSO → consent → PKCE token → `list_roles` → `READ_ONLY_GRANT` → Disconnect → 401.
+
 Lightweight web UI for managing files in S3 and S3-compatible storage.
 
 > **This is a public repository.** Never commit, push, or include in PR descriptions / commit messages / issue bodies any absolute paths from a developer's local filesystem (e.g. `D:\...`, `/Users/...`, `C:\...`, `/home/...`). Specs and plans for this project live out-of-repo per the shared workspace specs-and-plans contract — when referencing them in a PR description, use only the **relative tail** (e.g. `specs/2026-05-02-foo-design.md (out-of-repo)`), never the full absolute path. Personal directory structure leaking into a public repo is a privacy issue and looks unprofessional.
@@ -635,6 +655,7 @@ a release's docs, run the Docs workflow manually with its tag.
 | `METRICS_PASSWORD`                | No       | —                                       | Optional basic-auth password for `/metrics` (username `metrics`). If unset, endpoint is open                                                                                                            |
 | `S3MANAGER_COMPAT`                | No       | `auto`                                  | `auto` reads cloudlena/s3manager variables as read-only roles when an s3manager-specific one is set; `off` ignores them. Any other value stops startup                                                  |
 | `BASE_PATH`                       | No       | unset (root)                            | Serve under this path prefix, stripped or not by the proxy (`/teamx`). s3manager `ROOT_URL` is an alias while compat is active; both set and different, or an invalid value, stops startup              |
+| `MCP_OAUTH_ENABLED`               | No       | unset (file `mcp_oauth.enabled`)        | `true`/`false` only; overrides `mcp_oauth.enabled` in `config.json`. Enabled needs `PUBLIC_URL` (https, plain http only on loopback)                                                                    |
 | `ASM_ALLOWED_STORAGE_ORIGINS`     | No       | unset                                   | Unset or empty keeps compatible mode. Comma-separated origins or `none` enable strict checks on save and use. Proxied requests need a listed origin in strict mode.                                     |
 | `ASM_SSE_KEY_<ROLE>`              | No       | —                                       | SSE-C key (exactly 32 bytes) of the config.json role whose upper-cased name, other characters as `_`, is `<ROLE>`. Never stored or logged; renaming the role changes the variable                       |
 

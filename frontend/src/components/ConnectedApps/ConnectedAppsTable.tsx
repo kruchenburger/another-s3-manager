@@ -68,11 +68,13 @@ export function ConnectedAppsTable({
           // The server's effective state (the same check every use runs).
           const status = app.status;
           const active = status === "active";
+          // A paused app is kept and can still be cut off before OAuth comes back.
+          const canDisconnect = active || status === "paused";
           return (
             <Table.Tr key={app.id} c={active ? undefined : "dimmed"} className={classes.row}>
               <Table.Td>
                 <Stack gap={0}>
-                  <Text size="sm" style={active ? undefined : { textDecoration: "line-through" }}>
+                  <Text size="sm" style={canDisconnect ? undefined : { textDecoration: "line-through" }}>
                     {app.client_name}
                   </Text>
                   <Text size="xs" c="dimmed">
@@ -114,6 +116,14 @@ export function ConnectedAppsTable({
               <Table.Td>
                 {status === "active" && <Badge color="green">Active</Badge>}
                 {status === "expired" && <Badge color="gray">Expired</Badge>}
+                {status === "paused" && (
+                  <Stack gap={2}>
+                    <Badge color="yellow">Paused</Badge>
+                    <Text size="xs" c="dimmed">
+                      {revokedReasonText(app.ended_reason)}
+                    </Text>
+                  </Stack>
+                )}
                 {status === "ended" && (
                   <Stack gap={2}>
                     <Badge color="gray">Ended</Badge>
@@ -124,7 +134,7 @@ export function ConnectedAppsTable({
                 )}
               </Table.Td>
               <Table.Td>
-                {active && (
+                {canDisconnect && (
                   <Group gap="xs" wrap="nowrap" className={classes.actions}>
                     <ActionIcon
                       variant="subtle"

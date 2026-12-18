@@ -330,7 +330,9 @@ backup like a credential and back up objects separately at the provider.
    With a server database, pass the same `DATABASE_URL_FILE` or
    `DATABASE_URL` as the app. `config.json` needs no change: 1.7.x keeps
    `mcp_oauth` unread. **Rolling back re-enables every personal token**,
-   because 1.7.x does not enforce `mcp_oauth.personal_tokens`.
+   because 1.7.x does not enforce `mcp_oauth.personal_tokens`. The downgrade
+   drops every connected MCP app; after upgrading again, people connect them
+   again.
 
 2. **1.5.0 to 1.4.2 on the same SQLite database.** Change the image tag
    back to `1.4.2` and recreate the app with the same volume. The schema is

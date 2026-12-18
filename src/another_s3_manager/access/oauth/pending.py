@@ -107,15 +107,6 @@ class Store:
         with self._lock:
             return self._checked(request_id, binding)[1]
 
-    def take(self, request_id, binding, expected: PendingRequest) -> PendingRequest:
-        """Consume the request under the lock: exactly one decision wins (409 for the second)."""
-        with self._lock:
-            key, request = self._checked(request_id, binding)
-            if request != expected:
-                raise RequestRefused("OAUTH_REQUEST_DECIDED")
-            self._requests[key] = replace(request, decided=True)
-            return request
-
     def decide(self, request_id, binding, expected: PendingRequest, code: PendingCode | None) -> str | None:
         """Consume the request and, for an approval (`code`), issue its code under one lock.
 
@@ -137,18 +128,6 @@ class Store:
                 code.retain_until = now + USED_CODE_RETENTION
                 self._codes[digest(raw)] = code
             self._requests[key] = replace(request, decided=True)
-        return raw
-
-    def add_code(self, code: PendingCode) -> str:
-        raw = secrets.token_urlsafe(32)
-        with self._lock:
-            now = self._clock()
-            self._purge(now)
-            if len(self._codes) >= MAX_CODES:
-                raise StoreFull()
-            code.expires_at = now + CODE_TTL
-            code.retain_until = now + USED_CODE_RETENTION
-            self._codes[digest(raw)] = code
         return raw
 
     def redeem(self, raw) -> tuple[PendingCode | None, bool]:

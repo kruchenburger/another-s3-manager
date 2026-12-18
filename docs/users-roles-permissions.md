@@ -54,12 +54,12 @@ the user work through that connection, within the storage policy.
 
 ## Withdraw access
 
-| Action                  | Effect                                                                                                       |
-| ----------------------- | ------------------------------------------------------------------------------------------------------------ |
-| Disable the account     | Blocks sign-in and ends web sessions. Enabling restores unrevoked MCP tokens: revoke them to keep them dead. |
-| Change a local password | Ends web sessions. Signing out only clears the browser cookie.                                               |
-| Remove a role grant     | Ends access through that role. Download links already issued work until they expire.                         |
-| Delete the account      | An [OIDC](sso.md) login can create it again. Disable it to prevent that.                                     |
+| Action                  | Effect                                                                                                                                           |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Disable the account     | Blocks sign-in, ends web sessions and connected MCP apps. Enabling restores unrevoked MCP tokens, not apps: revoke the tokens to keep them dead. |
+| Change a local password | Ends web sessions and connected MCP apps. Signing out only clears the browser cookie.                                                            |
+| Remove a role grant     | Ends access through that role, for MCP tokens and apps too. Download links already issued work until they expire.                                |
+| Delete the account      | An [OIDC](sso.md) login can create it again. Disable it to prevent that.                                                                         |
 
 ## Users without access
 
@@ -68,5 +68,14 @@ buckets: the home page says "No access yet. Ask an administrator to grant you
 access." SSO users get there through an admit-only mapping rule; grant them
 roles in **Admin Console → Users** (in `initial` mode) or through the role
 mapping (in `sync` mode).
+
+## MCP tokens and apps
+
+A personal MCP token and an app connected by signing in act as their owner
+with the owner's **current** roles: a grant added or removed applies on the
+next request, with no reconnect. Neither can see more than the owner can in the
+web UI. An admin's token or app sees every role. To keep admins out of apps,
+set `mcp_oauth.allow_admin_accounts: false`; to keep personal tokens to admins,
+set `mcp_oauth.personal_tokens: admins` ([MCP for AI agents](mcp.md)).
 
 See also [MCP tokens](mcp.md) and [encryption per role](encryption.md).

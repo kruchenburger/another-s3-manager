@@ -9,65 +9,95 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Limit who may use personal MCP tokens.** `mcp_oauth.personal_tokens` in
-  `config.json` is `all` (default), `admins` or `off`. A token its owner may
-  not use answers `PAT_NOT_ALLOWED`, and creating one answers 403. Tokens are
-  never revoked by the setting: switching back makes them work again. The
-  admin Settings page keeps the setting and refuses to change it.
-- **Approve an MCP app in the browser.** When an app connects with SSO, ASM
-  shows an approval page: the app (known, added by your administrator, or
+- **MCP apps connect by signing in through ASM** (OAuth for `/mcp`, off by
+  default). With `mcp_oauth.enabled` and an https `PUBLIC_URL`, an app needs
+  only the server address: it opens a browser, the person signs in the way
+  they sign in to the web UI (SSO, or a password where `LOCAL_LOGIN` allows
+  it) and approves the app, which then acts with that person's current roles.
+  Claude Code, Claude.ai and Claude Desktop, VS Code and ChatGPT connect on
+  their own (`trusted_client_hosts`); Cursor, MCP Inspector and other apps
+  need one `mcp_oauth.clients` entry from the admin. A connection lasts
+  `grant_days` (7 by default) from approval, not extended by use. Every request
+  re-checks the account and the server's policy, so Disable, a password change,
+  unlinking SSO, a tightened `LOCAL_LOGIN` (for apps approved with a password),
+  expired SSO access or a removed client end it at once. Turning OAuth off
+  pauses connections instead of deleting them. Setup:
+  [MCP client setup](docs/mcp-setup.md#connect-by-signing-in), settings:
+  [MCP for AI agents](docs/mcp.md#sign-in-through-asm-oauth).
+- **Approval page.** It shows the app (known, added by your administrator, or
   unknown), where access goes, the account you are signed in as ("Not you?"
-  switches it), a box to let the app change and delete files (unticked, so the
-  app can only read), and when the connection ends (7 days by default, not
-  extended by use). Approving needs a sign-in from the last 15 minutes ("Confirm
-  it's you"). A busy server keeps the request for a retry. Expired, already
-  answered and refused requests explain what
-  happened and what to do; so does `/oauth/error`.
-- **Connected apps on the MCP tokens page**, above the personal tokens: each
-  app's access, where it sends access, last use, its effective expiry and
-  state (a lowered `grant_days`, ended sessions or a policy change show at
-  once, with the reason), with Disconnect. `/api/me` reports `mcp`
-  (`enabled`, `connect_apps`, `personal_tokens`) and `session_amr` (how the
-  session signed in, so "Confirm it's you" repeats a password sign-in while SSO
-  is down) for these pages.
-- **The MCP tokens page explains refused personal tokens** with a banner (the
-  tokens are kept; connect with SSO instead when it is on) and disables Create.
+  switches it) and when the connection ends. Admins are warned that the app
+  sees every bucket they can. "Allow this app to change and delete files" is
+  always shown and unticked, so an app is read-only unless you tick it; a
+  read-only app that tries to write gets `READ_ONLY_GRANT`. Approving needs a
+  sign-in from the last 15 minutes ("Confirm it's you"). Expired, already
+  answered and refused requests explain what happened and what to do; so does
+  `/oauth/error`.
+- **Connected apps** on the MCP tokens page, above the personal tokens: each
+  app's access, where it sends access, last use, effective expiry and state
+  (active, paused while OAuth is off, expired, or ended with the reason), with
+  Disconnect.
+- **Limit who may use personal MCP tokens.** `mcp_oauth.personal_tokens` is
+  `all` (default), `admins` or `off`. A token its owner may not use answers
+  `PAT_NOT_ALLOWED` and tells them to connect with SSO; creating one answers 403. Tokens are never revoked by the setting: switching back makes them work
+  again. The MCP tokens page explains a refused token with a banner.
 - **`asm db downgrade --to <revision> [--yes]`** downgrades the schema for an
-  older release, with ASM stopped, and prints what it dropped. Going back to
-  1.7.x needs `asm db downgrade --to c131a001` first
-  ([Going back](docs/database.md#going-back)).
+  older release, with ASM stopped, and prints what it dropped.
+- `MCP_OAUTH_ENABLED` overrides `mcp_oauth.enabled`. `/api/me` reports `mcp`
+  (`enabled`, `connect_apps`, `personal_tokens`) and `session_amr`. The
+  `as3m_mcp_oauth_events_total` counter covers every sign-in event.
 
 ### Changed
 
-- **PostgreSQL and MySQL databases upgrade in place.** A server database
-  created by 1.7.x is upgraded on start (or by `asm db migrate` with
-  `ASM_DB_MIGRATE_ON_START=false`) instead of being refused as "created by a
-  newer ASM". The new schema `c180a001` adds one table for MCP apps connected
-  with SSO; `asm db status` counts it and `asm db copy` never copies it.
-- **`asm db copy` refuses a target behind this release** before writing
-  anything: run `asm db migrate` against it first.
 - **`/mcp` answers HTTP 401 for a refused bearer** (missing, unknown, expired
   or revoked token, `PAT_NOT_ALLOWED`, password change required) with
   `WWW-Authenticate: Bearer`, instead of a tool error inside an MCP response.
-  The body keeps the MCP code and message. MCP sign-in with SSO is off by
-  default (`mcp_oauth.enabled`); when on, the challenge names the protected
-  resource metadata URL. Tests `test_mcp_body_guard_does_not_reject_small_tool_calls`
-  and `test_bare_mcp_under_base_is_served_not_redirected` now send a token, and
-  `test_authentication_delegates_to_access` stubs the new dispatcher. A base
-  path may no longer start with `oauth` or `.well-known`.
-
-### Upgrade notes
-
-- Rolling back to 1.7.x: stop ASM, run
-  `asm db downgrade --to c131a001 --yes` with this image, then start 1.7.x.
-  **Rolling back re-enables every personal token**, because 1.7.x ignores
-  `mcp_oauth.personal_tokens`.
+  The body keeps the MCP code and message. With OAuth on, the challenge names
+  the protected resource metadata URL so apps can start the sign-in.
+- **PostgreSQL and MySQL databases upgrade in place.** A server database
+  created by 1.7.x is upgraded on start (or by `asm db migrate` with
+  `ASM_DB_MIGRATE_ON_START=false`) instead of being refused as "created by a
+  newer ASM". The new schema `c180a001` adds one table for connected apps;
+  `asm db status` counts it and `asm db copy` never copies it.
+- **`asm db copy` refuses a target behind this release** before writing
+  anything: run `asm db migrate` against it first.
+- A base path may no longer start with `oauth` or `.well-known`.
 
 ### Security
 
-- **Pages refuse to be framed.** Every HTML page ASM serves, including sign-in,
-  sends `Content-Security-Policy: frame-ancestors 'none'` and
-  `X-Frame-Options: DENY`.
+- **Personal tokens no longer have to bypass SSO.** With
+  `personal_tokens: admins` only admins keep a token that works without the
+  IdP; everyone else connects apps through SSO, so removing someone from the
+  IdP ends their MCP access within `grant_days` (Disable in ASM ends it at
+  once).
+- Refresh tokens are stored only as SHA-256 hashes and rotate on every use; a
+  replaced refresh token (outside a 30-second window for concurrent refreshes,
+  which issues nothing) or a used authorization code presented again ends the
+  connection.
+  Access tokens are bound to `PUBLIC_URL` and checked against the stored grant
+  on every request. Authorization requests and codes live only in memory, and
+  every redirect is an exact registered URI.
+- **Pages refuse to be framed.** Every HTML page ASM serves, including sign-in
+  and the approval page, sends `Content-Security-Policy: frame-ancestors 'none'`
+  and `X-Frame-Options: DENY`.
+
+### Upgrade notes
+
+- The schema upgrade runs on start on every engine; with
+  `ASM_DB_MIGRATE_ON_START=false`, run `asm db migrate` first
+  ([Upgrade from 1.7.x](docs/database.md#upgrade-from-17x)).
+- Under a base path, route `/.well-known/oauth-authorization-server/<prefix>`
+  and `/.well-known/oauth-protected-resource/<prefix>/mcp` from the host root
+  to ASM before turning OAuth on ([path prefix](docs/path-prefix.md#single-sign-on-and-mcp-apps)).
+- `BASE_PATH` may no longer start with `oauth` or `.well-known`: such a prefix
+  now stops startup. Choose another prefix before upgrading.
+- Changing `PUBLIC_URL` ends every connected app: people connect again.
+- An app that still sends a personal token never offers the sign-in: remove
+  the `Authorization` header and add the server again.
+- Rolling back to 1.7.x: stop ASM, run `asm db downgrade --to c131a001 --yes`
+  with this image, then start 1.7.x. The downgrade drops connected apps.
+  **Rolling back re-enables every personal token**, because 1.7.x ignores
+  `mcp_oauth.personal_tokens` ([Going back](docs/database.md#going-back)).
 
 ## [1.7.1] - 2026-12-17
 
