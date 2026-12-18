@@ -199,6 +199,16 @@ source_modules = [
 ]
 forbidden_modules = [
     "another_s3_manager.access.errors",
+    "another_s3_manager.access.oauth",
+    "another_s3_manager.access.oauth.clients",
+    "another_s3_manager.access.oauth.cimd",
+    "another_s3_manager.access.oauth.redirects",
+    "another_s3_manager.access.oauth.pending",
+    "another_s3_manager.access.oauth.grants",
+    "another_s3_manager.access.oauth.tokens",
+    "another_s3_manager.access.oauth.limits",
+    "another_s3_manager.access.oauth.settings",
+    "another_s3_manager.access.oauth.flow",
     "another_s3_manager.access.oidc",
     "another_s3_manager.access.oidc.identities",
     "another_s3_manager.access.oidc.links",

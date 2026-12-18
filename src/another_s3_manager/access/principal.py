@@ -39,6 +39,10 @@ class Principal:
 
 @dataclass(frozen=True)
 class BearerAuthentication:
+    """A refused-or-accepted MCP bearer: `kind` is "pat" (api_tokens row) or "oauth" (grant projection)."""
+
     token: Any
     principal: Principal
     projected_roles: list[str]
+    kind: str = "pat"
+    grant_id: int | None = None
