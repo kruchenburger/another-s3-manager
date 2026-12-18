@@ -476,7 +476,7 @@ export interface OAuthRequestInfo {
   /** The full app address, only for an `unknown` app. */
   client_id: string | null;
   client_host: string;
-  /** Where access goes after approval: a host name, or `loopback` (this computer). */
+  /** Where access goes after approval: a host name, `loopback` (this computer) or a private scheme (`cursor://`). */
   redirect_host: string;
   account: { username: string; roles: number; is_admin: boolean };
   /** The hard lifetime of a connection in days; activity never extends it. */
@@ -496,7 +496,7 @@ export interface OAuthDecisionResponse {
   redirect: string;
 }
 
-/** One row of GET /api/me/connected-apps (newest use first). */
+/** One row of GET /api/me/connected-apps (usable ones first, then newest connected). */
 export interface ConnectedApp {
   id: number;
   client_name: string;

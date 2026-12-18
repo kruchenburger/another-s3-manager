@@ -423,6 +423,11 @@ function ConsentForm({
         checked={allowWrite}
         onChange={(event) => onAllowWriteChange(event.currentTarget.checked)}
         disabled={busy}
+        // Mantine's unticked border is near invisible on the dark card; dimmed is over 3:1
+        // on it in both schemes (themeContrast.test.ts). Ticked keeps the filled border.
+        styles={
+          allowWrite ? undefined : { input: { borderColor: "var(--mantine-color-dimmed)" } }
+        }
         label="Allow this app to change and delete files"
         description="Leave it unticked and the app can only read. To change this later, disconnect the app and connect it again."
       />

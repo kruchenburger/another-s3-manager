@@ -27,7 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Approval page.** It shows the app (known, added by your administrator, or
   unknown), where access goes, the account you are signed in as ("Not you?"
   switches it) and when the connection ends. Admins are warned that the app
-  sees every bucket they can. "Allow this app to change and delete files" is
+  sees every bucket they can. If nobody is signed in, the sign-in page says
+  that an app's request is waiting. "Allow this app to change and delete files" is
   always shown and unticked, so an app is read-only unless you tick it; a
   read-only app that tries to write gets `READ_ONLY_GRANT`. Approving needs a
   sign-in from the last 15 minutes ("Confirm it's you"). Expired, already
@@ -36,11 +37,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Connected apps** on the MCP tokens page, above the personal tokens: each
   app's access, where it sends access, last use, effective expiry and state
   (active, paused while OAuth is off, expired, or ended with the reason), with
-  Disconnect.
+  Disconnect. Working apps come first, newest connected on top.
 - **Limit who may use personal MCP tokens.** `mcp_oauth.personal_tokens` is
   `all` (default), `admins` or `off`. A token its owner may not use answers
   `PAT_NOT_ALLOWED` and tells them to connect with SSO; creating one answers 403. Tokens are never revoked by the setting: switching back makes them work
-  again. The MCP tokens page explains a refused token with a banner.
+  again. The MCP tokens page explains a refused token with a banner
+  and shows it as "Turned off".
 - **`asm db downgrade --to <revision> [--yes]`** downgrades the schema for an
   older release, with ASM stopped, and prints what it dropped.
 - `MCP_OAUTH_ENABLED` overrides `mcp_oauth.enabled`. `/api/me` reports `mcp`

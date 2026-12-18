@@ -208,6 +208,14 @@ describe("OAuthConsentPage", () => {
     expect(screen.getByText("tool.example.org")).toBeInTheDocument();
   });
 
+  it("shows a private-scheme destination by its scheme", () => {
+    requestState({ data: info({ client_kind: "configured", client_name: "Cursor", redirect_host: "cursor://" }) });
+    renderPage();
+    expect(
+      screen.getByText("the app on this computer that opens cursor:// links"),
+    ).toBeInTheDocument();
+  });
+
   it("labels an app the administrator added", () => {
     requestState({ data: info({ client_kind: "configured", client_host: "adm_cursor", client_name: "Cursor" }) });
     renderPage();

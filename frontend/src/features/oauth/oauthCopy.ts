@@ -1,7 +1,7 @@
 // The one text table for the MCP app-connection screens (spec 9): the error page and
 // every consent state are keyed by the same fixed codes. Plain words only: the UI never
 // says grant, CIMD, PKCE or OAuth.
-import type { OAuthClientKind, OAuthRefusal } from "@/types/api";
+import type { ConnectedApp, OAuthClientKind, OAuthRefusal } from "@/types/api";
 
 export interface StateText {
   title: string;
@@ -121,9 +121,22 @@ export function clientLabel(app: {
   return `Unknown app, says it is ${app.client_id ?? app.client_host}`;
 }
 
-/** Where access goes after approval: a host, or this computer for a loopback return. */
+/**
+ * Where access goes after approval: a host, this computer for a loopback return, or
+ * whatever opens a private scheme (the server sends `cursor://`). Any local app can listen
+ * on loopback or claim a scheme, so these never name the client.
+ */
 export function destinationLabel(redirectHost: string): string {
-  return redirectHost === "loopback" ? "an app on this computer" : redirectHost;
+  if (redirectHost === "loopback") return "an app on this computer";
+  if (redirectHost.endsWith("://")) {
+    return `the app on this computer that opens ${redirectHost} links`;
+  }
+  return redirectHost;
+}
+
+/** What a connected app may do. */
+export function accessLabel(access: ConnectedApp["access"]): string {
+  return access === "read_write" ? "Read & write" : "Read only";
 }
 
 /** Why a connected app stopped working (oauth_grants.revoked_reason). */

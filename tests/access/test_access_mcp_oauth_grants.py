@@ -406,6 +406,28 @@ def _listed(actor):
     return app["status"], app["ended_reason"]
 
 
+def test_connected_apps_list_usable_first_then_newest_connected(oauth_on):
+    actor = _actor()
+    for _ in range(4):
+        _connected(actor)
+    now = datetime.now(UTC)
+    with session_scope() as session:
+        rows = session.scalars(select(OAuthGrant).order_by(OAuthGrant.id)).all()
+        old, ended, fresh, ended_newest = rows
+        old.client_name, old.created_at = "old", now - timedelta(days=2)
+        old.last_used_at = now  # use does not move a row
+        ended.client_name, ended.created_at = "ended", now - timedelta(days=3)
+        fresh.client_name, fresh.created_at = "fresh, never used", now - timedelta(minutes=1)
+        fresh.last_used_at = None
+        ended_newest.client_name, ended_newest.created_at = "ended, newest", now
+        for row in (ended, ended_newest):
+            row.revoked_at, row.revoked_reason = now, "disconnected"
+    expected = ["fresh, never used", "old", "ended, newest", "ended"]
+    assert [app["client_name"] for app in access.list_connected_apps(actor)] == expected
+    _configure(oauth_on, enabled=False)  # paused rows can still be disconnected: they stay first
+    assert [app["client_name"] for app in access.list_connected_apps(actor)] == expected
+
+
 def test_connected_apps_show_the_effective_state_without_revoking(oauth_on):
     actor = _actor()
     _connected(actor)

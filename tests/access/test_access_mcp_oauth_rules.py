@@ -169,7 +169,14 @@ def test_redirect_parameters_are_appended_to_the_stored_uri():
         "http://127.0.0.1:5/cb?a=1&code=c"
     )
     assert redirects.display_host("http://127.0.0.1:5/cb") == "loopback"
-    assert redirects.display_host("cursor://anysphere.cursor-mcp/cb") == "anysphere.cursor-mcp"
+
+
+def test_display_host_claims_only_what_is_known():
+    assert redirects.display_host("https://Claude.ai:443/api/cb") == "claude.ai"
+    assert redirects.display_host("http://[::1]:5/cb") == "loopback"
+    # A private scheme opens whichever app registered it: only the scheme is shown.
+    assert redirects.display_host("cursor://anysphere.cursor-mcp/cb") == "cursor://"
+    assert redirects.display_host("not a uri") == ""
 
 
 # --- token formats (6.2) ----------------------------------------------------------

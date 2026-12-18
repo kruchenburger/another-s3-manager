@@ -1,10 +1,12 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { MantineProvider } from "@mantine/core";
 import { Notifications } from "@mantine/notifications";
 import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ApiError } from "@/utils/apiError";
+import { formatLocaleDateTime } from "@/utils/formatDate";
 
 const useMyTokensMock = vi.fn();
 vi.mock("@/features/tokens/hooks/useMyTokens", () => ({
@@ -160,6 +162,89 @@ describe("ApiTokensPage MCP access (1.8.0)", () => {
     renderPage();
     expect(screen.getByText("Ask your administrator if you need MCP access.")).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: "Connect with SSO" })).not.toBeInTheDocument();
+  });
+
+  it("shows a kept token as Turned off when personal tokens are refused", () => {
+    useMyTokensMock.mockReturnValue({
+      data: {
+        tokens: [
+          {
+            id: 1,
+            name: "ci-token",
+            created_at: "2026-01-01T00:00:00Z",
+            last_used_at: null,
+            revoked_at: null,
+            is_read_only: true,
+            max_read_bytes: 1024,
+          },
+        ],
+        used: 1,
+        limit: 5,
+      },
+      isLoading: false,
+      error: null,
+    });
+    setMcp({ enabled: true, connect_apps: true, personal_tokens: false });
+    renderPage();
+    expect(screen.getByText("Turned off")).toBeInTheDocument();
+    expect(screen.queryByText("Active")).not.toBeInTheDocument();
+  });
+
+  it.each([
+    [
+      { connect_apps: true, personal_tokens: true },
+      "Let AI apps such as Claude Code or Cursor work with your files through this server's /mcp address. " +
+        "Connect an app by approving it in the browser, or create a personal token for an app or script that can't sign in.",
+    ],
+    [
+      { connect_apps: true, personal_tokens: false },
+      "Let AI apps such as Claude Code or Cursor work with your files through this server's /mcp address. " +
+        "Connect an app by approving it in the browser.",
+    ],
+    [
+      { connect_apps: false, personal_tokens: true },
+      "Use these tokens to authorize AI agents (Claude Desktop, Cursor, etc.) at the /mcp endpoint. " +
+        "They do not grant access to the web API — that uses your session cookie.",
+    ],
+  ])("introduces the page for %o", (mcp, intro) => {
+    setMcp({ enabled: true, ...mcp });
+    renderPage();
+    expect(screen.getByText("/mcp").parentElement?.textContent).toBe(intro);
+  });
+
+  it("tells same-named apps apart in the disconnect dialog", async () => {
+    const created = new Date(Date.now() - 3_600_000).toISOString();
+    setMcp({ enabled: true, connect_apps: true, personal_tokens: true });
+    useConnectedAppsMock.mockReturnValue({
+      data: {
+        apps: [
+          {
+            id: 1,
+            client_name: "Claude Code",
+            client_kind: "known",
+            client_host: "claude.ai",
+            redirect_host: "loopback",
+            access: "read_write",
+            created_at: created,
+            last_used_at: null,
+            expires_at: new Date(Date.now() + 86_400_000).toISOString(),
+            revoked_at: null,
+            revoked_reason: null,
+            status: "active",
+            ended_reason: null,
+          },
+        ],
+      },
+      isLoading: false,
+      error: null,
+    });
+    renderPage();
+    await userEvent.click(screen.getByRole("button", { name: "Disconnect Claude Code" }));
+    const message = await screen.findByText(/This connection loses access right away/);
+    expect(message.textContent).toBe(
+      `Disconnect Claude Code, connected ${formatLocaleDateTime(created)} with read & write access? ` +
+        "This connection loses access right away. To use it again, connect it again from the app.",
+    );
   });
 
   it("shows no banner when personal tokens work", () => {

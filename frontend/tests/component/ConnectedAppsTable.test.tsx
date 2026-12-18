@@ -1,11 +1,15 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MantineProvider } from "@mantine/core";
 import { ConnectedAppsTable } from "@/components/ConnectedApps/ConnectedAppsTable";
+import { formatLocaleDateTime } from "@/utils/formatDate";
 import type { ConnectedApp } from "@/types/api";
 
 const DAY = 86_400_000;
+const EXPIRES_AT = new Date(Date.now() + 6 * DAY).toISOString();
+// Testing Library collapses the narrow no-break space some locales put before AM/PM.
+const EXPIRES_TEXT = formatLocaleDateTime(EXPIRES_AT).replace(/\s+/g, " ");
 
 function app(overrides: Partial<ConnectedApp> = {}): ConnectedApp {
   return {
@@ -17,7 +21,7 @@ function app(overrides: Partial<ConnectedApp> = {}): ConnectedApp {
     access: "read_only",
     created_at: new Date(Date.now() - DAY).toISOString(),
     last_used_at: new Date(Date.now() - 60_000).toISOString(),
-    expires_at: new Date(Date.now() + 6 * DAY).toISOString(),
+    expires_at: EXPIRES_AT,
     revoked_at: null,
     revoked_reason: null,
     status: "active",
@@ -35,6 +39,19 @@ function renderTable(apps: ConnectedApp[], onDisconnect = vi.fn(), loading = fal
   return onDisconnect;
 }
 
+/** Report every media query that asks for a narrow screen as matching. */
+function narrowScreen() {
+  const original = window.matchMedia;
+  vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+    ...original(query),
+    matches: query.startsWith("not all and (min-width"),
+  }));
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
 describe("ConnectedAppsTable", () => {
   it("shows name, label, destination, access, expiry and status", () => {
     renderTable([app()]);
@@ -43,11 +60,11 @@ describe("ConnectedAppsTable", () => {
     expect(within(row).getByText("Known app: claude.ai")).toBeInTheDocument();
     expect(within(row).getByText("an app on this computer")).toBeInTheDocument();
     expect(within(row).getByText("Read only")).toBeInTheDocument();
-    expect(within(row).getByText("in 5 days")).toBeInTheDocument();
+    expect(within(row).getByText(EXPIRES_TEXT)).toBeInTheDocument();
     expect(within(row).getByText("Active")).toBeInTheDocument();
   });
 
-  it("keeps the server's order (newest use first)", () => {
+  it("keeps the server's order", () => {
     renderTable([
       app({ id: 2, client_name: "Cursor", client_kind: "configured", client_host: "adm_cursor", access: "read_write" }),
       app({ id: 1 }),
@@ -61,8 +78,56 @@ describe("ConnectedAppsTable", () => {
 
   it("disconnects an active app", async () => {
     const onDisconnect = renderTable([app()]);
-    await userEvent.click(screen.getByRole("button", { name: "Disconnect Claude Code" }));
+    const button = screen.getByRole("button", { name: "Disconnect Claude Code" });
+    // Text, not an icon, and outside the hover-reveal wrapper.
+    expect(button).toHaveTextContent("Disconnect");
+    expect(button.closest('[class*="actions"]')).toBeNull();
+    await userEvent.click(button);
     expect(onDisconnect).toHaveBeenCalledWith(expect.objectContaining({ id: 1 }));
+  });
+
+  it("names a private-scheme destination by its scheme, never by the app", () => {
+    renderTable([
+      app({ redirect_host: "cursor://" }),
+      // Stored before 1.8.0 final: shown as it was.
+      app({ id: 2, redirect_host: "anysphere.cursor-mcp" }),
+    ]);
+    expect(
+      screen.getByText("the app on this computer that opens cursor:// links"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("anysphere.cursor-mcp")).toBeInTheDocument();
+  });
+
+  it("stacks every field and the action on a narrow screen", async () => {
+    narrowScreen();
+    const onDisconnect = renderTable([
+      app(),
+      app({ id: 2, client_name: "Old", status: "ended", ended_reason: "disconnected" }),
+    ]);
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+    const [record, ended] = screen.getAllByRole("listitem");
+    for (const text of [
+      "Claude Code",
+      "Known app: claude.ai",
+      "Access goes to",
+      "an app on this computer",
+      "Access",
+      "Read only",
+      "Connected",
+      "1 day ago",
+      "Last used",
+      "1 minute ago",
+      "Expires",
+      EXPIRES_TEXT,
+      "Status",
+      "Active",
+    ]) {
+      expect(within(record).getByText(text)).toBeInTheDocument();
+    }
+    await userEvent.click(within(record).getByRole("button", { name: "Disconnect Claude Code" }));
+    expect(onDisconnect).toHaveBeenCalledWith(expect.objectContaining({ id: 1 }));
+    expect(within(ended).getByText("You disconnected it")).toBeInTheDocument();
+    expect(within(ended).queryByRole("button")).not.toBeInTheDocument();
   });
 
   it("shows a paused app with its expiry and keeps Disconnect", async () => {
@@ -70,7 +135,7 @@ describe("ConnectedAppsTable", () => {
     const row = screen.getAllByRole("row")[1];
     expect(within(row).getByText("Paused")).toBeInTheDocument();
     expect(within(row).getByText("Connecting apps is turned off on this server")).toBeInTheDocument();
-    expect(within(row).getByText("in 5 days")).toBeInTheDocument();
+    expect(within(row).getByText(EXPIRES_TEXT)).toBeInTheDocument();
     await userEvent.click(within(row).getByRole("button", { name: "Disconnect Claude Code" }));
     expect(onDisconnect).toHaveBeenCalledWith(expect.objectContaining({ id: 1 }));
   });
@@ -84,7 +149,7 @@ describe("ConnectedAppsTable", () => {
     expect(within(rows[0]).getByText("Ended")).toBeInTheDocument();
     expect(within(rows[0]).getByText("Password sign-in is no longer allowed for your account")).toBeInTheDocument();
     expect(within(rows[0]).getByText("—")).toBeInTheDocument();
-    expect(within(rows[0]).queryByText("in 5 days")).not.toBeInTheDocument();
+    expect(within(rows[0]).queryByText(EXPIRES_TEXT)).not.toBeInTheDocument();
     expect(within(rows[1]).getByText("Expired")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Disconnect/ })).not.toBeInTheDocument();
   });

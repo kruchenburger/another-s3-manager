@@ -111,11 +111,18 @@ def configured_uri_problem(uri) -> str | None:
 
 
 def display_host(uri: str) -> str:
-    """What the consent screen and the grant show: the host, or `loopback` for this computer."""
+    """What the consent screen and the grant show: the https host, `loopback` for this computer,
+    or `scheme://` for a private-use scheme.
+
+    A private scheme goes to whichever local app registered it, so its authority part
+    (`anysphere.cursor-mcp`) proves nothing and is not shown. A host never contains `://`.
+    """
     parsed = parse(uri)
     if parsed is None:
         return ""
-    return "loopback" if parsed.is_loopback else parsed.host
+    if parsed.is_loopback:
+        return "loopback"
+    return parsed.host if parsed.scheme == "https" else f"{parsed.scheme}://"
 
 
 def with_query(uri: str, params: dict) -> str:
