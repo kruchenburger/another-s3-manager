@@ -104,13 +104,32 @@ _MCP_ACCESS_ERRORS = {
         ),
     },
 }
+# The OAuth branch of the bearer dispatcher (1.8.0): one answer for every grant refusal.
+_MCP_ACCESS_ERRORS["authentication"].update(
+    {
+        "oauth_invalid_token": ("INVALID_TOKEN", "Invalid, expired or revoked token", "invalid_token"),
+        "oauth_disabled": ("INVALID_TOKEN", "Connecting apps is turned off on this server", "invalid_token"),
+    }
+)
+# Write-gate refusals that read differently for an app connected through OAuth (spec 4.3).
+READ_ONLY_GRANT_MESSAGE = (
+    "This app was connected read-only. Disconnect it in ASM and connect again with changes allowed."
+)
+_MCP_ACCESS_ERRORS["gate_oauth"] = {
+    "read_only_token": ("READ_ONLY_GRANT", READ_ONLY_GRANT_MESSAGE, "read_only_token"),
+}
 for _code in access_service.CURRENT_ACCOUNT_DENIALS:
     _MCP_ACCESS_ERRORS["authentication"][_code] = (*_MCP_ACCESS_ERRORS["gate"][_code][:2], "invalid_token")
 
 
-def map_access_error(error: AccessDenied, tool: str, *, context: str, denials: Counter) -> McpError:
+def map_access_error(
+    error: AccessDenied, tool: str, *, context: str, denials: Counter, bearer_kind: str = "pat"
+) -> McpError:
     """Translate Access once, preserving each adapter call site's public contract."""
-    code, message, reason = _MCP_ACCESS_ERRORS["gate"].get(error.code, (error.code, None, None))
+    table = _MCP_ACCESS_ERRORS["gate"]
+    if bearer_kind == "oauth" and error.code in _MCP_ACCESS_ERRORS["gate_oauth"]:
+        table = _MCP_ACCESS_ERRORS["gate_oauth"]
+    code, message, reason = table.get(error.code, (error.code, None, None))
     message = error.message if message is None else message
     if reason is not None:
         denials.labels(tool=tool, reason=reason).inc()

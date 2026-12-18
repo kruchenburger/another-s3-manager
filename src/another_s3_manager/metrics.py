@@ -178,6 +178,14 @@ mcp_auth_failures_total = Counter(
     ["reason"],  # invalid_token | revoked | malformed
     registry=REGISTRY,
 )
+# MCP OAuth (1.8.0): one counter for every authorize, decision, token, refresh, revoke, reuse
+# and bearer-use refusal. Both labels are fixed enums (spec 10); no client or user labels.
+mcp_oauth_events_total = Counter(
+    "as3m_mcp_oauth_events_total",
+    "MCP OAuth events by event and result",
+    ["event", "result"],
+    registry=REGISTRY,
+)
 mcp_active_tokens = Gauge(
     "as3m_mcp_active_tokens",
     "Active (non-revoked) API tokens",

@@ -36,3 +36,29 @@ CURRENT_ACCOUNT_DENIALS = frozenset(
         "SSO_AUTHZ_EXPIRED",
     }
 )
+
+
+class OAuthError(Exception):
+    """An MCP OAuth refusal with a fixed code; never carries submitted values.
+
+    `redirectable` marks a refusal the web adapter sends back to the client's
+    validated redirect URI (`redirect`, built by Access only); otherwise the
+    adapter answers with its own error page or JSON. `reason` refines a code
+    (for example why an account may not connect).
+    """
+
+    def __init__(
+        self,
+        code: str,
+        description: str = "",
+        redirectable: bool = False,
+        *,
+        redirect: str | None = None,
+        reason: str | None = None,
+    ) -> None:
+        self.code = code
+        self.description = description
+        self.redirectable = redirectable and redirect is not None
+        self.redirect = redirect
+        self.reason = reason
+        super().__init__(code)

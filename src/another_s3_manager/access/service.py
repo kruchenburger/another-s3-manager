@@ -176,6 +176,8 @@ def authenticate_session(token: str, *, require_subject: bool = False) -> Princi
         "csrf_token": payload["csrf_token"],
         "amr": payload["amr"],
         "sid": payload["sid"],
+        # When the session was signed in; MCP OAuth consent requires a recent sign-in (spec 3.4).
+        "session_iat": payload["iat"],
     }
     authenticated["session_identity"] = session_identity(authenticated)
     return Principal(authenticated)
@@ -1162,3 +1164,94 @@ def unlink_sso(actor, user_id, *, confirm, password_hash=None) -> dict:
             "user": _account_projection(session, row, settings.issuer, now),
             "revoked_tokens": revoked,
         }
+
+
+# ---------------------------------------------------------------------------
+# MCP OAuth facade (1.8.0, ASM-18). The rules live in access/oauth/.
+# ---------------------------------------------------------------------------
+
+
+def authenticate_mcp_bearer(authorization: str, config_loader: Callable[[], dict]) -> BearerAuthentication:
+    """The one /mcp bearer dispatcher: `as3m_oat_` goes to OAuth, any other token to the PAT path.
+
+    The PAT path adds the personal-token policy (spec 7). Every refusal is an
+    AuthenticationError; the MCP adapter answers HTTP 401 for all of them.
+    """
+    from .oauth import flow
+    from .oauth.tokens import ACCESS_PREFIX, ACCESS_TOKEN_LENGTH
+
+    token = authorization[len("Bearer ") :] if authorization.startswith("Bearer ") else ""
+    # The length too: a PAT (as3m_ + 43 characters) may begin with as3m_oat_ by chance.
+    if token.startswith(ACCESS_PREFIX) and len(token) == ACCESS_TOKEN_LENGTH:
+        return flow.authenticate_access_token(token, config_loader)
+    return authenticate_bearer(authorization, config_loader)
+
+
+def mcp_oauth_settings(config: dict):
+    """Validate `mcp_oauth` (ValueError makes it the invalid-config path)."""
+    from .oauth.settings import mcp_oauth_settings as settings
+
+    return settings(config)
+
+
+def mcp_resource_metadata_url(config: dict) -> str | None:
+    from .oauth import flow
+
+    return flow.resource_metadata_url(config)
+
+
+def mcp_oauth_root_paths(config: dict) -> tuple[str, ...]:
+    from .oauth import flow
+
+    return flow.root_paths(config)
+
+
+def oauth_metadata(document: str, suffix: str) -> dict:
+    """`protected-resource` (RFC 9728) or `authorization-server` (RFC 8414) for a well-known suffix."""
+    from .oauth import flow
+
+    if document == "protected-resource":
+        return flow.protected_resource_metadata(suffix)
+    return flow.authorization_server_metadata(suffix)
+
+
+def start_authorization(params, client_ip: str):
+    from .oauth import flow
+
+    return flow.start_authorization(params, client_ip)
+
+
+def read_authorization_request(actor: dict, request_id, binding) -> dict:
+    from .oauth import flow
+
+    return flow.read_authorization_request(actor, request_id, binding)
+
+
+def decide_authorization(actor: dict, request_id, binding, *, approve: bool, allow_write: bool) -> str:
+    from .oauth import flow
+
+    return flow.decide_authorization(actor, request_id, binding, approve=approve, allow_write=allow_write)
+
+
+def exchange_token(form, client_ip: str) -> dict:
+    from .oauth import flow
+
+    return flow.exchange_token(form, client_ip)
+
+
+def revoke_oauth_token(form, client_ip: str) -> None:
+    from .oauth import flow
+
+    flow.revoke_token(form, client_ip)
+
+
+def list_connected_apps(actor: dict) -> list[dict]:
+    from .oauth import flow
+
+    return flow.list_connected_apps(actor)
+
+
+def disconnect_app(actor: dict, grant_id: int) -> None:
+    from .oauth import flow
+
+    flow.disconnect_app(actor, grant_id)

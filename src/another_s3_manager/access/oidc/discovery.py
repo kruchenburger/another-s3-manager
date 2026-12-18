@@ -74,6 +74,11 @@ def _is_invalid_client(data):
     return isinstance(body, dict) and body.get("error") == "invalid_client"
 
 
+def _is_json_type(value):
+    media = value.split(";", 1)[0].strip().lower()
+    return media == "application/json" or (media.startswith("application/") and media.endswith("+json"))
+
+
 def resolve_destination(url, settings):
     """Validate every resolver answer and return them as a tuple in resolver order.
 
@@ -208,8 +213,16 @@ class PinnedTransport(httpx.HTTPTransport):
 
 
 class Outbound:
-    def __init__(self, settings, transport=None):
+    """The one SSRF-safe JSON fetcher.
+
+    `settings` supplies the origin policy (`allow_http`, `private_origins`). The defaults
+    are the OIDC profile; the MCP client-document profile (access/oauth/cimd.py) passes no
+    private origins, a 64 KiB cap and `json_content_type=True` (spec 5.2, C18).
+    """
+
+    def __init__(self, settings, transport=None, *, max_bytes=MAX_RESPONSE_BYTES, json_content_type=False):
         self.settings, self.transport = settings, transport
+        self.max_bytes, self.json_content_type = max_bytes, json_content_type
 
     def json(self, method, url, **kwargs):
         deadline = time.monotonic() + 5
@@ -231,11 +244,13 @@ class Outbound:
                     data = bytearray()
                     for chunk in response.iter_bytes():
                         remaining(deadline)
-                        if len(data) + len(chunk) > MAX_RESPONSE_BYTES:
+                        if len(data) + len(chunk) > self.max_bytes:
                             raise OidcUnavailable("response_limit")
                         data.extend(chunk)
                     if response.status_code != 200:
                         raise UpstreamStatus(response.status_code, _is_invalid_client(data))
+                    if self.json_content_type and not _is_json_type(response.headers.get("content-type", "")):
+                        raise OidcUnavailable("content_type")
                     result = json.loads(data)
                     if not isinstance(result, dict):
                         raise OidcUnavailable("invalid_json")

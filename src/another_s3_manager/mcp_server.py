@@ -19,7 +19,9 @@ from mcp.server.lowlevel.server import request_ctx as _mcp_message_ctx
 from mcp.types import ToolAnnotations
 from pydantic import Field
 from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import Headers
 from starlette.requests import Request
+from starlette.responses import JSONResponse
 
 import another_s3_manager.config as _config_module
 from another_s3_manager import access as access_service
@@ -179,8 +181,8 @@ def _unexpected_tool_error(tool: str, error: Exception) -> McpError:
 WRITE_TOOLS = {"upload_file", "delete_file", "copy_object"}
 
 
-def _access_error(error: AccessDenied, tool: str, *, context: str = "gate") -> McpError:
-    return map_access_error(error, tool, context=context, denials=mcp_writes_denied_total)
+def _access_error(error: AccessDenied, tool: str, *, context: str = "gate", bearer_kind: str = "pat") -> McpError:
+    return map_access_error(error, tool, context=context, denials=mcp_writes_denied_total, bearer_kind=bearer_kind)
 
 
 def assert_write_allowed(token: Any, tool_name: str, config: dict, role: str | None = None) -> None:
@@ -196,7 +198,8 @@ def assert_write_allowed(token: Any, tool_name: str, config: dict, role: str | N
         if tool_name == "delete_file":
             access_service.require_delete(role, config)
     except AccessDenied as error:
-        raise _access_error(error, tool_name) from None
+        # An OAuth grant projection says so; a PAT row has no kind (spec 4.3: READ_ONLY_GRANT).
+        raise _access_error(error, tool_name, bearer_kind=getattr(token, "kind", "pat")) from None
 
 
 # ---------------------------------------------------------------------------
@@ -204,16 +207,28 @@ def assert_write_allowed(token: Any, tool_name: str, config: dict, role: str | N
 # ---------------------------------------------------------------------------
 
 
+# The HTTP request's bearer, authenticated once by _BearerChallengeMiddleware. A private scope
+# key on the request that carried the message (never a contextvar, see above).
+_AUTH_SCOPE_KEY = "asm.mcp_bearer"
+
+
 async def authenticate_mcp_request(request: Any) -> tuple[Any, dict]:
-    """Authenticate inside each tool and preserve its legacy MCP answer."""
-    try:
-        result = access_service.authenticate_bearer(
-            request.headers.get("authorization", ""), _config_module.load_config
-        )
-    except access_service.AuthenticationError as error:
-        code, message, reason = _MCP_ACCESS_ERRORS["authentication"][error.code]
-        mcp_auth_failures_total.labels(reason=reason).inc()
-        raise McpError(code, message) from None
+    """The bearer of the HTTP request carrying this message, as (token, user dict).
+
+    Over HTTP the transport middleware already authenticated it (or answered 401); a tool
+    called outside that path authenticates here and keeps the MCP tool-error answer.
+    """
+    scope = getattr(request, "scope", None)
+    result = scope.get(_AUTH_SCOPE_KEY) if isinstance(scope, dict) else None
+    if result is None:
+        try:
+            result = access_service.authenticate_mcp_bearer(
+                request.headers.get("authorization", ""), _config_module.load_config
+            )
+        except access_service.AuthenticationError as error:
+            code, message, reason = _MCP_ACCESS_ERRORS["authentication"][error.code]
+            mcp_auth_failures_total.labels(reason=reason).inc()
+            raise McpError(code, message) from None
     user = result.principal.to_user_dict()
     return result.token, {
         "id": user["id"],
@@ -1477,7 +1492,57 @@ async def presigned_url(
 # _RequestCaptureMiddleware only feeds the fallback in _get_current_request;
 # tools authorize with the per-message request the SDK attaches.
 # ---------------------------------------------------------------------------
-mcp_asgi_app = _RequestCaptureMiddleware(mcp.streamable_http_app())
+class _BearerChallengeMiddleware:
+    """Authenticate every /mcp HTTP request once, before the SDK sees it (spec 4).
+
+    A refusal (missing, malformed, unknown, expired or revoked bearer, PAT_NOT_ALLOWED,
+    PASSWORD_CHANGE_REQUIRED, ...) answers HTTP 401 with `WWW-Authenticate`. With MCP OAuth
+    on, the challenge names the Protected Resource Metadata URL so clients start the OAuth
+    flow; with it off it is a plain `Bearer`. The accepted result rides on the request scope
+    to the tools, which keep `require_write` as the one write rule (no body parsing here).
+    """
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        authorization = Headers(scope=scope).get("authorization", "")
+        try:
+            result = await run_in_threadpool(
+                access_service.authenticate_mcp_bearer, authorization, _config_module.load_config
+            )
+        except access_service.AuthenticationError as error:
+            response = await run_in_threadpool(_bearer_challenge, error, bool(authorization))
+            await response(scope, receive, send)
+            return
+        scope[_AUTH_SCOPE_KEY] = result
+        await self.app(scope, receive, send)
+
+
+def _bearer_challenge(error: Any, presented: bool) -> JSONResponse:
+    """HTTP 401 for a refused bearer: RFC 6750 `WWW-Authenticate` plus the MCP code and text."""
+    code, message, reason = _MCP_ACCESS_ERRORS["authentication"].get(
+        error.code, ("INVALID_TOKEN", "Invalid or revoked token", "invalid_token")
+    )
+    mcp_auth_failures_total.labels(reason=reason).inc()
+    params = []
+    metadata_url = access_service.mcp_resource_metadata_url(_config_module.load_config())
+    if metadata_url is not None:
+        params += [f'resource_metadata="{metadata_url}"', 'scope="mcp:read mcp:write"']
+    if presented:
+        params += ['error="invalid_token"', f'error_description="{message}"']
+    challenge = "Bearer" + (" " + ", ".join(params) if params else "")
+    return JSONResponse(
+        {"error": "invalid_token", "error_description": message, "code": code},
+        status_code=401,
+        headers={"WWW-Authenticate": challenge, "Cache-Control": "no-store"},
+    )
+
+
+mcp_asgi_app = _RequestCaptureMiddleware(_BearerChallengeMiddleware(mcp.streamable_http_app()))
 
 
 def get_mcp_app() -> Any:

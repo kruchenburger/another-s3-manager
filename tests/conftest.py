@@ -348,6 +348,7 @@ def isolated_environment(monkeypatch, tmp_path, request):
         "OIDC_ALLOWED_PRIVATE_ORIGINS",
         "OIDC_ALLOW_INSECURE_HTTP",
         "LOCAL_LOGIN",
+        "MCP_OAUTH_ENABLED",
     ):
         monkeypatch.delenv(name, raising=False)
     # URL unit tests supply their own synthetic targets and never use a service.
@@ -362,6 +363,16 @@ def isolated_environment(monkeypatch, tmp_path, request):
     from another_s3_manager.access.oidc import discovery
 
     discovery._discovery = None
+    # MCP OAuth (1.8.0) keeps pending requests, codes, limits and CIMD documents in memory.
+    from another_s3_manager.access.oauth import cimd, limits, pending
+
+    pending.store.reset()
+    limits.authorize_limiter.reset()
+    limits.token_limiter.reset()
+    limits.token_ip_limiter.reset()
+    limits.revoke_limiter.reset()
+    cimd.reset()
+    cimd._transport = None
     monkeypatch.delenv("ADMIN_PASSWORD_FORCE", raising=False)
     # Sub-path hosting (ASM-86): a runner's BASE_PATH must never move every route.
     monkeypatch.delenv("BASE_PATH", raising=False)

@@ -19,7 +19,8 @@ import sys
 import time
 import uuid
 from pathlib import Path
-from typing import Annotated, Any, Dict, Optional
+from typing import Annotated, Any, Dict, Literal, Optional
+from urllib.parse import parse_qsl
 
 from alembic import command as command  # Preserve the main.command.upgrade patch point.
 
@@ -53,6 +54,7 @@ from another_s3_manager import move_jobs, schema, storage, web_base
 from another_s3_manager import users as users_module
 from another_s3_manager.auth import (
     apply_oidc_cookie_operations,
+    clear_oauth_request_cookie,
     clear_session_cookie,
     cookies_secure,
     get_current_admin_user,
@@ -64,11 +66,13 @@ from another_s3_manager.auth import (
     map_web_auth_error,
     map_web_oidc_error,
     map_web_token_error,
+    oauth_request_cookie,
     oidc_start_error_page,
     oidc_transaction_cookies,
     require_password_current,
     require_same_origin,
     session_cookie,
+    set_oauth_request_cookie,
     set_session_cookie,
     verify_csrf_token,
 )
@@ -470,6 +474,12 @@ async def lifespan(app_: FastAPI):
         run_startup_tasks()
     log_cookie_mode()
     oidc_settings = access_service.oidc_startup(load_config(force_reload=True))
+    oauth_root_paths = access_service.mcp_oauth_root_paths(load_config())
+    if oauth_root_paths:
+        logger.info(
+            "MCP OAuth is on under a base path: the reverse proxy must route %s and %s from the host root to ASM",
+            *oauth_root_paths,
+        )
     oidc_task = None
     if oidc_settings.enabled:
         import asyncio
@@ -3014,6 +3024,248 @@ async def cleanup_move_job(
     return await _move_call(move_jobs.registry.cleanup, job_id, current_user)
 
 
+# ============================================================================
+# MCP OAuth (1.8.0, ASM-18). Thin adapters over access.*; the rules live in
+# access/oauth/. Every path answers 404 unless mcp_oauth.enabled and mcp_enabled.
+# ============================================================================
+
+# OAuthError codes the authorize door sends to the SPA error page; fixed codes only, the
+# input is never echoed and no redirect goes to an unvalidated URI (C14).
+_OAUTH_PAGE_CODES = frozenset(
+    {
+        "INVALID_REQUEST",
+        "UNSUPPORTED_RESPONSE_TYPE",
+        "INVALID_SCOPE",
+        "INVALID_TARGET",
+        "INVALID_CLIENT",
+        "CLIENT_NOT_ALLOWED",
+        "CLIENT_DOCUMENT_UNAVAILABLE",
+        "INVALID_REDIRECT_URI",
+        "BUSY",
+    }
+)
+# The one table for the JSON doors (consent API, connected apps): code -> HTTP status.
+_OAUTH_JSON_STATUS = {
+    "OAUTH_UNAVAILABLE": 404,
+    "INVALID_BODY": 400,
+    "OAUTH_OTHER_BROWSER": 403,
+    "OAUTH_RECENT_SIGN_IN_REQUIRED": 403,
+    "OAUTH_NOT_ALLOWED": 403,
+    "OAUTH_REQUEST_DECIDED": 409,
+    "OAUTH_GRANT_LIMIT": 409,
+    "OAUTH_REQUEST_EXPIRED": 410,
+    "GRANT_NOT_FOUND": 404,
+    "BUSY": 503,
+}
+# The token and revocation doors answer RFC 6749 §5.2 bodies.
+_OAUTH_TOKEN_STATUS = {
+    "invalid_request": 400,
+    "invalid_grant": 400,
+    "invalid_scope": 400,
+    "invalid_target": 400,
+    "unsupported_grant_type": 400,
+    "rate_limited": 429,
+}
+_OAUTH_TOKEN_HEADERS = {"Cache-Control": "no-store", "Pragma": "no-cache", "Access-Control-Allow-Origin": "*"}
+_OAUTH_CORS_PREFLIGHT = {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, MCP-Protocol-Version",
+    "Access-Control-Max-Age": "600",
+}
+_OAUTH_NOT_FOUND = {"detail": "Not found"}
+
+
+def _oauth_answer(error: access_service.OAuthError, door: Literal["authorize", "json", "token"]):
+    """Map an OAuthError for one door (spec 14: one table, three answer shapes)."""
+    if error.code == "OAUTH_UNAVAILABLE":
+        return JSONResponse(_OAUTH_NOT_FOUND, status_code=404)
+    if error.redirectable:
+        return RedirectResponse(error.redirect, status_code=302, headers=_OIDC_HEADERS)
+    if door == "authorize":
+        code = error.code if error.code in _OAUTH_PAGE_CODES else "INVALID_REQUEST"
+        return RedirectResponse("/oauth/error?code=" + code, status_code=302, headers=_OIDC_HEADERS)
+    if door == "token":
+        status_code = _OAUTH_TOKEN_STATUS.get(error.code, 400)
+        code = "invalid_request" if error.code == "rate_limited" else error.code
+        headers = {**_OAUTH_TOKEN_HEADERS, **({"Retry-After": "60"} if status_code == 429 else {})}
+        body = {"error": code, **({"error_description": error.description} if error.description else {})}
+        return JSONResponse(body, status_code=status_code, headers=headers)
+    detail = {"code": error.code, "message": error.description}
+    if error.reason:
+        detail["reason"] = error.reason
+    return JSONResponse({"detail": detail}, status_code=_OAUTH_JSON_STATUS.get(error.code, 400), headers=_OIDC_HEADERS)
+
+
+def _client_ip(request: Request) -> str:
+    """scope["client"] after uvicorn applied FORWARDED_ALLOW_IPS (S6)."""
+    return request.client.host if request.client else "unknown"
+
+
+def _oauth_metadata(document: str, suffix: str):
+    try:
+        body = access_service.oauth_metadata(document, "/" + suffix if suffix else "")
+    except access_service.OAuthError as error:
+        return _oauth_answer(error, "json")
+    return JSONResponse(body, headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"})
+
+
+@app.get("/.well-known/oauth-protected-resource", include_in_schema=False)
+@app.get("/.well-known/oauth-protected-resource/{suffix:path}", include_in_schema=False)
+def oauth_protected_resource(suffix: str = ""):
+    """RFC 9728, also at the host-root form with the base path in the suffix (spec 3.1)."""
+    return _oauth_metadata("protected-resource", suffix)
+
+
+@app.get("/.well-known/oauth-authorization-server", include_in_schema=False)
+@app.get("/.well-known/oauth-authorization-server/{suffix:path}", include_in_schema=False)
+def oauth_authorization_server(suffix: str = ""):
+    """RFC 8414; a suffix other than PUBLIC_URL's path answers 404 (S15)."""
+    return _oauth_metadata("authorization-server", suffix)
+
+
+@app.get("/oauth/authorize", include_in_schema=False)
+def oauth_authorize(request: Request):
+    """Park the request in memory, bind it to this browser, and open the consent page.
+
+    The request ID travels in the URL fragment, so it never reaches a server or proxy log (S5).
+    """
+    try:
+        start = access_service.start_authorization(request.query_params.multi_items(), _client_ip(request))
+    except access_service.OAuthError as error:
+        return _oauth_answer(error, "authorize")
+    response = RedirectResponse("/oauth/consent#request=" + start.request_id, status_code=302, headers=_OIDC_HEADERS)
+    set_oauth_request_cookie(response, start.binding)
+    return response
+
+
+def _oauth_actor_error(error: access_service.AuthenticationError) -> JSONResponse:
+    status_code, detail, _ = map_web_auth_error("cookie", error)
+    return JSONResponse({"detail": detail}, status_code=status_code)
+
+
+@app.get("/api/oauth/request", include_in_schema=False)
+def oauth_request_read(
+    request: Request,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+    csrf_verified: bool = Depends(verify_csrf_token),
+):
+    """What the consent page shows; the request ID comes in X-OAuth-Request, never the URL."""
+    try:
+        body = access_service.read_authorization_request(
+            current_user, request.headers.get("x-oauth-request"), oauth_request_cookie(request)
+        )
+    except access_service.OAuthError as error:
+        return _oauth_answer(error, "json")
+    except access_service.AuthenticationError as error:
+        return _oauth_actor_error(error)
+    return JSONResponse(body, headers=_OIDC_HEADERS)
+
+
+def _decision_body(raw: bytes) -> tuple[bool, bool] | None:
+    """`{"approve": bool, "allow_write": bool}`; unknown fields or other types are refused."""
+    try:
+        body = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    if type(body) is not dict or set(body) - {"approve", "allow_write"}:
+        return None
+    approve, allow_write = body.get("approve"), body.get("allow_write", False)
+    if type(approve) is not bool or type(allow_write) is not bool:
+        return None
+    return approve, allow_write
+
+
+@app.post("/api/oauth/decision", include_in_schema=False)
+async def oauth_decision(
+    request: Request,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+    csrf_verified: bool = Depends(verify_csrf_token),
+):
+    """Approve or deny; answers the client redirect, which the SPA opens with location.assign."""
+    parsed = _decision_body(await request.body())
+    if parsed is None:
+        error = access_service.OAuthError("INVALID_BODY", "Send approve and allow_write as true or false.")
+        return _oauth_answer(error, "json")
+    approve, allow_write = parsed
+    try:
+        redirect = await run_in_threadpool(
+            access_service.decide_authorization,
+            current_user,
+            request.headers.get("x-oauth-request"),
+            oauth_request_cookie(request),
+            approve=approve,
+            allow_write=allow_write,
+        )
+    except access_service.OAuthError as error:
+        return _oauth_answer(error, "json")
+    except access_service.AuthenticationError as error:
+        return _oauth_actor_error(error)
+    response = JSONResponse({"redirect": redirect}, headers=_OIDC_HEADERS)
+    clear_oauth_request_cookie(response)
+    return response
+
+
+async def _form_pairs(request: Request) -> list[tuple[str, str]] | None:
+    """The form-encoded body as (name, value) pairs; None when it is not one."""
+    media = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if media != "application/x-www-form-urlencoded":
+        return None
+    try:
+        return parse_qsl((await request.body()).decode("utf-8"), keep_blank_values=True)
+    except (UnicodeDecodeError, ValueError):
+        return None
+
+
+@app.post("/oauth/token", include_in_schema=False)
+async def oauth_token(request: Request):
+    """Code redemption (PKCE S256) and refresh rotation. No cookie is read; CORS is * without credentials."""
+    pairs = await _form_pairs(request)
+    if pairs is None:
+        return _oauth_answer(access_service.OAuthError("invalid_request", "Send a form-encoded body."), "token")
+    try:
+        body = await run_in_threadpool(access_service.exchange_token, pairs, _client_ip(request))
+    except access_service.OAuthError as error:
+        return _oauth_answer(error, "token")
+    return JSONResponse(body, headers=_OAUTH_TOKEN_HEADERS)
+
+
+@app.post("/oauth/revoke", include_in_schema=False)
+async def oauth_revoke(request: Request):
+    """RFC 7009: either token kind revokes the whole grant; always 200."""
+    pairs = await _form_pairs(request)
+    try:
+        await run_in_threadpool(access_service.revoke_oauth_token, pairs or [], _client_ip(request))
+    except access_service.OAuthError as error:
+        return _oauth_answer(error, "token")
+    return Response(status_code=200, headers=_OAUTH_TOKEN_HEADERS)
+
+
+@app.options("/oauth/token", include_in_schema=False)
+@app.options("/oauth/revoke", include_in_schema=False)
+def oauth_preflight():
+    return Response(status_code=204, headers=_OAUTH_CORS_PREFLIGHT)
+
+
+@app.get("/api/me/connected-apps", include_in_schema=False)
+def list_my_connected_apps(current_user: Dict[str, Any] = Depends(get_current_user)):
+    """The user's MCP apps connected through OAuth, most recently used first."""
+    return {"apps": access_service.list_connected_apps(current_user)}
+
+
+@app.delete("/api/me/connected-apps/{grant_id}", include_in_schema=False)
+def disconnect_my_app(
+    grant_id: int,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+    csrf_verified: bool = Depends(verify_csrf_token),
+):
+    try:
+        access_service.disconnect_app(current_user, grant_id)
+    except access_service.OAuthError as error:
+        return _oauth_answer(error, "json")
+    return {"ok": True}
+
+
 # Mount MCP sub-app at /mcp — must come AFTER all @app.get/@app.post route
 # registrations (so the middleware stack is complete) and BEFORE the SPA
 # catch-all below: the catch-all is greedy, anything registered after it is
@@ -3040,8 +3292,10 @@ _SPA_DIR = STATIC_DIR / "app"
 # index.html — an HTML 200 for a typo'd API call reads as success to
 # clients and would mask MCP misroutes. (Known routes and the /mcp mount
 # win by registration order; this guard covers the UNKNOWN remainder.)
-_RESERVED_PREFIXES = ("api/", "mcp/")
-_RESERVED_EXACT = {"api", "mcp", "metrics", "health"}
+_RESERVED_PREFIXES = ("api/", "mcp/", "oauth/", ".well-known/")
+_RESERVED_EXACT = {"api", "mcp", "metrics", "health", "oauth", ".well-known"}
+# The two SPA pages under the reserved oauth/ prefix (MCP OAuth consent and error, 1.8.0).
+_OAUTH_SPA_DOCUMENTS = frozenset({"oauth/consent", "oauth/error"})
 
 
 # Pre-Phase-7, bare /mcp worked via Starlette's redirect_slashes (307 to
@@ -3067,7 +3321,8 @@ async def serve_spa(full_path: str):
 
     from fastapi import Response
 
-    if full_path in _RESERVED_EXACT or full_path.startswith(_RESERVED_PREFIXES):
+    reserved = full_path in _RESERVED_EXACT or full_path.startswith(_RESERVED_PREFIXES)
+    if reserved and full_path not in _OAUTH_SPA_DOCUMENTS:
         raise HTTPException(status_code=404, detail="Not found")
 
     # Block path traversal at the route level (storage path rules are for S3 keys). Only a whole

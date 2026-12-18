@@ -23,11 +23,14 @@ HTTP first; this script adds only what needs the Access API.
   its password.
 
 1.8.0 rows:
-- one OAuth grant (oauth_grants, revision c180a001) for ROLLBACK_MERGE_TARGET;
-  the job then runs `asm db downgrade`, which drops it with its table. Written
-  as a model row until 1.8.0's Access API issues grants (spec 13, PR B);
-- mcp_oauth.personal_tokens "admins" in the config: older releases keep the
-  object unread, so the member's PAT works again after the rollback.
+- one OAuth grant (oauth_grants, revision c180a001) for ROLLBACK_MERGE_TARGET,
+  issued through the real flow (authorize, consent, code with PKCE) to the
+  configured client adm_rollback; the job then runs `asm db downgrade`, which
+  drops it with its table. MCP OAuth is enabled for this process only
+  (MCP_OAUTH_ENABLED); the server keeps it off;
+- mcp_oauth with personal_tokens "admins" and the configured client in the
+  config: older releases keep the object unread, so the member's PAT works
+  again after the rollback.
 
 Prints nothing secret; progress goes to stderr.
 """
@@ -42,21 +45,24 @@ os.environ.update(
         "PUBLIC_URL": "https://asm.rollback.test",
         "OIDC_CLIENT_ID": "asm",
         "COOKIE_SECURE": "true",
+        "MCP_OAUTH_ENABLED": "true",
     }
 )
 
+import base64  # noqa: E402
 import hashlib  # noqa: E402
 import json  # noqa: E402
 import secrets  # noqa: E402
 import sys  # noqa: E402
-from datetime import UTC, datetime, timedelta  # noqa: E402
+from datetime import UTC, datetime  # noqa: E402
+from urllib.parse import parse_qs, urlsplit  # noqa: E402
 
 from sqlalchemy import select  # noqa: E402
 
 from another_s3_manager import access, config  # noqa: E402
 from another_s3_manager.constants import CONFIG_FILE  # noqa: E402
 from another_s3_manager.database import begin_write, session_scope  # noqa: E402
-from another_s3_manager.models import OAuthGrant, User, UserIdentity  # noqa: E402
+from another_s3_manager.models import User, UserIdentity  # noqa: E402
 
 ISSUER = os.environ["OIDC_ISSUER"]
 ADMIN = os.environ.get("ROLLBACK_ADMIN", "admin")
@@ -64,6 +70,12 @@ MERGE_TARGET = os.environ["ROLLBACK_MERGE_TARGET"]
 PENDING_TARGET = os.environ["ROLLBACK_PENDING_TARGET"]
 SSO_SOURCE = os.environ.get("ROLLBACK_SSO_SOURCE", "rollback-sso-duplicate")
 PENDING_EMAIL = os.environ.get("ROLLBACK_PENDING_EMAIL", "rollback-pending@example.test")
+OAUTH_CLIENT = "adm_rollback"
+OAUTH_REDIRECT = "http://127.0.0.1/callback"
+MCP_OAUTH = {
+    "personal_tokens": "admins",
+    "clients": [{"id": OAUTH_CLIENT, "name": "Rollback check", "redirect_uris": [OAUTH_REDIRECT]}],
+}
 
 
 def log(message):
@@ -105,39 +117,50 @@ def write_config(*, email_linking):
             ],
         },
     }
-    cfg["mcp_oauth"] = {"personal_tokens": "admins"}
+    cfg["mcp_oauth"] = MCP_OAUTH
     config.save_config(cfg)
     stored = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
     oidc = stored["auth"]["oidc"]
     if oidc.get("email_linking") is not email_linking or oidc["role_mapping"]["mode"] != "initial":
         fail("config.json does not hold the fixture values")
-    if stored.get("mcp_oauth") != {"personal_tokens": "admins"}:
-        fail("config.json does not hold the personal-token policy")
+    if stored.get("mcp_oauth") != MCP_OAUTH:
+        fail("config.json does not hold the personal-token policy and the OAuth client")
 
 
 def create_oauth_grant(owner_id):
-    """A connected MCP app as 1.8.0 stores it; only its hash of a refresh token."""
-    owner = access.principal_for(owner_id).user
-    now = datetime.now(UTC)
-    with session_scope() as session:
-        begin_write(session)
-        session.add(
-            OAuthGrant(
-                user_id=owner_id,
-                auth_generation=owner["auth_generation"],
-                session_epoch=owner["session_epoch"],
-                amr="pwd",
-                client_id="https://claude.ai/oauth/claude-code-client-metadata",
-                client_kind="known",
-                client_name="Claude Code",
-                redirect_host="loopback",
-                scope="mcp:read",
-                resource=os.environ["PUBLIC_URL"] + "/mcp",
-                refresh_hash=hashlib.sha256(("as3m_ort_" + secrets.token_urlsafe(32)).encode()).hexdigest(),
-                created_at=now,
-                expires_at=now + timedelta(days=7),
-            )
-        )
+    """A connected MCP app, issued by 1.8.0's own flow; the database keeps only a refresh-token hash."""
+    owner = access.principal_for(owner_id)
+    session = access.issue_session(owner, method="oidc", lifetime_minutes=5)
+    actor = access.authenticate_session(session).to_user_dict()
+    verifier = secrets.token_urlsafe(48)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    start = access.start_authorization(
+        [
+            ("response_type", "code"),
+            ("client_id", OAUTH_CLIENT),
+            ("redirect_uri", OAUTH_REDIRECT),
+            ("code_challenge", challenge),
+            ("code_challenge_method", "S256"),
+            ("resource", os.environ["PUBLIC_URL"] + "/mcp"),
+        ],
+        "127.0.0.1",
+    )
+    redirect = access.decide_authorization(actor, start.request_id, start.binding, approve=True, allow_write=False)
+    code = parse_qs(urlsplit(redirect).query)["code"][0]
+    tokens = access.exchange_token(
+        [
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("client_id", OAUTH_CLIENT),
+            ("redirect_uri", OAUTH_REDIRECT),
+            ("code_verifier", verifier),
+        ],
+        "127.0.0.1",
+    )
+    if [app["client_name"] for app in access.list_connected_apps(actor)] != ["Rollback check"]:
+        fail("the OAuth grant was not stored")
+    if tokens.get("scope") != "mcp:read":
+        fail("the OAuth grant has an unexpected scope")
 
 
 def create_sso_duplicate():
