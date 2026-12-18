@@ -53,10 +53,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or revoked token, `PAT_NOT_ALLOWED`, password change required) with
   `WWW-Authenticate: Bearer`, instead of a tool error inside an MCP response.
   The body keeps the MCP code and message. With OAuth on, the challenge names
-  the protected resource metadata URL so apps can start the sign-in. Tests
-  `test_mcp_body_guard_does_not_reject_small_tool_calls` and
-  `test_bare_mcp_under_base_is_served_not_redirected` now send a token, and
-  `test_authentication_delegates_to_access` stubs the new dispatcher.
+  the protected resource metadata URL so apps can start the sign-in.
 - **PostgreSQL and MySQL databases upgrade in place.** A server database
   created by 1.7.x is upgraded on start (or by `asm db migrate` with
   `ASM_DB_MIGRATE_ON_START=false`) instead of being refused as "created by a
@@ -92,6 +89,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Under a base path, route `/.well-known/oauth-authorization-server/<prefix>`
   and `/.well-known/oauth-protected-resource/<prefix>/mcp` from the host root
   to ASM before turning OAuth on ([path prefix](docs/path-prefix.md#single-sign-on-and-mcp-apps)).
+- `BASE_PATH` may no longer start with `oauth` or `.well-known`: such a prefix
+  now stops startup. Choose another prefix before upgrading.
 - Changing `PUBLIC_URL` ends every connected app: people connect again.
 - An app that still sends a personal token never offers the sign-in: remove
   the `Authorization` header and add the server again.

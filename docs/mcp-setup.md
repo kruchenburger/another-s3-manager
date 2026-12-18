@@ -285,6 +285,12 @@ to after sign-in:
 }
 ```
 
+Cursor's return address differs between versions and is not yet confirmed:
+older builds use `cursor://anysphere.cursor-mcp/oauth/callback`, newer ones
+reportedly a `http://localhost` address. The snippet lists both; adjust it to
+what your Cursor uses. MCP Inspector's `http://localhost:6274/oauth/callback`
+is unconfirmed too.
+
 A `localhost`, `127.0.0.1` or `[::1]` address matches any port, so
 `http://localhost/oauth/callback` also covers `http://localhost:6274/oauth/callback`.
 If the approval flow ends with "This app's return address isn't allowed",

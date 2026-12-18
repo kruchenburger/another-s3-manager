@@ -453,8 +453,8 @@ another-s3-manager exposes an MCP (Model Context Protocol) server at `/mcp`,
 allowing AI agents (Claude Desktop, Cursor, Codex) to interact with your S3
 storage using the same roles and bucket access as the token's owner in the web UI.
 
-Quick start with sign-in: set `PUBLIC_URL` and `"mcp_oauth": {"enabled": true}`
-in `config.json`, add `https://your-asm/mcp` to the app and approve it in the
+Quick start with sign-in: set the `PUBLIC_URL` environment variable and
+`"mcp_oauth": {"enabled": true}` in `config.json`, add `https://your-asm/mcp` to the app and approve it in the
 browser. Quick start with a token: log in → User menu → MCP tokens → create.
 Copy the plaintext token once, paste into your AI agent's MCP config.
 

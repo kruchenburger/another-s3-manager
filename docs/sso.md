@@ -164,7 +164,8 @@ deadline; initial denial preserves manual privileges. Both bump epoch, refuse
 login and leave applied mode unchanged. A successful login is the only event
 that changes applied mode.
 
-Session lifetime is a strict integer 1–10080 minutes, effective default 180. `session_max_minutes: null` inherits `JWT_ACCESS_TOKEN_EXPIRE_MINUTES`,
+Session lifetime is a strict integer 1–10080 minutes, effective default
+180. `session_max_minutes: null` inherits `JWT_ACCESS_TOKEN_EXPIRE_MINUTES`,
 validated against the same range; invalid inheritance fails validation. Settings
 are validated at startup and on reload/save. Invalid runtime reload retains
 last-good config and refuses its triggering operation. Admin settings are
@@ -382,9 +383,10 @@ connection follows the account: what ends a web sign-in ends the app.
   sign-in, once the account may no longer sign in with a password. Apps
   approved through SSO keep working.
 - **SSO access expiry** (`sync` mapping, 7 days after the last SSO sign-in)
-  ends the account's apps too. A connection lasts at most `grant_days`
-  (7 by default), so a person removed from the IdP keeps MCP access for at
-  most 7 days and 15 minutes. Disable the account to cut it at once.
+  ends the account's apps too. A connection lasts at most `grant_days`, so a
+  person removed from the IdP keeps MCP access for at most `grant_days` plus
+  `recent_sign_in_minutes` (7 days and 15 minutes by default). Disable the
+  account to cut it at once.
 - **IdP outage.** Connected apps keep working: refreshing a connection never
   calls the IdP. New connections need a recent sign-in, so only accounts allowed
   a password can connect, such as the break-glass admin under
