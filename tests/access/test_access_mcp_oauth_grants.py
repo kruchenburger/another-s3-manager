@@ -237,6 +237,7 @@ def test_consent_requires_the_same_browser_and_decides_once(oauth_on):
     assert _token_error(access.read_authorization_request, actor, start.request_id, "other") == "OAUTH_OTHER_BROWSER"
     shown = access.read_authorization_request(actor, start.request_id, start.binding)
     assert shown["client_name"] == "CLI" and shown["redirect_host"] == "loopback" and shown["allowed"] is True
+    assert shown["access_days"] == 7  # the consent page states the hard lifetime (D2)
     access.decide_authorization(actor, start.request_id, start.binding, approve=False, allow_write=False)
     assert (
         _token_error(

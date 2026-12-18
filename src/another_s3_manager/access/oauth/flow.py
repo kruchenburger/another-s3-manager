@@ -336,6 +336,8 @@ def read_authorization_request(actor: dict, request_id, binding) -> dict:
             "roles": len(service.allowed_roles(actor, config)),
             "is_admin": actor.get("is_admin") is True,
         },
+        # The hard lifetime the consent page states (D2): activity never extends it.
+        "access_days": settings.grant_days,
         "needs_recent_sign_in": not _recent(actor, settings, now),
         "allowed": reason is None,
         "refusal": _CONNECT_REFUSALS.get(reason, "NOT_ALLOWED") if reason else None,
