@@ -206,9 +206,9 @@ def test_store_binds_requests_to_the_browser_and_decides_once():
     with pytest.raises(pending.RequestRefused, match="OAUTH_OTHER_BROWSER"):
         store.peek(request_id, "other")
     request = store.peek(request_id, "b")
-    store.take(request_id, "b", request)
+    store.decide(request_id, "b", request, None)
     with pytest.raises(pending.RequestRefused, match="OAUTH_REQUEST_DECIDED"):
-        store.take(request_id, "b", request)
+        store.decide(request_id, "b", request, None)
     with pytest.raises(pending.RequestRefused, match="OAUTH_REQUEST_EXPIRED"):
         store.peek("unknown", "b")
 
@@ -238,11 +238,18 @@ def test_store_decide_denies_without_a_code():
         store.peek(request_id, "b")
 
 
+def _approved_code(store):
+    """Issue a code the way flow does: one approved decision on a fresh request."""
+    request_id = store.add_request(_request())
+    request = store.peek(request_id, "b")
+    return store.decide(request_id, "b", request, pending.PendingCode(request, 1, "g", 0, "pwd", "mcp:read", 0.0))
+
+
 def test_store_expires_requests_and_codes():
     now = [1000.0]
     store = pending.Store(clock=lambda: now[0])
     request_id = store.add_request(_request())
-    code = store.add_code(pending.PendingCode(_request(), 1, "g", 0, "pwd", "mcp:read", 0.0))
+    code = _approved_code(store)
     now[0] += pending.CODE_TTL + 1
     assert store.redeem(code) == (None, False)
     now[0] += pending.REQUEST_TTL
@@ -252,7 +259,7 @@ def test_store_expires_requests_and_codes():
 
 def test_store_detects_a_second_redemption():
     store = pending.Store()
-    raw = store.add_code(pending.PendingCode(_request(), 1, "g", 0, "pwd", "mcp:read", 0.0))
+    raw = _approved_code(store)
     code, first = store.redeem(raw)
     assert first is True
     again, second = store.redeem(raw)

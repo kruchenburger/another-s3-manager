@@ -438,6 +438,29 @@ def test_connected_apps_show_a_policy_change_and_a_stored_revocation(monkeypatch
     assert _listed(actor) == ("ended", "disconnected")
 
 
+def test_connected_apps_show_paused_when_oauth_is_off_and_can_still_disconnect(monkeypatch):
+    _configure(monkeypatch)
+    actor = _actor()
+    body = _connected(actor)
+    _configure(monkeypatch, enabled=False)
+    (app,) = access.list_connected_apps(actor)
+    assert (app["status"], app["ended_reason"]) == ("paused", "oauth_disabled")
+    assert app["expires_at"] > datetime.now(UTC)
+    access.disconnect_app(actor, app["id"])
+    _configure(monkeypatch)
+    assert _listed(actor) == ("ended", "disconnected")
+    assert _refused(body["access_token"]) == "oauth_invalid_token"
+
+
+def test_connected_apps_check_a_legacy_account_without_a_generation(oauth_on):
+    actor = _actor()
+    _connected(actor)
+    _change_user(actor["id"], auth_generation=None)
+    # The next use would materialize a new generation that cannot match the grant.
+    assert _listed(actor) == ("ended", "account")
+    assert _grant_row()[0] is None  # listing never revokes or materializes
+
+
 def test_connected_apps_show_a_password_grant_ended_by_local_login(oauth_on):
     actor = _actor()
     _connected(actor)

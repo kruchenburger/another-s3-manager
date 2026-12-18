@@ -65,6 +65,16 @@ describe("ConnectedAppsTable", () => {
     expect(onDisconnect).toHaveBeenCalledWith(expect.objectContaining({ id: 1 }));
   });
 
+  it("shows a paused app with its expiry and keeps Disconnect", async () => {
+    const onDisconnect = renderTable([app({ status: "paused", ended_reason: "oauth_disabled" })]);
+    const row = screen.getAllByRole("row")[1];
+    expect(within(row).getByText("Paused")).toBeInTheDocument();
+    expect(within(row).getByText("Connecting apps is turned off on this server")).toBeInTheDocument();
+    expect(within(row).getByText("in 5 days")).toBeInTheDocument();
+    await userEvent.click(within(row).getByRole("button", { name: "Disconnect Claude Code" }));
+    expect(onDisconnect).toHaveBeenCalledWith(expect.objectContaining({ id: 1 }));
+  });
+
   it("shows the server's state: why an app ended, no expiry and no Disconnect for it", () => {
     renderTable([
       app({ status: "ended", ended_reason: "local_login" }),

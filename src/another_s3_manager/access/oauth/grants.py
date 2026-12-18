@@ -477,9 +477,11 @@ def list_for_user(user_id: int, settings: OAuthSettings, config: dict, now: date
     """The user's connected apps, newest use first (C14); revoked and expired rows included.
 
     `status` and `expires_at` are the effective state (spec 3.8, 6.4), from the same check
-    every use runs, without revoking anything: `active`, `expired` (its time ran out,
-    including a lowered `grant_days`) or `ended` with `ended_reason` (a stored revocation,
-    or a condition the next use would refuse, such as a bumped session epoch or a policy).
+    every use runs, without revoking anything: `active`, `paused` (OAuth or MCP is turned
+    off; the grant is kept and works again if it is turned back on before it expires),
+    `expired` (its time ran out, including a lowered `grant_days`) or `ended` with
+    `ended_reason` (a stored revocation, or a condition the next use would refuse, such as
+    a bumped session epoch or a policy). Paused and active rows can be disconnected.
     """
     with session_scope() as session:
         rows = session.scalars(select(OAuthGrant).where(OAuthGrant.user_id == user_id)).all()
@@ -490,9 +492,15 @@ def list_for_user(user_id: int, settings: OAuthSettings, config: dict, now: date
             if row.revoked_at is not None:
                 status, reason = "ended", row.revoked_reason
             else:
-                refusal = check(grant, user, settings, config, now) if usable else None
+                # A legacy row without a generation is checked as "no account": the next use
+                # materializes a fresh random generation, which can never match the one this
+                # grant was bound to, so the use refuses it with `account` (after the same
+                # earlier conditions). Reading must not write, so no materialization here.
+                refusal = check(grant, user if usable else None, settings, config, now)
                 if refusal is None:
                     status, reason = "active", None
+                elif refusal == "oauth_disabled":
+                    status, reason = "paused", refusal
                 elif refusal == "expired":
                     status, reason = "expired", None
                 else:
