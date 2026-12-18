@@ -15,6 +15,7 @@ import {
 import { useForm } from "@mantine/form";
 import { AlertCircle, BookOpen, Github } from "lucide-react";
 import { useNavigate, useLocation } from "react-router-dom";
+import { CONSENT_PATH } from "@/features/oauth/consentRequest";
 import { useLogin } from "@/features/auth/hooks/useLogin";
 import { useMe } from "@/features/auth/hooks/useMe";
 import { useAppInfo } from "@/hooks/useAppInfo";
@@ -121,6 +122,11 @@ export function LoginPage() {
           <CubeLogo size={96} mode="static" />
           <Title order={2}>{appName}</Title>
         </div>
+        {returnTo === CONSENT_PATH && (
+          <Text size="sm" c="dimmed" ta="center" mb="md">
+            Sign in to review the app's request. Nothing is connected until you allow it.
+          </Text>
+        )}
         {!auth && (
           <Text size="sm" c="dimmed">
             {appInfoFailed

@@ -225,6 +225,25 @@ describe("LoginPage parity additions", () => {
     );
   }
 
+  it.each([
+    [{ from: "/oauth/consent" }, true],
+    [{ from: "/r/foo" }, false],
+    [null, false],
+  ])("explains a sign-in asked for by an app's request only (%o)", (state, shown) => {
+    render(
+      <MantineProvider>
+        <MemoryRouter initialEntries={[{ pathname: "/login", state }]}>
+          <LoginPage />
+        </MemoryRouter>
+      </MantineProvider>,
+    );
+    const hint = screen.queryByText(
+      "Sign in to review the app's request. Nothing is connected until you allow it.",
+    );
+    if (shown) expect(hint).toBeInTheDocument();
+    else expect(hint).not.toBeInTheDocument();
+  });
+
   it("bounces to the origin route when the session is valid (isSuccess)", async () => {
     useMeMock.mockReturnValue({ data: { username: "admin" }, isSuccess: true });
     renderWithRoutes();

@@ -484,7 +484,10 @@ def _paused_reason(config: dict) -> str:
 
 
 def list_for_user(user_id: int, settings: OAuthSettings, config: dict, now: datetime) -> list[dict]:
-    """The user's connected apps, newest use first (C14); revoked and expired rows included.
+    """The user's connected apps; revoked and expired rows included.
+
+    Order: the ones that can still be used (active, paused) first, then the rest; newest
+    connected first in each group, so a fresh connection is on top before its first use.
 
     `status` and `expires_at` are the effective state (spec 3.8, 6.4), from the same check
     every use runs, without revoking anything: `active`, `paused` (OAuth or MCP is turned
@@ -538,8 +541,11 @@ def list_for_user(user_id: int, settings: OAuthSettings, config: dict, now: date
                     "ended_reason": reason,
                 }
             )
-    epoch = datetime.min.replace(tzinfo=UTC)
-    return sorted(items, key=lambda item: (item["last_used_at"] or epoch, item["created_at"]), reverse=True)
+    return sorted(
+        items,
+        key=lambda item: (item["status"] in ("active", "paused"), item["created_at"], item["id"]),
+        reverse=True,
+    )
 
 
 def disconnect(user_id: int, grant_id: int, now: datetime) -> bool:

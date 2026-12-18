@@ -8,6 +8,7 @@ import { useDeleteMyToken } from "@/features/tokens/hooks/useDeleteToken";
 import { useUpdateMyToken } from "@/features/tokens/hooks/useUpdateToken";
 import { useMe } from "@/features/auth/hooks/useMe";
 import { useConnectedApps } from "@/features/oauth/hooks/useConnectedApps";
+import { accessLabel } from "@/features/oauth/oauthCopy";
 import { useDisconnectApp } from "@/features/oauth/hooks/useDisconnectApp";
 import { ConnectedAppsTable } from "@/components/ConnectedApps/ConnectedAppsTable";
 import { PersonalTokensBanner } from "@/components/Tokens/PersonalTokensBanner";
@@ -20,6 +21,7 @@ import { QueryErrorState } from "@/components/QueryErrorState/QueryErrorState";
 import { notifications } from "@mantine/notifications";
 import { runWithToasts } from "@/utils/mutationToast";
 import { getErrorMessage } from "@/utils/apiError";
+import { formatLocaleDateTime } from "@/utils/formatDate";
 import type {
   ApiToken,
   ApiTokenWithPlaintext,
@@ -115,9 +117,22 @@ export function ApiTokensPage() {
               </Tooltip>
             </Group>
             <Text size="sm" c="dimmed">
-              Use these tokens to authorize AI agents (Claude Desktop, Cursor, etc.) at the{" "}
-              <Text span ff="monospace">/mcp</Text> endpoint. They do <strong>not</strong>{" "}
-              grant access to the web API — that uses your session cookie.
+              {connectApps ? (
+                <>
+                  Let AI apps such as Claude Code or Cursor work with your files through this
+                  server's <Text span ff="monospace">/mcp</Text> address. Connect an app by
+                  approving it in the browser
+                  {personalTokensAllowed
+                    ? ", or create a personal token for an app or script that can't sign in."
+                    : "."}
+                </>
+              ) : (
+                <>
+                  Use these tokens to authorize AI agents (Claude Desktop, Cursor, etc.) at the{" "}
+                  <Text span ff="monospace">/mcp</Text> endpoint. They do <strong>not</strong>{" "}
+                  grant access to the web API — that uses your session cookie.
+                </>
+              )}
             </Text>
             {!personalTokensAllowed && <PersonalTokensBanner connectApps={connectApps} />}
             {showConnectedApps && (
@@ -163,6 +178,7 @@ export function ApiTokensPage() {
             {!isLoading && (
               <TokensTable
                 tokens={tokens}
+                turnedOff={!personalTokensAllowed}
                 onRevoke={(t) => setRevokeTarget(t)}
                 onEdit={(t) => setEditTarget(t)}
               />
@@ -209,7 +225,9 @@ export function ApiTokensPage() {
               <Text span fw={600}>
                 {disconnectTarget.client_name}
               </Text>
-              ? It loses access right away. To use it again, connect it again from the app.
+              , connected {formatLocaleDateTime(disconnectTarget.created_at)} with{" "}
+              {accessLabel(disconnectTarget.access).toLowerCase()} access? This connection loses
+              access right away. To use it again, connect it again from the app.
             </>
           )
         }

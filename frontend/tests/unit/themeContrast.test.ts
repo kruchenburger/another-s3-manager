@@ -1,3 +1,4 @@
+import { DEFAULT_THEME } from "@mantine/core";
 import { describe, expect, it } from "vitest";
 import {
   coralRed,
@@ -37,6 +38,12 @@ describe("airify palette contrast guards (WCAG AA)", () => {
   it("dimmed text (dark.2) >= 4.5:1 on body and elevated surface", () => {
     expect(contrast(dark[2], BODY_DARK)).toBeGreaterThanOrEqual(4.5);
     expect(contrast(dark[2], SURFACE_DARK)).toBeGreaterThanOrEqual(4.5);
+  });
+
+  it("dimmed as a control border >= 3:1 on the card in both schemes", () => {
+    // The consent page's unticked write box. Light dimmed is Mantine's gray.6.
+    expect(contrast(dark[2], SURFACE_DARK)).toBeGreaterThanOrEqual(3);
+    expect(contrast(DEFAULT_THEME.colors.gray[6], "#ffffff")).toBeGreaterThanOrEqual(3);
   });
 
   it("primary text (dark.0) >= 7:1 on body and elevated surface", () => {

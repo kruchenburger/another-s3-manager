@@ -64,4 +64,19 @@ describe("TokensTable", () => {
     expect(screen.queryByLabelText(/edit revoked-tok/i)).not.toBeInTheDocument();
     expect(screen.queryByLabelText(/revoke revoked-tok/i)).not.toBeInTheDocument();
   });
+
+  it("shows a working token as Active by default", () => {
+    renderTable();
+    expect(screen.getByText("Active")).toBeInTheDocument();
+    expect(screen.queryByText("Turned off")).not.toBeInTheDocument();
+  });
+
+  it("shows tokens refused by policy as Turned off, and revoked ones as Revoked", () => {
+    renderTable({ tokens: [TOKEN_FIXTURE, REVOKED_TOKEN], turnedOff: true });
+    expect(screen.getByText("Turned off")).toBeInTheDocument();
+    expect(screen.getByText("Revoked")).toBeInTheDocument();
+    expect(screen.queryByText("Active")).not.toBeInTheDocument();
+    // It can still be revoked.
+    expect(screen.getByLabelText(/revoke ci-token/i)).toBeInTheDocument();
+  });
 });
