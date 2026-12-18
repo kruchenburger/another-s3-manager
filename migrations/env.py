@@ -32,9 +32,10 @@ def run_migrations_offline() -> None:
 
 def _run_migrations(connection: Connection) -> None:
     if connection.dialect.name != "sqlite":
-        # Only the verified bootstrap may stamp a server. No portable upgrade
-        # revisions exist yet. The caller owns the lock and transaction.
-        if not config.attributes.get("verified_server_schema"):
+        # Only the verified bootstrap may stamp a server, and only schema.py may
+        # upgrade or downgrade one: it admits revisions from SERVER_BASELINE on,
+        # never the SQLite-only history. The caller owns the lock and transaction.
+        if not (config.attributes.get("verified_server_schema") or config.attributes.get("server_upgrade")):
             raise RuntimeError("The historical Alembic revisions are SQLite-only.")
         context.configure(connection=connection, target_metadata=target_metadata)
         context.run_migrations()

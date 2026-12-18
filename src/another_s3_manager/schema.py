@@ -19,7 +19,15 @@ from another_s3_manager.models import Base
 logger = logging.getLogger(__name__)
 _MIGRATION_KEY = 0x41534D5F534348
 _TABLES = frozenset(Base.metadata.tables)
-_COUNT_ORDER = ("users", "user_roles", "api_tokens", "bans", "user_identities", "oidc_login_transactions")
+_COUNT_ORDER = (
+    "users",
+    "user_roles",
+    "api_tokens",
+    "bans",
+    "user_identities",
+    "oidc_login_transactions",
+    "oauth_grants",
+)
 _NEEDS_MIGRATION = (
     "The database schema is not up to date and ASM_DB_MIGRATE_ON_START is false. Stop ASM and run: asm db migrate"
 )
@@ -30,6 +38,13 @@ class DatabaseStatus:
     target: str
     revision: str | None
     counts: tuple[tuple[str, int], ...] = ()
+
+
+@dataclass(frozen=True)
+class Downgrade:
+    previous: str
+    target: str
+    dropped: tuple[str, ...]
 
 
 class DatabaseStartupError(RuntimeError):
@@ -135,25 +150,71 @@ def _classify(backend: str, names: set[str], query) -> str | None:
             )
         raise DatabaseStartupError(message)
     revision = rows[0][0]
-    # All earlier revisions are SQLite-only. There is no older server baseline.
+    expected = _TABLES
     if revision != database.SCHEMA_HEAD:
-        if backend == "sqlite":
-            scripts = ScriptDirectory.from_config(_alembic_config())
-            if any(script.revision == revision for script in scripts.walk_revisions()):
-                return revision
-        raise DatabaseStartupError(
-            f"The database schema is at revision {revision}, which this ASM version does not know. "
-            "A newer ASM created it: run that version or restore a backup."
-        )
-    missing = _TABLES - names
+        # A known older revision is upgraded by the caller. Server databases start at
+        # SERVER_BASELINE: the revisions before it are SQLite-only and never apply there.
+        if revision not in _upgradable_revisions(backend):
+            raise DatabaseStartupError(
+                f"The database schema is at revision {revision}, which this ASM version does not know. "
+                "A newer ASM created it: run that version or restore a backup."
+            )
+        expected = _tables_at(revision)
+        if expected is None:
+            # SQLite history before SERVER_BASELINE: Alembic's upgrade is the check.
+            return revision
+    missing = expected - names
     if missing:
         raise DatabaseStartupError(
             f"The database is marked as revision {revision} but the table {min(missing)} is missing. "
             "Restore a complete ASM backup."
         )
     if backend == "mysql":
-        _require_innodb(query, _TABLES | {"alembic_version"})
+        _require_innodb(query, expected | {"alembic_version"})
     return revision
+
+
+# Tables each revision from SERVER_BASELINE on adds; a damaged older database is refused
+# with the backup advice before any upgrade touches it.
+_TABLES_ADDED_BY = {"c180a001": frozenset({"oauth_grants"})}
+
+
+def _tables_at(revision: str) -> frozenset[str] | None:
+    """The model tables a database at `revision` must hold, or None below SERVER_BASELINE."""
+    scripts = _scripts()
+    server_range = {s.revision for s in scripts.iterate_revisions("heads", database.SERVER_BASELINE, inclusive=True)}
+    if revision not in server_range:
+        return None
+    later = (s.revision for s in scripts.iterate_revisions("heads", revision))
+    return _TABLES - frozenset().union(*(_TABLES_ADDED_BY.get(r, frozenset()) for r in later))
+
+
+def _scripts() -> ScriptDirectory:
+    return ScriptDirectory.from_config(_alembic_config())
+
+
+def _upgradable_revisions(backend: str) -> frozenset[str]:
+    """Revisions older than head that this image can upgrade on the backend."""
+    scripts = _scripts()
+    if backend == "sqlite":
+        known = {script.revision for script in scripts.walk_revisions()}
+    else:
+        known = {
+            script.revision for script in scripts.iterate_revisions("heads", database.SERVER_BASELINE, inclusive=True)
+        }
+    return frozenset(known - {database.SCHEMA_HEAD})
+
+
+def downgrade_targets() -> tuple[str, ...]:
+    """Revisions `asm db downgrade --to` accepts, newest first: the published server range below head.
+
+    Every engine shares the range. Older SQLite revisions predate the 1.3.1 security
+    fields; going back that far is a development task for plain Alembic.
+    """
+    revisions = [
+        script.revision for script in _scripts().iterate_revisions("heads", database.SERVER_BASELINE, inclusive=True)
+    ]
+    return tuple(revision for revision in revisions if revision != database.SCHEMA_HEAD)
 
 
 _TABLE_QUERIES = {
@@ -302,8 +363,20 @@ def _ensure_server(connection: Connection, cfg: Config, lock_timeout: int, migra
             command.stamp(cfg, database.SCHEMA_HEAD)
             if schema_state(connection) != database.SCHEMA_HEAD:
                 _incomplete("alembic_version")
+        elif previous != database.SCHEMA_HEAD:
+            if not migrate:
+                raise DatabaseStartupError(_NEEDS_MIGRATION)
+            # Under the migration lock and in this connection's transaction. On MySQL
+            # each DDL statement commits on its own; the lock still excludes other ASM.
+            cfg.attributes["server_upgrade"] = True
+            command.upgrade(cfg, "head")
+            _verify_schema(connection)
+            if schema_state(connection) != database.SCHEMA_HEAD:
+                _incomplete("alembic_version")
     if previous is None:
         logger.info("Schema created at %s.", database.SCHEMA_HEAD)
+    elif previous != database.SCHEMA_HEAD:
+        logger.info("Schema upgraded from %s to %s.", previous, database.SCHEMA_HEAD)
     version = ".".join(map(str, connection.dialect.server_version_info))
     target = database.database_target(connection.engine.url).split("://", 1)[1]
     logger.info("database: %s %s at %s", connection.dialect.name, version, target)
@@ -395,3 +468,66 @@ def ensure_schema(*, lock_timeout: int = 60, explicit: bool = False, url: URL | 
             if pinned_target:
                 raise DatabaseStartupError(f"Database schema operation failed ({type(error).__name__}).") from None
             raise DatabaseStartupError(_schema_diagnostic(connection, error)) from None
+
+
+_NOTHING_TO_DOWNGRADE = "The database is not initialised; there is nothing to downgrade."
+
+
+def downgrade_schema(target: str, *, lock_timeout: int = 60) -> Downgrade | None:
+    """Downgrade a stopped ASM's schema to an older published revision.
+
+    Returns None when the database is already at the target. Refuses a fresh
+    database and a database older than the target. The lock excludes a concurrent
+    startup migration, not a running server: ASM must be stopped (docs/database.md).
+    """
+    if target not in downgrade_targets():
+        raise DatabaseStartupError(f"Cannot downgrade to {target}: choose one of {', '.join(downgrade_targets())}.")
+    try:
+        url = database.startup_url(read_only=False)
+        # Connecting would create a missing SQLite file: refuse before that.
+        if url.get_backend_name() == "sqlite" and not (url.database and Path(url.database).is_file()):
+            raise DatabaseStartupError(_NOTHING_TO_DOWNGRADE)
+        cfg = _alembic_config()
+        connection = database.migration_connection(url=url)
+    except DatabaseStartupError:
+        raise
+    except database.DatabaseError as error:
+        raise DatabaseStartupError(str(error)) from None
+    except Exception as error:
+        raise DatabaseStartupError(f"Database schema operation failed ({type(error).__name__}).") from None
+    with connection:
+        cfg.attributes["connection"] = connection
+        try:
+            if connection.dialect.name == "sqlite":
+                result = _downgrade(connection, cfg, target)
+            else:
+                _migration_lock(connection, lock_timeout)
+                cfg.attributes["server_upgrade"] = True
+                with connection.begin():
+                    result = _downgrade(connection, cfg, target)
+        except DatabaseStartupError:
+            raise
+        except Exception as error:
+            raise DatabaseStartupError(_schema_diagnostic(connection, error)) from None
+        if result is not None:
+            logger.info("Schema downgraded from %s to %s.", result.previous, target)
+        return result
+
+
+def _downgrade(connection: Connection, cfg: Config, target: str) -> Downgrade | None:
+    previous = schema_state(connection)
+    if previous is None:
+        raise DatabaseStartupError(_NOTHING_TO_DOWNGRADE)
+    if previous == target:
+        return None
+    if target not in {script.revision for script in _scripts().iterate_revisions(previous, "base")}:
+        raise DatabaseStartupError(f"The database schema is at {previous}, which is older than {target}.")
+    before = set(inspect(connection).get_table_names())
+    if connection.dialect.name == "sqlite":
+        # End reflection's autobegin before Alembic changes foreign_keys.
+        connection.rollback()
+    command.downgrade(cfg, target)
+    after = set(inspect(connection).get_table_names())
+    if schema_state(connection) != target:
+        _incomplete("alembic_version")
+    return Downgrade(previous, target, tuple(sorted(before - after)))

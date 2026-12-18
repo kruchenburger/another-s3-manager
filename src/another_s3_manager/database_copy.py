@@ -18,6 +18,9 @@ _TABLES = tuple(
     Base.metadata.tables[name]
     for name in ("users", "user_roles", "bans", "api_tokens", "user_identities", "oidc_login_transactions")
 )
+# Never copied: live refresh-token hashes must not move between databases. A replaced
+# target loses its rows with the users they belong to; users connect their apps again.
+_NOT_COPIED = (Base.metadata.tables["oauth_grants"],)
 _BATCH = 500
 # MySQL TEXT holds at most 65,535 bytes; PostgreSQL text has no practical bound.
 _TEXT_BYTES = {"mysql": 65535}
@@ -212,7 +215,7 @@ def _transfer(session: Session, cursor: sqlite3.Cursor, cutoff: datetime, replac
     counts = {table.name: session.scalar(select(func.count()).select_from(table)) for table in _TABLES}
     _check_counts(counts, replace, confirmed)
     if replace:
-        for table in reversed(_TABLES):
+        for table in (*_NOT_COPIED, *reversed(_TABLES)):
             with _writing(table, *_bounds(session, table)):
                 session.execute(table.delete())
     dialect = session.get_bind().dialect.name
@@ -262,6 +265,13 @@ def copy_database(
             counts = _preflight(cursor, cutoff, _TEXT_BYTES.get(url.get_backend_name()))
             opened = True
             status = schema.database_status(url=url)
+            if status.revision not in (None, database.SCHEMA_HEAD):
+                # Before any write: a refused copy must never migrate a database an older
+                # ASM may still need, and a behind schema has no counts to confirm.
+                raise CopyError(
+                    f"The target database is at revision {status.revision}; this ASM version needs "
+                    f"{database.SCHEMA_HEAD}. Run asm db migrate against it first, then run the copy again."
+                )
             previous = dict(status.counts)
             confirmed = {table.name: previous.get(table.name, 0) for table in _TABLES}
             _check_counts(confirmed, replace)

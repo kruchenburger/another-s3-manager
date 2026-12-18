@@ -31,7 +31,9 @@ logger = logging.getLogger(__name__)
 # stuck/deadlocked connection as a request-scoped error within a few seconds
 # rather than hanging indefinitely.
 _BUSY_TIMEOUT_MS = 5000
-SCHEMA_HEAD = "c131a001"
+SCHEMA_HEAD = "c180a001"
+# Server databases (PostgreSQL, MySQL) start here; every earlier revision is SQLite-only.
+SERVER_BASELINE = "c131a001"
 
 
 @event.listens_for(Engine, "connect")

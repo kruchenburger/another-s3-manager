@@ -30,6 +30,32 @@ agent to share a confidential file.
 | A token leaks                         | Revoke and replace it. Revocation does not cancel signed URLs: review links already shared.                                    |
 | An agent replaces a file              | Keep writes off or use read-only storage credentials. Blocking deletion still allows overwrites.     |
 
+## Limit who may use personal tokens
+
+`mcp_oauth.personal_tokens` in `config.json` decides who may create and use
+personal MCP tokens:
+
+| Value             | Who may use tokens |
+| ----------------- | ------------------ |
+| `all` (default)   | Everyone           |
+| `admins`          | Admins only        |
+| `off`             | Nobody             |
+
+```json
+"mcp_oauth": { "personal_tokens": "admins" }
+```
+
+- A refused token answers `PAT_NOT_ALLOWED` and creating one answers 403.
+- Tokens are **not revoked**: switching back to `all` makes them work again.
+  Scripts and CI jobs that use a non-admin's token stop working at the moment
+  you switch, so check the admin token list first.
+- An admin's own token keeps working under `admins`, also without SSO.
+- The setting lives in `config.json` only. The admin Settings page keeps it
+  and refuses to change it. With any other value ASM keeps running, but every
+  request that reads the configuration answers 503 with the reason until the
+  file is fixed.
+- Rolling back to 1.7.x re-enables every token ([Going back](database.md#going-back)).
+
 ## If the agent needs writes
 
 - Turn off both the token's `is_read_only` and the server's `mcp_disable_writes`.

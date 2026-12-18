@@ -273,6 +273,13 @@ async with streamablehttp_client(
   including the `as3m_` prefix.
 - The user account that created the token may have been deleted.
 
+### `PAT_NOT_ALLOWED` error
+
+The server's `mcp_oauth.personal_tokens` setting does not allow personal
+tokens for your account. The token is kept, not revoked. Ask an admin, or
+connect without a token once your client and server support SSO sign-in.
+See [Limit who may use personal tokens](mcp.md#limit-who-may-use-personal-tokens).
+
 ### `BINARY_CONTENT` error
 
 The file's extension or content sniff suggests it's binary. Either:
@@ -335,6 +342,10 @@ Set in `data/config.json` or via the admin Settings page:
 | `mcp_summary_prefix_scan_pages` | `20`               | Pages (1000 entries each) `bucket_summary` may spend enumerating prefixes at a level before flagging `prefix_list_complete: false`.                                                                |
 | `mcp_list_page_size`            | `1000`             | Default page size for `list_files` when the agent omits `max_keys`.                                                                                                                                |
 | `mcp_list_max_page_size`        | `10000`            | Hard ceiling on the `max_keys` an agent may request via `list_files`; larger values are clamped, not rejected.                                                                                     |
+
+`mcp_oauth.personal_tokens` (`all`, `admins` or `off`; default `all`) is set
+in `config.json` only; the Settings page keeps it. See
+[Limit who may use personal tokens](mcp.md#limit-who-may-use-personal-tokens).
 
 MCP tool calls are covered by Prometheus metrics (`as3m_mcp_tool_calls_total`,
 `as3m_mcp_tool_response_bytes`, etc.). See [observability.md](observability.md).

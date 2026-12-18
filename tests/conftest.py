@@ -35,6 +35,7 @@ DB_ENGINE_FILES = {
     "tests/test_db_engine_sanity.py",
     "tests/test_schema_bootstrap.py",
     "tests/test_schema_migration_lock.py",
+    "tests/test_schema_upgrade.py",
     "tests/test_database_write_lock.py",
     "tests/test_startup_database.py",
     "tests/access/test_access_account_tokens.py",
@@ -50,6 +51,7 @@ DB_ENGINE_FILES = {
     "tests/access/test_access_sso_link_actions.py",
     "tests/access/test_access_sso_link_consume.py",
     "tests/access/test_access_tokens_actor_recheck.py",
+    "tests/access/test_access_personal_tokens.py",
     "tests/test_users.py",
     "tests/test_api_tokens.py",
     "tests/test_role_grants.py",
@@ -70,6 +72,13 @@ DB_ENGINE_REQUIRED = {
     "tests/test_cli_db_copy.py::test_copy_leaves_data_directory[cold-wal]",
     "tests/test_cli_db_copy.py::test_copy_leaves_data_directory[delete]",
     "tests/test_cli_db.py::test_database_commands",
+    "tests/test_cli_db_copy.py::test_oauth_grants_are_not_copied",
+    "tests/test_cli_db_copy.py::test_behind_server_target_stays_at_its_revision",
+    "tests/test_schema_upgrade.py::test_damaged_previous_release_gets_the_backup_advice",
+    "tests/test_schema_upgrade.py::test_upgrade_from_previous_release",
+    "tests/test_schema_upgrade.py::test_explicit_migrate_upgrades_previous_release",
+    "tests/test_schema_upgrade.py::test_downgrade_round_trip",
+    "tests/test_schema_upgrade.py::test_downgrade_refuses_a_fresh_database",
     "tests/test_cli_db.py::test_server_rejects_sqlite_history",
     *{
         f"tests/test_cli_db.py::test_broken_schema[{case}]"
@@ -206,6 +215,7 @@ def server_schema():
 
 
 def _clear_engine_tables(engine):
+    from another_s3_manager import database
     from another_s3_manager.models import Base
 
     if engine.url != _engine_url:
@@ -216,7 +226,7 @@ def _clear_engine_tables(engine):
         actual = conn.exec_driver_sql("SELECT DATABASE()" if mysql else "SELECT current_database()").scalar_one()
         if actual != _engine_url.database:
             pytest.fail("Connected to an unexpected database")
-        if conn.exec_driver_sql("SELECT version_num FROM alembic_version").all() != [("c131a001",)]:
+        if conn.exec_driver_sql("SELECT version_num FROM alembic_version").all() != [(database.SCHEMA_HEAD,)]:
             pytest.fail("Server test database is not at head")
         if not mysql:
             # A leaked transaction holding a table lock must fail the test, not hang the job.

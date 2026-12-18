@@ -467,6 +467,8 @@ jobs:
           # breaks rollback to its predecessor (record it in the CHANGELOG). Managed
           # in the infra repository's Terraform tfvars, never by hand.
           ROLLBACK_BASE: ${{ vars.ROLLBACK_BASE }}
+          # The schema head of the previous release; update when a release adds a revision.
+          ROLLBACK_DB_REVISION: c131a001
         run: |
           set -euo pipefail
           # The base is the newest published, non-prerelease vX.Y.Z release
@@ -545,6 +547,12 @@ jobs:
             asm-rollback python - < scripts/ci/rollback-fixture.py
           docker stop asm-rollback >/dev/null
           docker rm asm-rollback >/dev/null
+
+          # The documented rollback (docs/database.md): with ASM stopped, the current
+          # image downgrades the schema to the previous release's head first. Older
+          # images refuse an unknown revision, so this precedes every start of the base.
+          docker run --rm -v "$volume:/app/data" --entrypoint asm asm:pr-check \
+            db downgrade --to "$ROLLBACK_DB_REVISION" --yes
 
           # Bases older than 1.7.0 refuse 1.7 config keys (admit, email_linking):
           # prove the refusal, then apply the documented downgrade transform.

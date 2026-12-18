@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 
 import pytest
 from sqlalchemy import Engine, event, select, text
+from sqlalchemy import inspect as sqlalchemy_inspect
 from sqlalchemy.orm import Session
 
 from another_s3_manager import access, api_tokens, cli, config, database, database_copy, schema, users
@@ -90,7 +91,7 @@ def test_wrong_revision(source, capsys):
         db.execute("UPDATE alembic_version SET version_num='35173f08b83b'")
         db.commit()
     assert run(capsys, *args, code=1) == (
-        "The source database is at revision 35173f08b83b; this ASM version needs c131a001. "
+        "The source database is at revision 35173f08b83b; this ASM version needs c180a001. "
         "Start this ASM version once on the SQLite database, then run the copy again."
     )
 
@@ -454,6 +455,7 @@ def test_copy_and_authentication(disposable_database, source, app_client, monkey
     result = run(capsys, "--from", str(source), "--yes")
     assert result == (
         "Copied and verified: users 2, user_roles 4, bans 1, api_tokens 3, user_identities 1, oidc_login_transactions 1.\n"
+        "Connected MCP apps are not copied; users connect them again.\n"
         "The SQLite file was not changed. Start ASM with DATABASE_URL set to use the new database."
     )
     assert snapshot(disposable_database) == expected
@@ -483,6 +485,33 @@ def test_pending_link_row_survives_copy(disposable_database, source, capsys):
     assert tuple(row) == (subject, "p@corp.example")
 
 
+def _insert_grant(execute, user_id, refresh_hash):
+    execute(
+        "INSERT INTO oauth_grants (user_id, auth_generation, session_epoch, amr, client_id, client_kind, "
+        "client_name, redirect_host, scope, resource, refresh_hash, refresh_successor_used, created_at, expires_at) "
+        f"VALUES ({user_id}, 'gen', 0, 'oidc', 'https://claude.ai/client', 'known', 'Claude', 'claude.ai', "
+        f"'mcp:read', 'https://asm.example/mcp', '{refresh_hash}', FALSE, '2030-01-01 00:00:00', '2030-01-08 00:00:00')"
+    )
+
+
+def test_oauth_grants_are_not_copied(disposable_database, source, capsys):
+    """Connected MCP apps never move between databases; a replaced target loses its own."""
+    seed(source, 1)
+    with closing(sqlite3.connect(source)) as db:
+        _insert_grant(db.execute, 1, "a" * 64)
+        db.commit()
+    args = ("--from", str(source), "--yes")
+    assert "Connected MCP apps are not copied; users connect them again." in run(capsys, *args)
+    with disposable_database.begin() as conn:
+        assert conn.exec_driver_sql("SELECT COUNT(*) FROM oauth_grants").scalar_one() == 0
+        assert conn.exec_driver_sql("SELECT COUNT(*) FROM users").scalar_one() == 1
+        _insert_grant(conn.exec_driver_sql, 1, "b" * 64)
+    run(capsys, *args, "--replace")
+    with disposable_database.connect() as conn:
+        assert conn.exec_driver_sql("SELECT COUNT(*) FROM oauth_grants").scalar_one() == 0
+        assert conn.exec_driver_sql("SELECT COUNT(*) FROM api_tokens").scalar_one() == 1
+
+
 def assert_next_ids(engine, minimum, *, empty_children=False):
     with engine.begin() as conn:
         user_id = conn.execute(
@@ -502,7 +531,7 @@ def assert_next_ids(engine, minimum, *, empty_children=False):
             assert new_id > (0 if empty_children else minimum)
             if engine.name == "postgresql":
                 assert new_id == (1 if empty_children else minimum + 1)
-        assert conn.execute(text("SELECT version_num FROM alembic_version")).all() == [("c131a001",)]
+        assert conn.execute(text("SELECT version_num FROM alembic_version")).all() == [("c180a001",)]
 
 
 def test_replace_and_next_ids(disposable_database, source, capsys):
@@ -638,3 +667,35 @@ def test_write_diagnostic(disposable_database, source, capsys, caplog):
     assert "MARK_" not in error + caplog.text
     assert "Traceback" not in error
     assert not any(snapshot(disposable_database).values())
+
+
+def _behind_message():
+    return (
+        "The target database is at revision c131a001; this ASM version needs c180a001. "
+        "Run asm db migrate against it first, then run the copy again."
+    )
+
+
+@pytest.mark.sqlite_only
+def test_behind_target_is_refused_before_any_write(source, mocker, capsys):
+    mocker.patch.object(schema, "database_status", return_value=schema.DatabaseStatus("unused", "c131a001"))
+    ensure = mocker.patch.object(schema, "ensure_schema")
+    seed(source, 1)
+    assert run(capsys, "--from", str(source), "--to", TARGET, "--yes", code=1) == _behind_message()
+    ensure.assert_not_called()
+
+
+def test_behind_server_target_stays_at_its_revision(disposable_database, source, capsys):
+    """A 1.7.x target with data: refused with and without --replace, never migrated."""
+    seed(source, 1)
+    with disposable_database.begin() as conn:
+        Base.metadata.create_all(conn, tables=[t for t in Base.metadata.sorted_tables if t.name != "oauth_grants"])
+        conn.exec_driver_sql("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL PRIMARY KEY)")
+        conn.exec_driver_sql("INSERT INTO alembic_version VALUES ('c131a001')")
+        conn.execute(User.__table__.insert().values(username="kept", password_hash="hash", is_admin=False))
+    for extra in ((), ("--replace",)):
+        assert run(capsys, "--from", str(source), "--yes", *extra, code=1) == _behind_message()
+    with disposable_database.connect() as conn:
+        assert conn.execute(text("SELECT version_num FROM alembic_version")).all() == [("c131a001",)]
+        assert "oauth_grants" not in sqlalchemy_inspect(conn).get_table_names()
+        assert conn.execute(text("SELECT username FROM users")).scalars().all() == ["kept"]
