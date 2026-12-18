@@ -131,7 +131,9 @@ describe("ApiTokensPage MCP access (1.8.0)", () => {
       error: null,
     });
     renderPage();
-    expect(screen.getByText(/Connecting apps is turned off on this server/)).toBeInTheDocument();
+    // The page-level note, and the row's reason (the server reports the app as paused).
+    expect(screen.getByText(/so these apps can't reach it right now/)).toBeInTheDocument();
+    expect(screen.getByText("Connecting apps is turned off on this server")).toBeInTheDocument();
     expect(screen.getByText("Claude Code")).toBeInTheDocument();
   });
 
