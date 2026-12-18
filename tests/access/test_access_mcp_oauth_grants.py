@@ -684,6 +684,17 @@ def test_a_full_store_sends_busy_back_to_the_client(oauth_on, monkeypatch):
     assert query["error"] == ["temporarily_unavailable"] and query["state"] == ["st"]
 
 
+def test_busy_at_the_decision_keeps_the_request_for_a_retry(oauth_on, monkeypatch):
+    actor = _actor()
+    start = _authorize()
+    monkeypatch.setattr(pending, "MAX_CODES", 0)
+    decide = access.decide_authorization
+    assert _token_error(decide, actor, start.request_id, start.binding, approve=True, allow_write=False) == "BUSY"
+    monkeypatch.setattr(pending, "MAX_CODES", 500)
+    redirect = decide(actor, start.request_id, start.binding, approve=True, allow_write=False)
+    assert "code" in parse_qs(urlsplit(redirect).query)
+
+
 def test_a_pat_that_happens_to_start_like_an_access_token_stays_a_pat(oauth_on):
     with pytest.raises(access.AuthenticationError) as error:
         access.authenticate_mcp_bearer("Bearer as3m_oat_" + "x" * 34, config.load_config)

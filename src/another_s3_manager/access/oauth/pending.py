@@ -116,6 +116,29 @@ class Store:
             self._requests[key] = replace(request, decided=True)
             return request
 
+    def decide(self, request_id, binding, expected: PendingRequest, code: PendingCode | None) -> str | None:
+        """Consume the request and, for an approval (`code`), issue its code under one lock.
+
+        Exactly one decision wins (409 for the second). A full code store raises StoreFull
+        and leaves the request undecided, so the person can try again. Returns the raw code,
+        or None for a denial.
+        """
+        raw = secrets.token_urlsafe(32) if code is not None else None
+        with self._lock:
+            now = self._clock()
+            self._purge(now)
+            key, request = self._checked(request_id, binding)
+            if request != expected:
+                raise RequestRefused("OAUTH_REQUEST_DECIDED")
+            if code is not None:
+                if len(self._codes) >= MAX_CODES:
+                    raise StoreFull()
+                code.expires_at = now + CODE_TTL
+                code.retain_until = now + USED_CODE_RETENTION
+                self._codes[digest(raw)] = code
+            self._requests[key] = replace(request, decided=True)
+        return raw
+
     def add_code(self, code: PendingCode) -> str:
         raw = secrets.token_urlsafe(32)
         with self._lock:

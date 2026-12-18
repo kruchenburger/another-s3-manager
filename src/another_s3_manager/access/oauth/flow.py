@@ -365,31 +365,33 @@ def decide_authorization(actor: dict, request_id, binding, *, approve: bool, all
             record("decision", "refused", reason=reason, **fields)
             code = "OAUTH_GRANT_LIMIT" if reason == "grant_limit" else "OAUTH_NOT_ALLOWED"
             raise OAuthError(code, "", reason=_CONNECT_REFUSALS.get(reason, "NOT_ALLOWED"))
-    try:
-        request = pending.store.take(request_id, binding, request)
-    except pending.RequestRefused as error:
-        raise _request_refusal(error) from None
     params = {"state": request.state, "iss": settings.public_url}
-    if not approve:
-        record("decision", "denied", **fields)
-        return redirects.with_query(request.redirect_uri, {"error": "access_denied", **params})
     # The consent decides the scope, whatever the client asked for (C2, D4).
     scope = "mcp:read mcp:write" if allow_write else "mcp:read"
-    try:
-        code = pending.store.add_code(
-            pending.PendingCode(
-                request=request,
-                user_id=actor["id"],
-                auth_generation=actor["auth_generation"],
-                session_epoch=actor["session_epoch"],
-                amr=actor["amr"],
-                scope=scope,
-                expires_at=0.0,
-            )
+    pending_code = (
+        pending.PendingCode(
+            request=request,
+            user_id=actor["id"],
+            auth_generation=actor["auth_generation"],
+            session_epoch=actor["session_epoch"],
+            amr=actor["amr"],
+            scope=scope,
+            expires_at=0.0,
         )
+        if approve
+        else None
+    )
+    try:
+        # One step: a full code store refuses before the request is consumed, so a retry works.
+        code = pending.store.decide(request_id, binding, request, pending_code)
+    except pending.RequestRefused as error:
+        raise _request_refusal(error) from None
     except pending.StoreFull:
         record("decision", "busy", **fields)
         raise OAuthError("BUSY", "Too many sign-ins are in progress; try again in a minute.") from None
+    if code is None:
+        record("decision", "denied", **fields)
+        return redirects.with_query(request.redirect_uri, {"error": "access_denied", **params})
     record("decision", "approved", reason=scope, **fields)
     return redirects.with_query(request.redirect_uri, {"code": code, **params})
 
