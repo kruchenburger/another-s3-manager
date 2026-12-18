@@ -51,7 +51,7 @@ For a `docker compose` setup see [`docker-compose.example.yml`](docker-compose.e
 - **Encryption per role** — SSE-S3, SSE-KMS or SSE-C on everything ASM writes; SSE-C keys come from environment variables, never from the config file
 - **Server-side search** — prefix search inside folders too large to load client-side
 - **User management** — users are granted roles, and each role can be limited to a list of buckets; configurable password policy, forced first-login password change
-- **MCP server** — AI agents (Claude Desktop, Cursor) browse the same storage with the token owner's roles and buckets
+- **MCP server** — AI agents (Claude Code, Claude Desktop, VS Code, ChatGPT, Cursor) browse the same storage with the person's roles and buckets; apps connect by signing in through ASM (SSO or password, approved in the browser, read-only by default) or with a personal token for CI
 - **Observability** — Prometheus `/metrics` with a ready-made Grafana dashboard, optional structured JSON logs (see [docs/observability.md](docs/observability.md))
 - **Security** — JWT in an httpOnly cookie, bcrypt passwords, CSRF protection, per-username ban after failed logins
 - **Dark / light theme**
@@ -453,8 +453,10 @@ another-s3-manager exposes an MCP (Model Context Protocol) server at `/mcp`,
 allowing AI agents (Claude Desktop, Cursor, Codex) to interact with your S3
 storage using the same roles and bucket access as the token's owner in the web UI.
 
-Quick start: log in → User menu → MCP tokens → create. Copy the plaintext
-token once, paste into your AI agent's MCP config.
+Quick start with sign-in: set `PUBLIC_URL` and `"mcp_oauth": {"enabled": true}`
+in `config.json`, add `https://your-asm/mcp` to the app and approve it in the
+browser. Quick start with a token: log in → User menu → MCP tokens → create.
+Copy the plaintext token once, paste into your AI agent's MCP config.
 
 See [docs/mcp-setup.md](docs/mcp-setup.md) for client-specific configurations
 and security best practices.

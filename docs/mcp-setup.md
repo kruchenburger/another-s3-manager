@@ -1,13 +1,21 @@
 ---
 title: "MCP client setup and reference for Another S3 Manager"
-description: "Connect Claude Desktop, Cursor, Codex or a custom agent to the Another S3 Manager MCP server: tokens, tools, read-only modes, limits and errors."
+description: "Connect Claude Code, Claude Desktop, VS Code, ChatGPT, Cursor, Codex or a custom agent to the Another S3 Manager MCP server: sign-in, tokens, tools, read-only modes, limits and errors."
 ---
 
 # MCP setup guide
 
-Configure AI agents (Claude Desktop, Cursor, Codex, custom SDK agents) to
-reach your another-s3-manager instance through its MCP (Model Context
-Protocol) server.
+Configure AI agents (Claude Code, Claude Desktop, VS Code, ChatGPT, Cursor,
+Codex, custom SDK agents) to reach your another-s3-manager instance through
+its MCP (Model Context Protocol) server.
+
+There are two ways in:
+
+- [Connect by signing in](#connect-by-signing-in): add the server address,
+  sign in in the browser, approve the app. No token. Needs
+  [`mcp_oauth.enabled`](mcp.md#sign-in-through-asm-oauth) on the server.
+- [Connect with a personal token](#connect-with-a-personal-token): paste an
+  `as3m_…` token into the app's config. For CI, scripts and headless agents.
 
 ## Concepts
 
@@ -204,7 +212,117 @@ It is annotated `readOnlyHint: true` because it never modifies the bucket, but
 it creates a live, shareable, credential-bearing download URL that anyone
 holding it can use until it expires. Annotations are hints and enforce nothing.
 
-## Claude Desktop
+## Connect by signing in
+
+Use the server's MCP address, `https://asm.example.com/mcp` (with the base path
+if ASM has one, for example `https://host/teamx/mcp`). Do not add an
+`Authorization` header: an app that sends one never starts the sign-in.
+
+The first time, the app opens a browser. Sign in to ASM as usual, check the
+approval page and choose **Allow**. Leave "Allow this app to change and delete
+files" unticked unless the app needs to write. The connection lasts 7 days by
+default; then the app opens the browser again. Your apps are listed under
+**MCP tokens → Connected apps**, where you can disconnect them.
+
+### Claude Code
+
+```bash
+claude mcp add --transport http another-s3-manager https://asm.example.com/mcp
+```
+
+Then run `/mcp` in Claude Code, pick the server and choose to authenticate.
+
+### Claude.ai and Claude Desktop
+
+**Settings → Connectors → Add custom connector**, enter the MCP address, then
+**Connect**. Claude.ai connects from Anthropic's servers, so ASM must be
+reachable from the internet at `PUBLIC_URL`.
+
+### VS Code
+
+`.vscode/mcp.json` (or **MCP: Add Server** from the command palette):
+
+```json
+{
+  "servers": {
+    "another-s3-manager": {
+      "type": "http",
+      "url": "https://asm.example.com/mcp"
+    }
+  }
+}
+```
+
+Start the server from the file or the MCP view; VS Code asks to sign in.
+
+### ChatGPT
+
+Add a connector with the MCP address and OAuth authentication (developer mode
+may need to be on for your workspace). Like Claude.ai, ChatGPT connects from
+the cloud, so ASM must be reachable from the internet.
+
+### Cursor, MCP Inspector and other apps
+
+Apps that do not identify themselves by a web address need an entry from the
+admin in `config.json`. Each entry lists the exact addresses the app returns
+to after sign-in:
+
+```json
+"mcp_oauth": {
+  "enabled": true,
+  "clients": [
+    {
+      "id": "adm_cursor",
+      "name": "Cursor",
+      "redirect_uris": ["cursor://anysphere.cursor-mcp/oauth/callback", "http://localhost/callback"]
+    },
+    {
+      "id": "adm_inspector",
+      "name": "MCP Inspector",
+      "redirect_uris": ["http://localhost/oauth/callback"]
+    }
+  ]
+}
+```
+
+A `localhost`, `127.0.0.1` or `[::1]` address matches any port, so
+`http://localhost/oauth/callback` also covers `http://localhost:6274/oauth/callback`.
+If the approval flow ends with "This app's return address isn't allowed",
+the app uses another address: add it to `redirect_uris`.
+
+Then give the app the client ID, with no secret. In Cursor's `~/.cursor/mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "another-s3-manager": {
+      "url": "https://asm.example.com/mcp",
+      "auth": { "CLIENT_ID": "adm_cursor" }
+    }
+  }
+}
+```
+
+In MCP Inspector, choose Streamable HTTP, enter the MCP address and set the
+client ID to `adm_inspector` in the authentication settings.
+
+### Moving from a token to sign-in
+
+1. Remove the `Authorization` header (or the token setting) from the app's
+   config, or remove the server and add it again without it.
+2. Reconnect: the app now offers the browser sign-in.
+3. Revoke the old token under **MCP tokens** once the app works.
+
+### One connection per app
+
+Each app keeps its own sign-in. Do not copy one app's stored credentials to
+other machines or parallel processes: every refresh replaces the refresh token,
+and a replaced one used again ends the connection for safety. Connect each
+machine or process separately.
+
+## Connect with a personal token
+
+### Claude Desktop
 
 Edit `~/Library/Application Support/Claude/claude_desktop_config.json`
 (macOS) or `%APPDATA%\Claude\claude_desktop_config.json` (Windows):
@@ -229,7 +347,7 @@ Streamable HTTP transport (VS Code MCP, some SDK builds). Both `/mcp` and
 
 Restart Claude Desktop. The tools should appear under the MCP icon.
 
-## Cursor
+### Cursor
 
 Edit `~/.cursor/mcp.json` (or via Cursor settings → Extensions → MCP):
 
@@ -247,7 +365,7 @@ Edit `~/.cursor/mcp.json` (or via Cursor settings → Extensions → MCP):
 }
 ```
 
-## Codex / generic SDK
+### Codex / generic SDK
 
 For the Anthropic Agent SDK or other custom clients:
 
@@ -266,6 +384,33 @@ async with streamablehttp_client(
 
 ## Troubleshooting
 
+### Sign-in problems
+
+The approval page and `/oauth/error` explain what went wrong in plain words.
+The most common:
+
+| Message or error                                   | What to do                                                                                                      |
+| -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| "This app isn't allowed to connect to this server" | The app is not on `trusted_client_hosts` and not in `clients`. Ask the admin to add it.                         |
+| "This app's return address isn't allowed"          | The app returns to an address not listed for it. The admin adds the exact address to the app's `redirect_uris`. |
+| "The app asked to connect to a different server"   | The app's server address does not match `PUBLIC_URL` plus `/mcp`. Fix the address in the app.                   |
+| "Connecting apps is turned off on this server"     | `mcp_oauth.enabled` is `false`. Existing connections are paused.                                                |
+| "Too many sign-ins are in progress"                | Wait a minute and start again from the app.                                                                     |
+| "This request expired" / "already answered"        | Start again from the app. A restart of ASM also ends requests in progress.                                      |
+| `invalid_grant` in the app                         | The connection ended: expired, disconnected, or OAuth was turned off. Connect again.                            |
+| HTTP 401 with `WWW-Authenticate` from `/mcp`       | The token was refused. A sign-in app reconnects; for a personal token, see the codes below.                     |
+
+`POST /oauth/token` and `POST /oauth/revoke` answer HTTP 429 with
+`Retry-After: 60` when a client or IP sends too many requests in a minute. For
+revocation this deviates from RFC 7009, which always expects 200: a client that
+gets 429 should retry later. Disconnecting the app in ASM always works.
+
+### `READ_ONLY_GRANT`
+
+The app was connected read-only. Disconnect it under **MCP tokens → Connected
+apps** and connect again with "Allow this app to change and delete files"
+ticked.
+
 ### `INVALID_TOKEN` error
 
 - Token may have been revoked. Check the `/api-tokens` page.
@@ -277,7 +422,7 @@ async with streamablehttp_client(
 
 The server's `mcp_oauth.personal_tokens` setting does not allow personal
 tokens for your account. The token is kept, not revoked. Ask an admin, or
-connect without a token once your client and server support SSO sign-in.
+[connect by signing in](#moving-from-a-token-to-sign-in) if the server has it on.
 See [Limit who may use personal tokens](mcp.md#limit-who-may-use-personal-tokens).
 
 ### `BINARY_CONTENT` error
@@ -327,6 +472,8 @@ it:
   affecting the others.
 - Use HTTPS only. The token is passed in a header; without TLS, it's
   visible in transit.
+- Prefer signing in over tokens for people: a connection expires on its own,
+  follows SSO, and shows up under Connected apps.
 
 ## Self-host configuration reference
 
@@ -343,9 +490,9 @@ Set in `data/config.json` or via the admin Settings page:
 | `mcp_list_page_size`            | `1000`             | Default page size for `list_files` when the agent omits `max_keys`.                                                                                                                                |
 | `mcp_list_max_page_size`        | `10000`            | Hard ceiling on the `max_keys` an agent may request via `list_files`; larger values are clamped, not rejected.                                                                                     |
 
-`mcp_oauth.personal_tokens` (`all`, `admins` or `off`; default `all`) is set
-in `config.json` only; the Settings page keeps it. See
-[Limit who may use personal tokens](mcp.md#limit-who-may-use-personal-tokens).
+`mcp_oauth` (sign-in for apps and `personal_tokens`) is set in `config.json`
+only; the Settings page keeps it. See [Sign in through ASM](mcp.md#settings)
+and [Limit who may use personal tokens](mcp.md#limit-who-may-use-personal-tokens).
 
 MCP tool calls are covered by Prometheus metrics (`as3m_mcp_tool_calls_total`,
 `as3m_mcp_tool_response_bytes`, etc.). See [observability.md](observability.md).
