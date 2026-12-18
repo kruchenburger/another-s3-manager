@@ -53,7 +53,7 @@ test("test_mcp_oauth_round_trip_through_sso", async ({ page, request }) => {
   const challenge = base64url(createHash("sha256").update(verifier).digest());
   const state = base64url(randomBytes(16));
   const seen: { callback?: URL } = {};
-  await page.route("http://127.0.0.1:33418/**", async (route) => {
+  await page.route((url) => url.host === "127.0.0.1:33418", async (route) => {
     seen.callback = new URL(route.request().url());
     await route.fulfill({ status: 200, contentType: "text/plain", body: "ok" });
   });

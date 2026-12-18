@@ -61,6 +61,9 @@ stop_stack() {
   wait "$op_pid" 2>/dev/null || true
   asm_pid=''
   op_pid=''
+  # In case the uv wrapper did not pass the signal on to the server it started.
+  pkill -f 'python -m another_s3_manager.main' 2>/dev/null || true
+  pkill -f 'python -m tests.oidc.fake_op' 2>/dev/null || true
   # The ports must be free before the next start.
   for _ in $(seq 1 20); do
     if ! curl --noproxy '*' -s -o /dev/null "$PUBLIC_URL/api/app-info" && ! curl --noproxy '*' -s -o /dev/null "$OIDC_ISSUER/.well-known/openid-configuration"; then
