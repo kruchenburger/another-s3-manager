@@ -1,11 +1,16 @@
 import { useState } from "react";
-import { Button, Group, Stack, Text, Title } from "@mantine/core";
+import { Alert, Button, Group, Stack, Text, Title, Tooltip } from "@mantine/core";
 import { useDisclosure } from "@mantine/hooks";
 import { Plus } from "lucide-react";
 import { useMyTokens } from "@/features/tokens/hooks/useMyTokens";
 import { useCreateMyToken } from "@/features/tokens/hooks/useCreateToken";
 import { useDeleteMyToken } from "@/features/tokens/hooks/useDeleteToken";
 import { useUpdateMyToken } from "@/features/tokens/hooks/useUpdateToken";
+import { useMe } from "@/features/auth/hooks/useMe";
+import { useConnectedApps } from "@/features/oauth/hooks/useConnectedApps";
+import { useDisconnectApp } from "@/features/oauth/hooks/useDisconnectApp";
+import { ConnectedAppsTable } from "@/components/ConnectedApps/ConnectedAppsTable";
+import { PersonalTokensBanner } from "@/components/Tokens/PersonalTokensBanner";
 import { TokensTable } from "@/components/Tokens/TokensTable";
 import { CreateTokenDrawer } from "@/components/Tokens/CreateTokenDrawer";
 import { TokenEditDrawer } from "@/components/Tokens/TokenEditDrawer";
@@ -15,20 +20,34 @@ import { QueryErrorState } from "@/components/QueryErrorState/QueryErrorState";
 import { notifications } from "@mantine/notifications";
 import { runWithToasts } from "@/utils/mutationToast";
 import { getErrorMessage } from "@/utils/apiError";
-import type { ApiToken, ApiTokenWithPlaintext, CreateTokenPayload } from "@/types/api";
+import type {
+  ApiToken,
+  ApiTokenWithPlaintext,
+  ConnectedApp,
+  CreateTokenPayload,
+} from "@/types/api";
 
 export function ApiTokensPage() {
   const { data, isLoading, error } = useMyTokens();
   const createMutation = useCreateMyToken();
   const deleteMutation = useDeleteMyToken();
   const updateMutation = useUpdateMyToken();
+  const { data: me } = useMe();
+  const connectedApps = useConnectedApps();
+  const disconnectMutation = useDisconnectApp();
 
   const [createOpen, create] = useDisclosure(false);
   const [plaintextResult, setPlaintextResult] = useState<ApiTokenWithPlaintext | null>(null);
   const [revokeTarget, setRevokeTarget] = useState<ApiToken | null>(null);
   const [editTarget, setEditTarget] = useState<ApiToken | null>(null);
+  const [disconnectTarget, setDisconnectTarget] = useState<ConnectedApp | null>(null);
 
   const tokens = data?.tokens ?? [];
+  const apps = connectedApps.data?.apps ?? [];
+  const connectApps = me?.mcp?.connect_apps === true;
+  const personalTokensAllowed = me?.mcp?.personal_tokens !== false;
+  // Shown while connecting is on, and while earlier connections are still listed.
+  const showConnectedApps = connectApps || apps.length > 0;
 
   function handleCreate(payload: CreateTokenPayload) {
     // Use mutate directly to capture the token plaintext from onSuccess data.
@@ -47,6 +66,16 @@ export function ApiTokensPage() {
         });
       },
     });
+  }
+
+  function handleDisconnect() {
+    if (!disconnectTarget) return;
+    runWithToasts(
+      disconnectMutation,
+      disconnectTarget.id,
+      `Disconnected "${disconnectTarget.client_name}"`,
+      () => setDisconnectTarget(null),
+    );
   }
 
   function handleRevoke() {
@@ -69,15 +98,60 @@ export function ApiTokensPage() {
           <>
             <Group justify="space-between">
               <Title order={2}>MCP tokens</Title>
-              <Button leftSection={<Plus size={16} />} onClick={create.open}>
-                Create token
-              </Button>
+              <Tooltip
+                label="Personal tokens are turned off for your account"
+                disabled={personalTokensAllowed}
+              >
+                <Button
+                  leftSection={<Plus size={16} />}
+                  onClick={create.open}
+                  disabled={!personalTokensAllowed}
+                >
+                  Create token
+                </Button>
+              </Tooltip>
             </Group>
             <Text size="sm" c="dimmed">
               Use these tokens to authorize AI agents (Claude Desktop, Cursor, etc.) at the{" "}
               <Text span ff="monospace">/mcp</Text> endpoint. They do <strong>not</strong>{" "}
               grant access to the web API — that uses your session cookie.
             </Text>
+            {!personalTokensAllowed && <PersonalTokensBanner connectApps={connectApps} />}
+            {showConnectedApps && (
+              <Stack gap="xs">
+                <Title order={3}>Connected apps</Title>
+                <Text size="sm" c="dimmed">
+                  MCP apps you approved in the browser with your sign-in. They act as you,
+                  with your current roles. Disconnect one to cut its access right away.
+                </Text>
+                {!connectApps && (
+                  <Alert color="yellow">
+                    Connecting apps is turned off on this server, so these apps can't
+                    reach it right now.
+                  </Alert>
+                )}
+                {connectedApps.error ? (
+                  <Alert color="red" title="Couldn't load connected apps">
+                    {getErrorMessage(connectedApps.error)}
+                  </Alert>
+                ) : (
+                  <ConnectedAppsTable
+                    apps={apps}
+                    loading={connectedApps.isLoading}
+                    onDisconnect={(app) => setDisconnectTarget(app)}
+                  />
+                )}
+                {me?.is_admin && (
+                  <Text size="xs" c="dimmed">
+                    This list shows your own apps. To disconnect every app of another
+                    user, disable their account and enable it again.
+                  </Text>
+                )}
+                <Title order={3} mt="md">
+                  Personal tokens
+                </Title>
+              </Stack>
+            )}
             {data && (
               <Text size="sm" c="dimmed">
                 Used {data.used} of {data.limit} token slots
@@ -115,6 +189,27 @@ export function ApiTokensPage() {
         onConfirm={handleRevoke}
         items={revokeTarget ? [`token "${revokeTarget.name}"`] : []}
         loading={deleteMutation.isPending}
+      />
+
+      <ConfirmDeleteModal
+        opened={disconnectTarget !== null}
+        onClose={() => setDisconnectTarget(null)}
+        onConfirm={handleDisconnect}
+        items={disconnectTarget ? [disconnectTarget.client_name] : []}
+        loading={disconnectMutation.isPending}
+        title="Disconnect app"
+        confirmLabel="Disconnect"
+        message={
+          disconnectTarget && (
+            <>
+              Disconnect{" "}
+              <Text span fw={600}>
+                {disconnectTarget.client_name}
+              </Text>
+              ? It loses access right away. To use it again, connect it again from the app.
+            </>
+          )
+        }
       />
 
       <TokenEditDrawer
