@@ -401,6 +401,50 @@ def test_connected_apps_list_and_disconnect(oauth_on):
     assert _refused(body["access_token"]) == "oauth_invalid_token"
 
 
+def _listed(actor):
+    (app,) = access.list_connected_apps(actor)
+    return app["status"], app["ended_reason"]
+
+
+def test_connected_apps_show_the_effective_state_without_revoking(oauth_on):
+    actor = _actor()
+    _connected(actor)
+    assert _listed(actor) == ("active", None)
+    _change_user(actor["id"], session_epoch=99)
+    assert _listed(actor) == ("ended", "session_epoch")
+    assert _grant_row()[0] is None  # listing never revokes; the next use does
+
+
+def test_connected_apps_show_a_lowered_grant_days_expiry(monkeypatch):
+    _configure(monkeypatch, grant_days=7)
+    actor = _actor()
+    _connected(actor)
+    (before,) = access.list_connected_apps(actor)
+    _configure(monkeypatch, grant_days=1)
+    (after,) = access.list_connected_apps(actor)
+    assert after["expires_at"] == before["created_at"] + timedelta(days=1) < before["expires_at"]
+    monkeypatch.setattr(flow, "_now", lambda: datetime.now(UTC) + timedelta(days=2))
+    assert _listed(actor) == ("expired", None)
+
+
+def test_connected_apps_show_a_policy_change_and_a_stored_revocation(monkeypatch):
+    _configure(monkeypatch)
+    actor = _actor()
+    _connected(actor)
+    _configure(monkeypatch, clients=[])
+    assert _listed(actor) == ("ended", "client_policy")
+    _configure(monkeypatch)
+    access.disconnect_app(actor, access.list_connected_apps(actor)[0]["id"])
+    assert _listed(actor) == ("ended", "disconnected")
+
+
+def test_connected_apps_show_a_password_grant_ended_by_local_login(oauth_on):
+    actor = _actor()
+    _connected(actor)
+    oauth_on.setenv("LOCAL_LOGIN", "admins")
+    assert _listed(actor) == ("ended", "local_login")
+
+
 # --- the single validity check (6.4) --------------------------------------------------------
 
 

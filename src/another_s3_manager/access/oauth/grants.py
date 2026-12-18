@@ -473,26 +473,47 @@ def client_of(grant_id: int) -> str | None:
         return session.scalar(select(OAuthGrant.client_id).where(OAuthGrant.id == grant_id))
 
 
-def list_for_user(user_id: int) -> list[dict]:
-    """The user's connected apps, newest use first (C14); revoked and expired rows included."""
+def list_for_user(user_id: int, settings: OAuthSettings, config: dict, now: datetime) -> list[dict]:
+    """The user's connected apps, newest use first (C14); revoked and expired rows included.
+
+    `status` and `expires_at` are the effective state (spec 3.8, 6.4), from the same check
+    every use runs, without revoking anything: `active`, `expired` (its time ran out,
+    including a lowered `grant_days`) or `ended` with `ended_reason` (a stored revocation,
+    or a condition the next use would refuse, such as a bumped session epoch or a policy).
+    """
     with session_scope() as session:
         rows = session.scalars(select(OAuthGrant).where(OAuthGrant.user_id == user_id)).all()
-        items = [
-            {
-                "id": row.id,
-                "client_name": row.client_name,
-                "client_kind": row.client_kind,
-                "client_host": clients.label_host(row.client_id, row.client_kind),
-                "redirect_host": row.redirect_host,
-                "access": "read_write" if "mcp:write" in row.scope.split() else "read_only",
-                "created_at": utc(row.created_at),
-                "last_used_at": utc(row.last_used_at),
-                "expires_at": utc(row.expires_at),
-                "revoked_at": utc(row.revoked_at),
-                "revoked_reason": row.revoked_reason,
-            }
-            for row in rows
-        ]
+        user, usable = _read_user(session, user_id)
+        items = []
+        for row in rows:
+            grant = facts(row)
+            if row.revoked_at is not None:
+                status, reason = "ended", row.revoked_reason
+            else:
+                refusal = check(grant, user, settings, config, now) if usable else None
+                if refusal is None:
+                    status, reason = "active", None
+                elif refusal == "expired":
+                    status, reason = "expired", None
+                else:
+                    status, reason = "ended", refusal
+            items.append(
+                {
+                    "id": row.id,
+                    "client_name": row.client_name,
+                    "client_kind": row.client_kind,
+                    "client_host": clients.label_host(row.client_id, row.client_kind),
+                    "redirect_host": row.redirect_host,
+                    "access": "read_write" if "mcp:write" in row.scope.split() else "read_only",
+                    "created_at": utc(row.created_at),
+                    "last_used_at": utc(row.last_used_at),
+                    "expires_at": effective_expiry(grant, settings),
+                    "revoked_at": utc(row.revoked_at),
+                    "revoked_reason": row.revoked_reason,
+                    "status": status,
+                    "ended_reason": reason,
+                }
+            )
     epoch = datetime.min.replace(tzinfo=UTC)
     return sorted(items, key=lambda item: (item["last_used_at"] or epoch, item["created_at"]), reverse=True)
 

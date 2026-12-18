@@ -614,7 +614,9 @@ def authenticate_access_token(token: str, config_loader: Callable[[], dict]) -> 
 
 
 def list_connected_apps(actor: dict) -> list[dict]:
-    return grants.list_for_user(actor["id"])
+    """The account's own apps with their effective state (the 6.4 check, never revoking)."""
+    settings, config = _load()
+    return grants.list_for_user(actor["id"], settings, config, _now())
 
 
 def disconnect_app(actor: dict, grant_id: int) -> None:
