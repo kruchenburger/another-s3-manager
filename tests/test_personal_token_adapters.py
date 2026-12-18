@@ -56,3 +56,34 @@ def test_bad_policy_answers_503_with_the_reason(app_client):
     response = app_client.post("/api/login", data={"username": "admin", "password": "x"})
     assert response.status_code == 503, response.text
     assert "mcp_oauth.personal_tokens must be all, admins or off" in response.json()["detail"]
+
+
+@pytest.mark.parametrize(
+    ("policy", "is_admin", "allowed"),
+    [("all", False, True), ("admins", False, False), ("admins", True, True), ("off", True, False)],
+)
+def test_me_reports_the_personal_token_rule_for_the_viewer(app_client, policy, is_admin, allowed):
+    """The MCP tokens page shows its banner from /api/me; the rule itself is access.pat_allowed."""
+    from another_s3_manager import users
+
+    users.create_user("viewer", access.hash_password("Viewer-pass-1"), is_admin=is_admin, must_change_password=False)
+    _set_policy(policy)
+    response = app_client.post("/api/login", data={"username": "viewer", "password": "Viewer-pass-1"})
+    assert response.status_code == 200
+    assert app_client.get("/api/me").json()["mcp"] == {
+        "enabled": True,
+        "connect_apps": False,
+        "personal_tokens": allowed,
+    }
+
+
+def test_me_reports_mcp_turned_off(app_client):
+    from another_s3_manager import users
+
+    users.create_user("viewer", access.hash_password("Viewer-pass-1"), is_admin=False, must_change_password=False)
+    current = config.load_config(force_reload=True)
+    config.save_config({**current, "mcp_enabled": False})
+    response = app_client.post("/api/login", data={"username": "viewer", "password": "Viewer-pass-1"})
+    assert response.status_code == 200, response.text
+    mcp = app_client.get("/api/me").json()["mcp"]
+    assert (mcp["enabled"], mcp["connect_apps"]) == (False, False)

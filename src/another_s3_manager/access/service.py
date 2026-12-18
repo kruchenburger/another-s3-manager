@@ -1194,6 +1194,23 @@ def mcp_oauth_settings(config: dict):
     return settings(config)
 
 
+def mcp_access_summary(user: dict, config: dict) -> dict:
+    """What the web UI tells this account about MCP access (consent and token pages).
+
+    `enabled` is the MCP kill switch, `connect_apps` whether apps can connect through the
+    instance's sign-in (OAuth answers at all), `personal_tokens` the personal-token rule
+    for this account. A malformed `mcp_oauth` is the invalid-config path before this runs.
+    """
+    from .oauth.settings import available
+
+    settings = mcp_oauth_settings(config)
+    return {
+        "enabled": bool(config.get("mcp_enabled", True)),
+        "connect_apps": available(settings, config),
+        "personal_tokens": pat_allowed(user, policies.personal_tokens_policy(config)),
+    }
+
+
 def mcp_resource_metadata_url(config: dict) -> str | None:
     from .oauth import flow
 
