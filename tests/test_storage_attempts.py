@@ -27,6 +27,8 @@ from tests.configuration.stored_config import DatabaseStore, FileStore, rows, wr
 
 TEAM = {"name": "Team", "type": "default", "region": "eu-west-1", "allowed_buckets": ["bucket", "other"]}
 KEYED = {**TEAM, "type": "credentials", "access_key_id": "AKIA" + "A" * 16, "secret_access_key": "example-old"}
+# A client built for a replaced secret sends its probe before the operation it was built for.
+PROBED = ["example-new"] * 2
 OTHER = {"name": "Other", "type": "default", "region": "eu-west-1", "allowed_buckets": ["bucket"]}
 ENTRY = moves.Entry("source/file", "dest/file", '"e"', 3, None)
 PART = 8 * 1024 * 1024
@@ -454,7 +456,7 @@ def test_a_replaced_secret_stops_the_running_operation_only(store, keyed, alice)
     assert "example-" not in str(error)
     read(alice)
     assert keyed.built == ["Team"]
-    assert keyed.signed == ["example-old", "example-old", "example-new"]
+    assert keyed.signed == ["example-old", "example-old", *PROBED]
 
 
 @pytest.mark.parametrize("store", ["database"], indirect=True)
@@ -503,7 +505,7 @@ def test_an_action_inside_another_one_keeps_its_connection(store, keyed, alice):
             refused("ROLE_CHANGED", read, alice)
         refused("ROLE_CHANGED", read, alice)
     read(alice)
-    assert keyed.signed == ["example-old", "example-new"]
+    assert keyed.signed == ["example-old", *PROBED]
 
 
 @file_only
@@ -541,7 +543,7 @@ def test_the_next_move_unit_uses_the_new_secret(store, keyed, alice):
     finally:
         moves._active_job.reset(token)
     assert keyed.built == ["Team"]
-    assert keyed.signed == ["example-old", "example-new"]
+    assert keyed.signed == ["example-old", *PROBED]
 
 
 @file_only
