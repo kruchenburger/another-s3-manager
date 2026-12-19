@@ -8,7 +8,7 @@ import pytest
 from another_s3_manager import config
 from another_s3_manager import move_jobs as moves
 
-REASON_PREFIX = "config.json is invalid and was not applied; fix the file: "
+REASON_PREFIX = "Configuration is invalid and was not applied: "
 MOVE_ITEM = {"items": [{"path": "a.txt", "kind": "file"}], "destination": "dest"}
 
 
@@ -59,9 +59,9 @@ def test_storage_routes_answer_503_with_the_reason(app_client, reader, method, u
     response = app_client.request(method, url, headers=headers, **kwargs)
 
     assert response.status_code == 503, response.text
-    detail = response.json()["detail"]
+    detail = response.json()["detail"]["message"]
     assert detail.startswith(REASON_PREFIX)
-    assert "line 1 column 2" in detail
+    assert "line 1, column 2" in detail
 
 
 def test_invalid_allowlist_blocks_listing_and_object_access(app_client, reader):
@@ -70,7 +70,7 @@ def test_invalid_allowlist_blocks_listing_and_object_access(app_client, reader):
     for url in ("/api/buckets?role=Default", "/api/buckets/data/files?role=Default"):
         response = app_client.get(url, headers=headers)
         assert response.status_code == 503, response.text
-        detail = response.json()["detail"]
+        detail = response.json()["detail"]["message"]
         assert detail.startswith(REASON_PREFIX)
         assert "Default" in detail and "allowed_buckets" in detail
 
@@ -78,7 +78,7 @@ def test_invalid_allowlist_blocks_listing_and_object_access(app_client, reader):
 @pytest.mark.parametrize(
     "content,reason",
     [
-        ("{broken", "line 1 column 2"),
+        ("{broken", "line 1, column 2"),
         ('{"roles":[{"name":"Default","type":"default","allowed_buckets":"team-data"}]}', "allowed_buckets"),
     ],
 )
@@ -98,7 +98,7 @@ def test_mcp_request_answers_503_with_the_reason(app_client, alice_with_token, c
     )
 
     assert response.status_code == 503, response.text
-    detail = response.json()["detail"]
+    detail = response.json()["detail"]["message"]
     assert detail.startswith(REASON_PREFIX)
     assert reason in detail
     assert plaintext not in response.text

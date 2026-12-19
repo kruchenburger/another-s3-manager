@@ -17,7 +17,6 @@ from another_s3_manager.secret_files import create_secret_file
 
 logger = logging.getLogger(__name__)
 
-JWT_SECRET_FILE_NAME = "jwt_secret"
 # Placeholders shipped in the docs and templates (the old README, docker-compose.example.yml,
 # .env.example): a deployment that copied one verbatim signs sessions with a public key.
 PLACEHOLDER_SECRETS = frozenset(
@@ -40,26 +39,16 @@ def get_jwt_secret_key() -> str:
         if jwt_secret_key.strip() in PLACEHOLDER_SECRETS:
             raise ValueError("JWT_SECRET_KEY is a documented placeholder; set a random value or unset it")
         return jwt_secret_key
-    return _generated_jwt_secret(_secret_dir() / JWT_SECRET_FILE_NAME)
+    return _generated_jwt_secret(_secret_dir() / constants.JWT_SECRET_FILE_NAME)
 
 
 def _secret_dir() -> Path:
-    """DATA_DIR, else config.json's data_dir; never a silent fallback when the config can't be read.
-
-    constants.get_data_dir() swallows config errors and falls back to another directory, which
-    would mint a second key (and end every session) whenever config.json is briefly broken.
-    """
-    if not os.getenv("DATA_DIR"):
-        from another_s3_manager import config as config_module  # lazy: config imports Access
-
-        try:
-            config_module.load_config(force_reload=False)
-        except Exception as error:
-            raise ValueError(
-                "JWT_SECRET_KEY is not set and config.json could not be read to find the data directory "
-                f"({error.__class__.__name__}: {error}); fix config.json, or set DATA_DIR or JWT_SECRET_KEY"
-            ) from None
-    return constants.get_data_dir()
+    """The data directory. A second key in a directory that may be wrong would end every session."""
+    try:
+        constants.require_certain_data_dir()
+        return constants.get_data_dir()
+    except constants.LocationError as error:
+        raise ValueError(f"JWT_SECRET_KEY is not set and its data directory is not certain. {error}") from None
 
 
 def _generated_jwt_secret(path: Path) -> str:

@@ -88,8 +88,6 @@ def test_probe_failure_raises_typed_error_and_does_not_cache(monkeypatch, tmp_pa
     from another_s3_manager import config as config_module
 
     monkeypatch.setattr(config_module, "CONFIG_FILE", cfg_path)
-    config_module._config_cache = {}
-    config_module._config_mtime = 0
 
     # Mock _create_s3_client_from_role: returns a client whose list_buckets()
     # raises InvalidRegion (mirrors the R2 failure mode — boto creates the
@@ -134,8 +132,6 @@ def test_probe_success_caches_client(monkeypatch, tmp_path):
     from another_s3_manager import config as config_module
 
     monkeypatch.setattr(config_module, "CONFIG_FILE", cfg_path)
-    config_module._config_cache = {}
-    config_module._config_mtime = 0
 
     probe_calls: list[None] = []
 
@@ -186,8 +182,6 @@ def test_probe_access_denied_falls_back_to_head_bucket(monkeypatch, tmp_path):
     from another_s3_manager import config as config_module
 
     monkeypatch.setattr(config_module, "CONFIG_FILE", cfg_path)
-    config_module._config_cache = {}
-    config_module._config_mtime = 0
 
     head_calls: list[str] = []
 
@@ -222,8 +216,6 @@ def test_probe_network_error_raises_s3networkerror(monkeypatch, tmp_path):
     from another_s3_manager import config as config_module
 
     monkeypatch.setattr(config_module, "CONFIG_FILE", cfg_path)
-    config_module._config_cache = {}
-    config_module._config_mtime = 0
 
     class _FakeClient:
         def list_buckets(self):
@@ -265,8 +257,6 @@ def test_probe_iterates_allowed_buckets_until_one_succeeds(monkeypatch, tmp_path
     from another_s3_manager import config as config_module
 
     monkeypatch.setattr(config_module, "CONFIG_FILE", cfg_path)
-    config_module._config_cache = {}
-    config_module._config_mtime = 0
 
     head_calls: list[str] = []
 
@@ -319,8 +309,6 @@ def test_probe_raises_when_all_allowed_buckets_fail(monkeypatch, tmp_path):
     from another_s3_manager import config as config_module
 
     monkeypatch.setattr(config_module, "CONFIG_FILE", cfg_path)
-    config_module._config_cache = {}
-    config_module._config_mtime = 0
 
     class _FakeClient:
         def list_buckets(self):
@@ -369,8 +357,6 @@ def test_probe_access_denied_without_allowed_buckets_raises_actionable_error(mon
     from another_s3_manager import config as config_module
 
     monkeypatch.setattr(config_module, "CONFIG_FILE", cfg_path)
-    config_module._config_cache = {}
-    config_module._config_mtime = 0
 
     class _FakeClient:
         def list_buckets(self):

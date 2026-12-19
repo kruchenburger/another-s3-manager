@@ -395,8 +395,7 @@ def _decide(actor: dict, request_id, binding, *, approve: bool, allow_write: boo
         else:
             # The code lives in memory; the writer transaction only holds publications off while
             # the configuration that allowed it is confirmed and the code is issued.
-            with users.write_scope() as session:
-                users.confirm_configuration(session, config)
+            with users.write_scope(config):
                 code = pending.store.decide(request_id, binding, request, pending_code)
     except pending.RequestRefused as error:
         raise _request_refusal(error) from None

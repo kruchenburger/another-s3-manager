@@ -219,7 +219,7 @@ async function openLinkModal() {
 
 describe("Link SSO identity modal", () => {
   it.each([
-    ["EMAIL_LINKING_OFF", "Turn on auth.oidc.email_linking in config.json first (see docs)"],
+    ["EMAIL_LINKING_OFF", "The operator has to turn on auth.oidc.email_linking first (see docs)"],
     ["ADMIN_NEEDS_MERGE", "Administrators can only be linked by merging"],
   ] as const)("disables the pending tab with the reason (%s)", async (reason, text) => {
     vi.mocked(listSsoLinkCandidates).mockResolvedValue({

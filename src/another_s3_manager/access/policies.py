@@ -43,8 +43,8 @@ def role_is_granted(role: str, user: dict, config: dict) -> bool:
 def bucket_is_allowed(role_config: dict, bucket: str) -> bool:
     """The one rule of `allowed_buckets`: missing or null is every bucket, a list is its members only.
 
-    So an empty list allows none. In `config.json` an empty list still means every bucket; loading
-    the file turns it into null.
+    So an empty list allows none. In a 1.x file (no `schema_version`) an empty list means every bucket;
+    reading the file turns it into null.
     """
     allowed = role_config.get("allowed_buckets")
     return allows_every_bucket(role_config) or (isinstance(allowed, list) and bucket in allowed)
@@ -91,7 +91,7 @@ PERSONAL_TOKEN_POLICIES = ("all", "admins", "off")
 def personal_tokens_policy(config: dict) -> str:
     """`mcp_oauth.personal_tokens` (all, admins, off; default all), read even when MCP OAuth is off.
 
-    Raises ValueError for a malformed value, so a bad config.json is the invalid-config path.
+    Raises ValueError for a malformed value, so a bad configuration is the invalid-config path.
     """
     section = config.get("mcp_oauth", {})
     if type(section) is not dict:

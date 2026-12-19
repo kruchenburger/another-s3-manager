@@ -23,8 +23,8 @@ const isOutage = (error: unknown): boolean =>
  * While `editing` is true the page keeps the document its draft started from, so a
  * background refetch never puts a newer version on old unsaved values. A save names
  * that version; when somebody else saved first the draft stays and every further save
- * is blocked until the page moves to the current document. A configuration without a
- * `generation` (config.json) has no versions and behaves as it always did.
+ * is blocked until the page moves to the current document. A managed file has no
+ * `generation`: nobody saves over it, so the page always shows the current content.
  */
 export function useConfigEditor(editing: boolean) {
   const query = useAdminConfig();

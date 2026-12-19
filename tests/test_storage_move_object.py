@@ -11,6 +11,7 @@ from botocore.exceptions import ClientError
 
 from another_s3_manager import config, move_reservations, s3_client
 from another_s3_manager.errors import MoveError, S3AccessDeniedError
+from tests.settings_store import save_config
 
 USER = {"is_admin": True, "allowed_roles": ["Default"]}
 
@@ -98,7 +99,7 @@ def test_permission_revoked_after_copy(source, monkeypatch, global_flag):
             cfg["disable_deletion"] = True
         else:
             cfg["roles"][0]["allow_delete"] = False
-        config.save_config(cfg)
+        save_config(cfg)
         return result
 
     monkeypatch.setattr(source, "copy_object", copy_and_revoke)
@@ -271,7 +272,7 @@ def test_delete_credential_retry_rechecks_without_recopying(source, monkeypatch,
             elif change == "permission":
                 cfg = config.load_config()
                 cfg["roles"][0]["allow_delete"] = False
-                config.save_config(cfg)
+                save_config(cfg)
             raise ClientError({"Error": {"Code": "ExpiredToken"}}, "DeleteObject")
         return original(**kwargs)
 
@@ -341,7 +342,7 @@ def test_failed_move_releases_both_reservations(source, monkeypatch):
 def test_early_delete_denial_does_not_read_or_copy_source(source, monkeypatch):
     cfg = config.load_config()
     cfg["roles"][0]["allow_delete"] = False
-    config.save_config(cfg)
+    save_config(cfg)
     head = Mock(wraps=source.head_object)
     copy = Mock(wraps=source.copy_object)
     monkeypatch.setattr(source, "head_object", head)
@@ -414,7 +415,7 @@ def test_permission_revoked_during_final_head(source, monkeypatch, global_flag, 
                 cfg["disable_deletion"] = True
             else:
                 cfg["roles"][0]["allow_delete"] = False
-            config.save_config(cfg)
+            save_config(cfg)
         return result
 
     def expire_once(**kwargs):
@@ -573,7 +574,7 @@ def test_bucket_revoked_after_successful_copy(source, monkeypatch):
         result = original(**kwargs)
         cfg = config.load_config()
         cfg["roles"][0]["allowed_buckets"] = ["other-bucket"]
-        config.save_config(cfg)
+        save_config(cfg)
         return result
 
     monkeypatch.setattr(source, "copy_object", copy_and_revoke)
@@ -821,7 +822,7 @@ def test_move_keeps_original_storage_target(source, monkeypatch, phase):
     def change():
         cfg = deepcopy(config.load_config())
         cfg["roles"][0]["endpoint_url"] = "http://changed.test"
-        config.save_config(cfg)
+        save_config(cfg)
 
     def head(**kwargs):
         result = original_head(**kwargs)

@@ -151,6 +151,17 @@ def _warn_about_environment() -> None:
     )
 
 
+def _follow_server() -> None:
+    """The same data directory and the same password policy as the server."""
+    from another_s3_manager import config, constants
+
+    try:
+        constants.resolve_data_dir()
+    except constants.LocationError as error:
+        _fail(str(error))
+    config.follow_recorded_authority()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m another_s3_manager.reset_admin_password",
@@ -170,6 +181,7 @@ def main(argv: list[str] | None = None) -> int:
     group.add_argument("--enable", action="append", metavar="USER")
     group.add_argument("--local", action="append", metavar="USER")
     args = parser.parse_args(argv)
+    _follow_server()
     targets = args.enable or args.local
     if targets:
         if len(targets) != 1 or (args.enable and args.password is not None):

@@ -260,6 +260,9 @@ services:
     image: ${IMAGE}
     # Never build: this smoke tests the published image.
     build: !reset null
+    environment:
+      # From 2.0.0 a new installation refuses private endpoints that are not listed.
+      ASM_ALLOWED_STORAGE_ORIGINS: http://minio:9000
   minio:
     image: ${MINIO_IMAGE}
     environment:
@@ -311,7 +314,7 @@ contains "SQLite: schema is current" "$IMAGE_HEAD (up to date)" "$STATUS"
 check "admin login (SQLite)" 200 "$(login "$BASE" "$ADMIN_JAR" admin "$ADMIN_PW")"
 ADMIN_CSRF="$(csrf "$BASE" "$ADMIN_JAR")"
 [ -n "$ADMIN_CSRF" ] || die "no CSRF token for admin"
-check "admin adds MinIO role at http://minio:9000 (private host, compatible mode)" 200 "$(
+check "admin adds MinIO role at http://minio:9000 (private host, listed origin)" 200 "$(
   code -b "$ADMIN_JAR" -H "X-CSRF-Token: $ADMIN_CSRF" -H 'Content-Type: application/json' \
     -X POST "$BASE/api/config" -d "$ROLE_JSON"
 )"

@@ -6,6 +6,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.settings_store import merge_update
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -207,7 +209,6 @@ def test_asm_data_is_isolated_per_provider_and_never_ordinary_data():
 
 
 def test_no_production_credentials_or_private_keys_in_fixtures(monkeypatch):
-    from another_s3_manager import config
 
     for key in (
         "OIDC_ISSUER",
@@ -220,7 +221,7 @@ def test_no_production_credentials_or_private_keys_in_fixtures(monkeypatch):
     fixture = read_json("docker/sso/asm/config.json")
     # email_linking is file-managed: a web save may only keep the stored value.
     stored = {"auth": {"oidc": {"email_linking": fixture["auth"]["oidc"]["email_linking"]}}}
-    assert config.merge_and_validate_update(fixture, stored) == fixture
+    assert merge_update(fixture, stored) == fixture
     assert fixture["auth"]["oidc"]["role_mapping"]["require_match"] is True
     assert {r["name"] for r in fixture["roles"]} == {"reader", "admin"}
     for path in (ROOT / "docker/sso").rglob("*"):

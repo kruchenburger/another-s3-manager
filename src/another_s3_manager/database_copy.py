@@ -125,8 +125,12 @@ def _check_source_config(cursor: sqlite3.Cursor, warn: Callable[[str], None] | N
     if state.downgrading:
         raise CopyError("A schema downgrade of the source database did not finish. Finish it before copying.")
     schema.require_control(state)
-    if state.dormant:
-        return
+    if state.uninitialized:
+        # An empty target would lose the configuration that still waits in the file of this installation.
+        raise CopyError(
+            "The source database has no recorded configuration mode yet. Start this ASM version once on the SQLite "
+            "database, then run the copy again."
+        )
     # The key this deployment uses: the one the copy must open with as well.
     key_source = configuration.select_key_source(os.environ, constants.peek_db_path().parent)
     try:
@@ -267,7 +271,7 @@ def _check_target_config(session: Session, replace: bool, confirmed: schema.Stor
     state = schema.app_config_state(query)
     if state.downgrading:
         raise CopyError("A schema downgrade of the target database did not finish. Finish it before copying.")
-    if not replace and not state.dormant:
+    if not replace and not state.uninitialized:
         raise CopyError("The target database already holds configuration. Pass --replace to delete it first.")
     if replace and schema.stored_configuration(query, state) != confirmed:
         raise CopyError(

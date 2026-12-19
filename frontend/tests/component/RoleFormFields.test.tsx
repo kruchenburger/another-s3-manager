@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { render, screen, renderHook } from "@testing-library/react";
+import { render, screen, renderHook, within } from "@testing-library/react";
 import { MantineProvider } from "@mantine/core";
 import { useForm } from "@mantine/form";
 import { RoleFormFields } from "@/components/Admin/RoleFormFields";
@@ -29,7 +29,7 @@ function renderFields(props: {
   step: "type" | "credentials" | "all";
   mode?: "create" | "edit";
   disabled?: boolean;
-  connectionLocked?: boolean;
+  lockReason?: string;
 }) {
   const form = makeForm(props.initial ?? {});
   return render(
@@ -39,7 +39,7 @@ function renderFields(props: {
         step={props.step}
         mode={props.mode ?? "create"}
         disabled={props.disabled}
-        connectionLocked={props.connectionLocked}
+        lockReason={props.lockReason}
       />
     </MantineProvider>,
   );
@@ -70,7 +70,7 @@ describe("RoleFormFields", () => {
       // Autocomplete renders the input + dropdown options under the same label;
       // narrow to the input only.
       expect(screen.getByRole("combobox", { name: /^region/i })).toBeInTheDocument();
-      expect(screen.getByText(/allowed buckets/i)).toBeInTheDocument();
+      expect(screen.getByRole("radiogroup", { name: /bucket access/i })).toBeInTheDocument();
       // RoleTypeSummary surfaces the picked type at the top of Step 2 so the
       // user doesn't have to remember it.
       expect(screen.getByText(/Static access key \+ secret/i)).toBeInTheDocument();
@@ -93,7 +93,7 @@ describe("RoleFormFields", () => {
       expect(screen.getByLabelText(/^access key id/i)).toBeInTheDocument();
       expect(screen.getByLabelText(/^secret access key/i)).toBeInTheDocument();
       expect(screen.getByRole("combobox", { name: /^region/i })).toBeInTheDocument();
-      expect(screen.getByText(/allowed buckets/i)).toBeInTheDocument();
+      expect(screen.getByRole("radiogroup", { name: /bucket access/i })).toBeInTheDocument();
       expect(screen.getByLabelText(/^description$/i)).toBeInTheDocument();
     });
   });
@@ -101,7 +101,9 @@ describe("RoleFormFields", () => {
   describe("edit mode", () => {
     it("disables every radio in the RoleTypePicker (type cannot change in edit)", () => {
       renderFields({ step: "all", mode: "edit", initial: { type: "credentials" } });
-      const radios = screen.getAllByRole("radio");
+      const radios = within(
+        screen.getAllByRole("radiogroup")[0]!,
+      ).getAllByRole("radio");
       expect(radios.length).toBe(5);
       radios.forEach((r) => expect(r).toBeDisabled());
     });
@@ -177,18 +179,17 @@ describe("RoleFormFields encryption", () => {
   });
 });
 
-describe("RoleFormFields operator-managed SSE-C role", () => {
+describe("RoleFormFields operator-approved SSE-C role", () => {
   const managed: Partial<AppRole> = {
     type: "s3_compatible",
     name: "vault",
     endpoint_url: "https://minio:9000",
     sse_type: "SSE-C",
-    sse_key_from_env: true,
   };
 
   it("locks connection and encryption fields, keeps description, buckets and delete editable", () => {
-    renderFields({ step: "all", mode: "edit", initial: managed, connectionLocked: true });
-    expect(screen.getByText("Key from environment")).toBeInTheDocument();
+    renderFields({ step: "all", mode: "edit", initial: managed, lockReason: "Approved." });
+    expect(screen.getByText("Approved.")).toBeInTheDocument();
     expect(screen.getByLabelText(/Endpoint URL/)).toBeDisabled();
     expect(screen.getByLabelText(/Access key ID/)).toBeDisabled();
     expect(screen.getByLabelText("Verify SSL")).toBeDisabled();
@@ -197,13 +198,12 @@ describe("RoleFormFields operator-managed SSE-C role", () => {
     expect(screen.getByLabelText(/Key variable/)).toHaveValue("ASM_SSE_KEY_VAULT");
   });
 
-  it("tells the admin to set the variable and restart while the key is missing", () => {
-    renderFields({
-      step: "all",
-      initial: { ...managed, sse_key_from_env: false },
-    });
+  it("says which variable the role needs", () => {
+    renderFields({ step: "all", initial: managed });
     expect(
-      screen.getByText(/Set ASM_SSE_KEY_VAULT to exactly 32 bytes and restart ASM/),
+      screen.getByText(
+        /works only while ASM_SSE_KEY_VAULT holds exactly 32 bytes; restart ASM after setting it/,
+      ),
     ).toBeInTheDocument();
   });
 

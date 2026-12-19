@@ -9,6 +9,7 @@ import pytest
 
 from another_s3_manager import config, storage, storage_service
 from another_s3_manager.mcp_server import McpError
+from tests.settings_store import save_config
 from tests.test_mcp_tools import _call, _fake_request, alice_user, tool_registry  # noqa: F401
 
 
@@ -115,7 +116,7 @@ async def test_mcp_listing_calls_storage_folder_rules(
 async def test_mcp_upload_disposition(alice_user, tool_registry, moto_s3, mocker, key, expected):  # noqa: F811
     cfg = config.load_config()
     cfg["upload_inline_extensions"] = ["md"]
-    config.save_config(cfg)
+    save_config(cfg)
     moto_s3.create_bucket(Bucket="bucket")
     rule = mocker.spy(storage, "upload_content_disposition")
     put = mocker.spy(storage_service, "put_object_for_role")

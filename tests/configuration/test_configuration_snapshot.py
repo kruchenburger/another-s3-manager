@@ -9,6 +9,7 @@ from threading import Event
 
 import pytest
 from tests.configuration.stored_config import DatabaseStore, FileStore, write_rows
+from tests.settings_store import save_config
 from tests.test_web_user_lifecycle import authenticate
 
 from another_s3_manager import access, config, configuration, mcp_server
@@ -33,8 +34,8 @@ def size(**options):
 
 
 def confirm(snapshot):
-    with users.write_scope() as session:
-        users.confirm_configuration(session, snapshot)
+    with users.write_scope(snapshot):
+        pass
 
 
 # --- The stored configuration ---
@@ -148,7 +149,7 @@ def test_a_snapshot_is_private_and_its_copies_are_still_checked(stored):
         confirm(copied)
 
 
-# --- config.json ---
+# --- The managed file ---
 
 
 def test_a_file_edit_is_visible_inside_an_operation(filed):
@@ -168,15 +169,25 @@ def test_only_changed_file_content_is_another_configuration(filed):
     confirm(seen)
     config.CONFIG_FILE.write_text(json.dumps({**content, "max_file_size": 2000}), encoding="utf-8")
     current = config.load_config()
-    assert current.authority.mode == "file" and current.authority.value > seen.authority.value
+    assert current.authority.mode == "managed" and current.authority.value > seen.authority.value
     confirm(current)
     with pytest.raises(access.ConfigurationChanged):
         confirm(seen)
 
 
+def test_the_log_names_a_file_that_stopped_being_usable(filed, caplog):
+    config.load_config()
+    config.CONFIG_FILE.write_text("{broken", encoding="utf-8")
+    with pytest.raises(configuration.ConfigInvalid) as error:
+        config.load_config()
+    assert f"The managed configuration file {config.CONFIG_FILE} can't be used" in caplog.text
+    assert str(error.value) in caplog.text
+    assert str(config.CONFIG_FILE) not in error.value.public_message()
+
+
 def test_a_save_is_another_configuration(filed):
     seen = config.load_config()
-    config.save_config({**seen, "max_file_size": 2000})
+    save_config({**seen, "max_file_size": 2000})
     with pytest.raises(access.ConfigurationChanged):
         confirm(seen)
     confirm(config.load_config())
@@ -234,7 +245,7 @@ def test_an_unusable_stored_configuration_is_a_503(app_client, stored):
         (
             configuration.ConfigInvalid("reason"),
             "CONFIG_INVALID",
-            "config.json is invalid and was not applied; fix the file: reason",
+            "Configuration is invalid and was not applied: reason.",
         ),
         (configuration.ConfigUnavailable("reason"), "CONFIG_UNAVAILABLE", UNAVAILABLE),
         (

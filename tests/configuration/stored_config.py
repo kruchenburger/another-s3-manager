@@ -1,4 +1,4 @@
-"""A stored configuration for tests (not a test module). Nothing at runtime installs one yet."""
+"""Both configuration authorities for tests, without the import of a first start (not a test module)."""
 
 import json
 import os
@@ -70,41 +70,46 @@ class DatabaseStore:
 
 
 class FileStore:
-    """config.json is the authority. `change` edits the file and publishes the edit."""
+    """The managed file is the authority. `change` only edits it, as its operator does: ASM isn't told."""
 
     def __init__(self, _monkeypatch, settings):
         self.settings = deepcopy(settings)
-        self._publish()
-
-    def _publish(self):
-        config.CONFIG_FILE.write_text(json.dumps(self.settings), encoding="utf-8")
+        self._edit()
         config.load_config(force_reload=True)
+
+    def _edit(self):
+        path = config.CONFIG_FILE
+        # Edits within one tick of the file system clock would look like one; nobody edits that fast.
+        later = path.stat().st_mtime_ns + 1_000_000_000 if path.exists() else None
+        path.write_text(json.dumps(self.settings), encoding="utf-8")
+        if later is not None:
+            os.utime(path, ns=(later, later))
 
     def change(self, **settings):
         self.settings = {**self.settings, **deepcopy(settings)}
-        self._publish()
+        self._edit()
 
 
 def before_write(monkeypatch, action, *, every=False):
-    """Run `action` after the decision and just before its writer transaction starts.
+    """Run `action` after the decision and just before the write that depends on it begins.
 
     That is the window a publication can win. No sleeps and no threads: the publication is
-    complete when the writer begins. Account lookups open a writer transaction too and don't
+    complete when the write begins. Account lookups open a writer transaction too and don't
     count: they come before the decision. Returns the list of transactions started since.
     """
     original = users.write_scope
     started = []
 
-    def scope():
+    def scope(decided_on=None):
         caller = sys._getframe(1).f_code.co_name
-        return original() if caller in ("get_user_by_username", "get_user_by_id") else deciding()
+        return original() if caller in ("get_user_by_username", "get_user_by_id") else deciding(decided_on)
 
     @contextmanager
-    def deciding():
+    def deciding(decided_on):
         started.append(None)
         if every or len(started) == 1:
             action()
-        with original() as session:
+        with original(decided_on) as session:
             yield session
 
     monkeypatch.setattr(users, "write_scope", scope)

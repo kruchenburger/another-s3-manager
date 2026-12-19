@@ -11,6 +11,7 @@ import importlib
 
 from starlette.requests import Request
 
+from tests.settings_store import save_config
 from tests.test_main import login  # noqa: F401 - reused by the middleware tests added in Task 3
 
 
@@ -38,7 +39,7 @@ def test_resolve_max_file_size_config_wins_over_env(monkeypatch):
     monkeypatch.setenv("MAX_FILE_SIZE", "555")
     cfg = config_module.load_config(force_reload=True)
     cfg["max_file_size"] = 12345
-    config_module.save_config(cfg)
+    save_config(cfg)
 
     assert main.resolve_max_file_size() == 12345
 
@@ -152,7 +153,7 @@ def test_upload_content_length_over_limit_gets_413_and_metric(app_client):
 
     cfg = config_module.load_config(force_reload=True)
     cfg["max_file_size"] = 10
-    config_module.save_config(cfg)
+    save_config(cfg)
     headers = _login_headers(app_client)
     before = upload_rejected_total.labels(reason="size_limit")._value.get()
 

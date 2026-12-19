@@ -48,7 +48,7 @@ def test_config_module_supplies_everything_configuration_reads_from_it():
     from another_s3_manager.configuration.document import AccessRules
 
     supplied = typing.get_protocol_members(configuration.ConfigurationFile)
-    assert {"CONFIG_FILE", "_config_cache", "is_config_writable", "env_role_names"} <= supplied
+    assert {"CONFIG_FILE", "_managed", "_migrate_config", "env_role_names"} <= supplied
     assert {name for name in supplied if not hasattr(config, name)} == set()
     assert {name for name in typing.get_protocol_members(AccessRules) if not hasattr(config.access, name)} == set()
 

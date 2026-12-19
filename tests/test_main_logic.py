@@ -9,6 +9,9 @@ import pytest
 from botocore.exceptions import ClientError
 from fastapi import HTTPException
 
+from another_s3_manager.configuration import ConfigUpdateError
+from tests.settings_store import prepare_update
+
 
 @pytest.fixture
 def reload_main():
@@ -70,7 +73,6 @@ async def test_get_config_admin_env_fallbacks(monkeypatch, reload_main):
     }
 
     patch_load_config(monkeypatch, main, base_config)
-    monkeypatch.setattr("another_s3_manager.config.is_config_writable", lambda: True)
 
     monkeypatch.setenv("DISABLE_DELETION", "true")
     monkeypatch.setenv("ENABLE_LAZY_LOADING", "false")
@@ -82,7 +84,7 @@ async def test_get_config_admin_env_fallbacks(monkeypatch, reload_main):
     assert result["enable_lazy_loading"] is False
     assert result["max_file_size"] == 50 * 1024 * 1024
     assert "secret_access_key" not in result["roles"][0]
-    assert result["is_read_only"] is False
+    assert result["is_read_only"] is True
 
 
 @pytest.mark.asyncio
@@ -115,7 +117,9 @@ async def test_get_config_non_admin_filters_roles(monkeypatch, reload_main):
 
     result = await main.get_config(False, {"username": "demo", "is_admin": False})
 
-    assert result["roles"] == [{"name": "RoleB", "type": "credentials", "access_key_id": "AKIA1098765432ZYXW10"}]
+    assert result["roles"] == [
+        {"name": "RoleB", "type": "credentials", "access_key_id": "AKIA1098765432ZYXW10", "available": True}
+    ]
     assert result["current_role"] == "RoleB"
     assert result["max_file_size"] == 1234
 
@@ -211,69 +215,46 @@ def test_validate_role_access_never_calls_load_users(monkeypatch, reload_main):
     assert main.validate_role_access("RoleA", {"username": "demo", "is_admin": False}) == "RoleA"
 
 
-@pytest.mark.asyncio
-async def test_update_config_preserves_existing_fields(monkeypatch, reload_main):
-    main = reload_main
-
+def test_update_config_preserves_existing_fields(monkeypatch):
     current_config = {
         "roles": [{"name": "RoleA", "type": "default"}],
         "max_client_load": 111,
     }
 
-    patch_load_config(monkeypatch, main, current_config)
     monkeypatch.setenv("ENABLE_LAZY_LOADING", "false")
     monkeypatch.setenv("MAX_FILE_SIZE", str(5 * 1024 * 1024))
-
-    saved = {}
-
-    def fake_save_config(data):
-        saved["data"] = copy.deepcopy(data)
-
-    monkeypatch.setattr(main, "save_config", fake_save_config)
 
     new_config = {
         "roles": [{"name": "RoleA", "type": "default"}],
     }
 
-    response = await main.update_config(None, new_config, {"is_admin": True}, True)
-    assert response["message"] == "Configuration updated successfully"
+    saved_config = prepare_update(new_config, current_config)
 
-    saved_config = saved["data"]
     assert saved_config["max_client_load"] == 111
     assert saved_config["enable_lazy_loading"] is False
     assert saved_config["max_file_size"] == 5 * 1024 * 1024
 
 
-@pytest.mark.asyncio
-async def test_update_config_rejects_small_max_file_size(monkeypatch, reload_main):
-    main = reload_main
-
+def test_update_config_rejects_small_max_file_size():
     current_config = {
         "roles": [{"name": "RoleA", "type": "default"}],
     }
-
-    patch_load_config(monkeypatch, main, current_config)
 
     new_config = {
         "roles": [{"name": "RoleA", "type": "default"}],
         "max_file_size": 512,
     }
 
-    with pytest.raises(HTTPException) as exc:
-        await main.update_config(None, new_config, {"is_admin": True}, True)
+    with pytest.raises(ConfigUpdateError) as exc:
+        prepare_update(new_config, current_config)
     assert exc.value.status_code == 400
     assert "at least 1024" in exc.value.detail
 
 
-@pytest.mark.asyncio
-async def test_update_config_requires_access_key(monkeypatch, reload_main):
-    main = reload_main
-
+def test_update_config_requires_access_key():
     current_config = {
         "roles": [],
     }
-
-    patch_load_config(monkeypatch, main, current_config)
 
     new_config = {
         "roles": [
@@ -285,21 +266,16 @@ async def test_update_config_requires_access_key(monkeypatch, reload_main):
         ],
     }
 
-    with pytest.raises(HTTPException) as exc:
-        await main.update_config(None, new_config, {"is_admin": True}, True)
+    with pytest.raises(ConfigUpdateError) as exc:
+        prepare_update(new_config, current_config)
     assert exc.value.status_code == 400
     assert "access_key_id" in exc.value.detail
 
 
-@pytest.mark.asyncio
-async def test_update_config_rejects_empty_access_key(monkeypatch, reload_main):
-    main = reload_main
-
+def test_update_config_rejects_empty_access_key():
     current_config = {
         "roles": [],
     }
-
-    patch_load_config(monkeypatch, main, current_config)
 
     new_config = {
         "roles": [
@@ -312,21 +288,16 @@ async def test_update_config_rejects_empty_access_key(monkeypatch, reload_main):
         ],
     }
 
-    with pytest.raises(HTTPException) as exc:
-        await main.update_config(None, new_config, {"is_admin": True}, True)
+    with pytest.raises(ConfigUpdateError) as exc:
+        prepare_update(new_config, current_config)
     assert exc.value.status_code == 400
     assert "cannot be empty" in exc.value.detail
 
 
-@pytest.mark.asyncio
-async def test_update_config_requires_role_fields(monkeypatch, reload_main):
-    main = reload_main
-
+def test_update_config_requires_role_fields():
     current_config = {
         "roles": [],
     }
-
-    patch_load_config(monkeypatch, main, current_config)
 
     new_config = {
         "roles": [
@@ -337,16 +308,13 @@ async def test_update_config_requires_role_fields(monkeypatch, reload_main):
         "current_role": "",
     }
 
-    with pytest.raises(HTTPException) as exc:
-        await main.update_config(None, new_config, {"is_admin": True}, True)
+    with pytest.raises(ConfigUpdateError) as exc:
+        prepare_update(new_config, current_config)
     assert exc.value.status_code == 400
     assert "Role must have" in exc.value.detail
 
 
-@pytest.mark.asyncio
-async def test_update_config_preserves_existing_secret(monkeypatch, reload_main):
-    main = reload_main
-
+def test_update_config_preserves_existing_secret():
     current_config = {
         "roles": [
             {
@@ -358,11 +326,6 @@ async def test_update_config_preserves_existing_secret(monkeypatch, reload_main)
         ],
     }
 
-    patch_load_config(monkeypatch, main, current_config)
-
-    saved = {}
-    monkeypatch.setattr(main, "save_config", lambda data: saved.setdefault("data", copy.deepcopy(data)))
-
     new_config = {
         "roles": [
             {
@@ -374,15 +337,11 @@ async def test_update_config_preserves_existing_secret(monkeypatch, reload_main)
         ],
     }
 
-    response = await main.update_config(None, new_config, {"is_admin": True}, True)
-    assert response["message"] == "Configuration updated successfully"
-    assert saved["data"]["roles"][0]["secret_access_key"] == "EXISTINGSECRET"
+    saved = prepare_update(new_config, current_config)
+    assert saved["roles"][0]["secret_access_key"] == "EXISTINGSECRET"
 
 
-@pytest.mark.asyncio
-async def test_update_config_rejects_missing_secret_on_existing(monkeypatch, reload_main):
-    main = reload_main
-
+def test_update_config_rejects_missing_secret_on_existing():
     current_config = {
         "roles": [
             {
@@ -394,8 +353,6 @@ async def test_update_config_rejects_missing_secret_on_existing(monkeypatch, rel
         ],
     }
 
-    patch_load_config(monkeypatch, main, current_config)
-
     new_config = {
         "roles": [
             {
@@ -407,24 +364,16 @@ async def test_update_config_rejects_missing_secret_on_existing(monkeypatch, rel
         ],
     }
 
-    with pytest.raises(HTTPException) as exc:
-        await main.update_config(None, new_config, {"is_admin": True}, True)
+    with pytest.raises(ConfigUpdateError) as exc:
+        prepare_update(new_config, current_config)
     assert exc.value.status_code == 400
     assert "secret_access_key is required" in exc.value.detail
 
 
-@pytest.mark.asyncio
-async def test_update_config_accepts_new_secret(monkeypatch, reload_main):
-    main = reload_main
-
+def test_update_config_accepts_new_secret():
     current_config = {
         "roles": [],
     }
-
-    patch_load_config(monkeypatch, main, current_config)
-
-    saved = {}
-    monkeypatch.setattr(main, "save_config", lambda data: saved.setdefault("data", copy.deepcopy(data)))
 
     new_config = {
         "roles": [
@@ -438,64 +387,10 @@ async def test_update_config_accepts_new_secret(monkeypatch, reload_main):
         "max_file_size": 2048,
     }
 
-    response = await main.update_config(None, new_config, {"is_admin": True}, True)
-    assert response["message"] == "Configuration updated successfully"
-    saved_role = saved["data"]["roles"][0]
+    saved = prepare_update(new_config, current_config)
+    saved_role = saved["roles"][0]
     assert saved_role["access_key_id"] == "AKIA1234567890ABCDE1"
     assert saved_role["secret_access_key"] == "NEWSECRET"
-
-
-@pytest.mark.asyncio
-async def test_update_config_permission_error(monkeypatch, reload_main):
-    main = reload_main
-
-    current_config = {
-        "roles": [],
-    }
-
-    patch_load_config(monkeypatch, main, current_config)
-
-    def fake_save_config(_):
-        raise PermissionError("denied")
-
-    monkeypatch.setattr(main, "save_config", fake_save_config)
-
-    new_config = {
-        "roles": [],
-    }
-
-    with pytest.raises(HTTPException) as exc:
-        await main.update_config(None, new_config, {"is_admin": True}, True)
-    assert exc.value.status_code == 403
-    assert "denied" in exc.value.detail
-
-
-@pytest.mark.asyncio
-async def test_update_config_unexpected_error(monkeypatch, reload_main):
-    main = reload_main
-
-    current_config = {
-        "roles": [],
-    }
-
-    patch_load_config(monkeypatch, main, current_config)
-
-    def fake_save_config(_):
-        raise RuntimeError("boom")
-
-    monkeypatch.setattr(main, "save_config", fake_save_config)
-
-    new_config = {
-        "roles": [],
-    }
-
-    with pytest.raises(HTTPException) as exc:
-        await main.update_config(None, new_config, {"is_admin": True}, True)
-    assert exc.value.status_code == 500
-    # Detail is now structured: {"code": "INTERNAL", "message": "Failed to update config — see server logs"}
-    assert isinstance(exc.value.detail, dict)
-    assert exc.value.detail["code"] == "INTERNAL"
-    assert "Failed to update config" in exc.value.detail["message"]
 
 
 # Note: test_list_buckets_allowed_buckets and test_list_buckets_invalid_allowed_type
@@ -1187,22 +1082,25 @@ async def test_delete_file_value_error(monkeypatch, reload_main):
     assert exc.value.status_code == 400
 
 
-@pytest.mark.asyncio
-async def test_update_config_legacy_body_preserves_role_delete_permission(monkeypatch, reload_main):
-    main = reload_main
-    patch_load_config(monkeypatch, main, {"roles": [{"name": "r", "type": "default", "allow_delete": False}]})
-    saved = {}
-    monkeypatch.setattr(main, "save_config", lambda data: saved.update(copy.deepcopy(data)))
-    await main.update_config(None, {"roles": [{"name": "r", "type": "default"}]}, {"is_admin": True}, True)
-    assert saved["roles"][0]["allow_delete"] is False
+def test_update_config_legacy_body_preserves_role_delete_permission(app_client, stored_settings):
+    """Through the route and the publication: an older client edits the role and omits the flag."""
+    from another_s3_manager import config, users
+    from tests.settings_store import save_config
+    from tests.test_web_user_lifecycle import authenticate
+
+    actor = users.create_user("local-admin", "hash", is_admin=True, must_change_password=False)
+    headers = authenticate(app_client, actor)
+    save_config({"roles": [{"name": "r", "type": "default", "allow_delete": False}]})
+    body = {"roles": [{"name": "r", "type": "default", "description": "edited"}]}
+    response = app_client.post("/api/config", json=body, headers=headers)
+    assert response.status_code == 200, response.text
+    (role,) = [role for role in config.load_config(force_reload=True)["roles"] if role["name"] == "r"]
+    assert role["description"] == "edited" and role["allow_delete"] is False
 
 
-@pytest.mark.asyncio
-async def test_update_config_rejects_string_role_delete_permission(reload_main):
-    with pytest.raises(HTTPException) as caught:
-        await reload_main.update_config(
-            None, {"roles": [{"name": "Default", "type": "default", "allow_delete": "false"}]}, {"is_admin": True}, True
-        )
+def test_update_config_rejects_string_role_delete_permission():
+    with pytest.raises(ConfigUpdateError) as caught:
+        prepare_update({"roles": [{"name": "Default", "type": "default", "allow_delete": "false"}]}, {"roles": []})
     assert caught.value.status_code == 422
     assert caught.value.detail == "allow_delete must be boolean"
 
@@ -1222,17 +1120,12 @@ async def test_me_role_permissions_are_computed_for_current_grants(monkeypatch, 
     assert "session_identity" not in result
 
 
-@pytest.mark.asyncio
-async def test_update_config_rejects_inherited_invalid_delete_permission(monkeypatch, reload_main):
-    main = reload_main
-    patch_load_config(monkeypatch, main, {"roles": [{"name": "r", "type": "default", "allow_delete": "false"}]})
-    saved = []
-    monkeypatch.setattr(main, "save_config", saved.append)
-    with pytest.raises(HTTPException) as caught:
-        await main.update_config(None, {"roles": [{"name": "r", "type": "default"}]}, {"is_admin": True}, True)
+def test_update_config_rejects_inherited_invalid_delete_permission():
+    current_config = {"roles": [{"name": "r", "type": "default", "allow_delete": "false"}]}
+    with pytest.raises(ConfigUpdateError) as caught:
+        prepare_update({"roles": [{"name": "r", "type": "default"}]}, current_config)
     assert caught.value.status_code == 422
     assert caught.value.detail == "allow_delete must be boolean"
-    assert saved == []
 
 
 @pytest.mark.parametrize(

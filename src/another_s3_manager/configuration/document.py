@@ -46,13 +46,12 @@ class UpdateEnvironment(Protocol):
     def resolve_max_file_size(self, config: dict, /) -> int: ...
     def resolve_max_client_load(self, config: dict, /) -> int: ...
     def resolve_move_max_objects(self, config: dict, /) -> int: ...
-    def check_sse_managed_roles(self, new_roles: list, old_roles: list, /) -> None: ...
     def check_roles_encryption(self, roles: list, /) -> None: ...
-    def check_changed_endpoints(self, roles: list, old_roles: list, /) -> None: ...
+    def check_changed_endpoints(self, roles: list, old_roles: list, /, *, compatible: bool) -> None: ...
 
 
 class ConfigInvalid(Exception):
-    """The config file was refused on (re)load; it is never applied and every read raises until it is fixed.
+    """The configuration was refused; it is never applied and every read raises until it is fixed.
 
     Deliberately NOT a ValueError: adapters translate ValueError into 400 / tool
     errors, and an invalid config must never be mistaken for a bad request. Web
@@ -63,15 +62,19 @@ class ConfigInvalid(Exception):
 
     def public_message(self) -> str:
         """The one operator-facing reason, shared by every adapter."""
-        return f"config.json is invalid and was not applied; fix the file: {self}"
+        return _invalid_message(str(self))
 
-    def public_detail(self) -> str | dict[str, str]:
-        """The `detail` of the web answer: the bare message, as released in 1.x."""
-        return self.public_message()
+    def public_detail(self) -> dict[str, str]:
+        """The `detail` of the web answer."""
+        return {"code": self.code, "message": self.public_message()}
+
+
+def _invalid_message(reason: str) -> str:
+    return f"Configuration is invalid and was not applied: {reason.rstrip('.')}."
 
 
 class ConfigUnavailable(ConfigInvalid):
-    """The stored configuration can't be read; nothing falls back to defaults or an older copy.
+    """The configuration can't be read; nothing falls back to defaults or an older copy.
 
     The exception text is the safe reason for the log. Clients get the fixed message only.
     """
@@ -80,9 +83,6 @@ class ConfigUnavailable(ConfigInvalid):
 
     def public_message(self) -> str:
         return "Configuration is temporarily unavailable. Try again after the operator restores it."
-
-    def public_detail(self) -> str | dict[str, str]:
-        return {"code": self.code, "message": self.public_message()}
 
 
 class StoredNameInvalid(ConfigInvalid):
@@ -102,6 +102,7 @@ class ConfigUpdateError(Exception):
 _PUBLIC_MESSAGES = {
     "CONFIG_INVALID_JSON": "Configuration must be a valid JSON object.",
     "CONFIG_PRECONDITION_INVALID": "If-Match must contain one configuration ETag returned by this instance.",
+    "CONFIG_MANAGED": "Configuration is managed by the operator's file. Change that file to update settings.",
     "CONFIG_CONFLICT": "Configuration changed since you opened this page. Reload it before saving.",
     "CONFIG_TOO_LARGE": "Configuration exceeds the supported size limit.",
     "CONFIG_VERSION_UNSUPPORTED": "This configuration version is not supported by this ASM release.",
@@ -112,6 +113,9 @@ _PUBLIC_MESSAGES = {
         "This setting is controlled by the operator. Use the configuration console or the managed file."
     ),
     "CONFIG_RUNTIME_FIELD": "Runtime and protection metadata cannot be saved as configuration.",
+    "CONFIG_INTERPOLATION_FORBIDDEN": (
+        "Environment references are allowed only in credential fields of an operator-managed file."
+    ),
     "CONFIG_KEY_UNAVAILABLE": (
         "The configuration key is missing or does not match. "
         "Ask the operator to restore or recover it before storing credentials."
@@ -127,7 +131,7 @@ class DocumentError(Exception):
     """
 
     def public_message(self) -> str:
-        return _PUBLIC_MESSAGES.get(self.code, f"Configuration is invalid and was not applied: {self.reason}.")
+        return _PUBLIC_MESSAGES.get(self.code) or _invalid_message(self.reason)
 
     def __init__(self, code: str, reason: str):
         super().__init__(reason)
@@ -191,7 +195,7 @@ class ConfigUpdate(dict):
 
 
 def normalize_allowed_buckets(roles: list) -> None:
-    """Validate bucket lists on a private copy of file roles before publication."""
+    """Validate bucket lists on a private copy of roles before publication."""
     for role in roles:
         if not isinstance(role, dict) or "allowed_buckets" not in role:
             continue
@@ -202,35 +206,35 @@ def normalize_allowed_buckets(roles: list) -> None:
 
 
 def check_env_role_conflicts(config: Dict[str, Any], report: accounts.EnvBootstrap) -> None:
-    """A file role may not share a name with an environment role, except the untouched placeholder."""
+    """A configured role may not share a name with an environment role, except the untouched placeholder."""
     names = {role["name"] for role in report.roles}
     if not names:
         return
     for role in config.get("roles", []) or []:
         if isinstance(role, dict) and role.get("name") in names and role != DEFAULT_ROLE_PLACEHOLDER:
             raise ConfigInvalid(
-                f"role '{role['name']}' is defined in config.json and by environment variables "
+                f"role '{role['name']}' is defined in the configuration and by environment variables "
                 f"({report.source_of(role['name'])}); rename or remove one"
             )
 
 
 def with_env_roles(config: Dict[str, Any], report: accounts.EnvBootstrap) -> Dict[str, Any]:
-    """The file config with environment roles first and a yielded placeholder removed. Shares what it can."""
+    """The configuration with environment roles first and a yielded placeholder removed. Shares what it can."""
     if not report.roles:
         return config
     check_env_role_conflicts(config, report)
     names = {role["name"] for role in report.roles}
-    file_roles = [role for role in config.get("roles", []) or [] if role.get("name") not in names]
-    return {**config, "roles": list(report.roles) + file_roles}
+    own_roles = [role for role in config.get("roles", []) or [] if role.get("name") not in names]
+    return {**config, "roles": list(report.roles) + own_roles}
 
 
 def without_env_roles(roles: list, env_names: frozenset[str], stored_roles: list) -> list:
     """Save-side strip of environment roles that keeps the untouched `Default` placeholder.
 
     The placeholder is only hidden while an environment role named `Default` is active
-    (the conflict check allows it); keeping it in the file means turning compatibility off
+    (the conflict check allows it); keeping it stored means turning compatibility off
     later gives `Default`, and its users' grants, back. The SPA never sends it (it can't see
-    it), so it is carried over from the file as it stands.
+    it), so it is carried over as it stands.
     """
     dropped = sorted(r.get("name") for r in roles if r.get("name") in env_names and r != DEFAULT_ROLE_PLACEHOLDER)
     kept = [r for r in roles if r.get("name") not in env_names]
@@ -260,7 +264,7 @@ def env_role_unchanged(sent: Dict[str, Any], synthesized: Dict[str, Any]) -> boo
     """A repeated environment role must be exactly what GET /api/config showed.
 
     GET hides every ROLE_SECRET_FIELDS value and adds managed_by_env: True (and
-    sse_kms_key_id_set when a key ID exists, and available: True with a stored configuration), so a
+    sse_kms_key_id_set when a key ID exists, and available: True), so a
     missing, empty or redacted secret and those markers are accepted; every other field (description included) must match. Any other
     secret is refused, even the real one: accepting it would confirm a guess.
     """
@@ -323,7 +327,7 @@ def merge_role_security_fields(new_roles: list[dict], old_roles: list[dict]) -> 
             if "sse_kms_key_id" in kept or not (isinstance(sent, str) and sent.strip() not in ("", _REDACTED_SECRET)):
                 role.pop("sse_kms_key_id", None)
         if "sse_kms_key_id" in kept and role.get("sse_type") != "SSE-KMS":
-            del role["sse_kms_key_id"]
+            role.pop("sse_kms_key_id", None)  # already gone when the clear above dropped it
         if "sse_customer_key_env" in kept and role.get("sse_type") != "SSE-C":
             del role["sse_customer_key_env"]
 
@@ -411,41 +415,20 @@ def _email_linking(config):
     return oidc.get("email_linking", _ABSENT) if isinstance(oidc, dict) else _ABSENT
 
 
-def _require_file_managed_email_linking(result, old):
-    """auth.oidc.email_linking is set in config.json only: an omission keeps it, a change is refused."""
-    if _email_linking(result) != _email_linking(old):
-        raise ValueError("Set auth.oidc.email_linking in config.json")
-
-
-def _require_file_managed_mcp_oauth(result, old):
-    """mcp_oauth is set in config.json only: an omission keeps it, a change is refused.
-
-    GET /api/config answers {} for an absent object, so a save that sends {} back
-    for it is no change and leaves the file without the key.
-    """
-    stored = old.get("mcp_oauth", {})
-    if result.get("mcp_oauth", {}) != stored:
-        raise ValueError("Set mcp_oauth in config.json")
-    if "mcp_oauth" in old:
-        result["mcp_oauth"] = deepcopy(stored)
-    else:
-        result.pop("mcp_oauth", None)
-
-
 def merge_update(new: dict, old: dict, env: UpdateEnvironment) -> ConfigUpdate:
     """Validate updates and clean mappings without writing effective defaults."""
     result = preserve_auth_fields(new, old)
-    _require_file_managed_email_linking(result, old)
-    _require_file_managed_mcp_oauth(result, old)
+    if "mcp_oauth" not in old and result.get("mcp_oauth") == {}:
+        del result["mcp_oauth"]  # what GET /api/config answers for an absent object: no change
     env_names = env.env_role_names()
-    old_file_roles = [r for r in old.get("roles", []) if r.get("name") not in env_names]
+    old_own_roles = [r for r in old.get("roles", []) if r.get("name") not in env_names]
     if "roles" not in result:
-        result["roles"] = deepcopy(old_file_roles)
+        result["roles"] = deepcopy(old_own_roles)
     result["roles"] = _drop_env_roles_from_update(result["roles"], env.env_bootstrap())
     normalize_allowed_buckets(result["roles"])
-    merge_role_security_fields(result["roles"], old_file_roles)
+    merge_role_security_fields(result["roles"], old_own_roles)
     env.access.oidc_settings(result)
-    removed = {r.get("name") for r in old_file_roles} - {r.get("name") for r in result["roles"]}
+    removed = {r.get("name") for r in old_own_roles} - {r.get("name") for r in result["roles"]}
     diagnostics = drop_role_references(result, removed, env.access.rule_has_effect)
     env.access.oidc_settings(result)
     result.removed_mapping_rules = diagnostics
@@ -546,11 +529,12 @@ def require_roles(new: dict) -> None:
         raise ConfigUpdateError(400, "Invalid config structure: 'roles' is required")
 
 
-def prepare_update(new: dict, old: dict, env: UpdateEnvironment, *, approvals: bool = False) -> ConfigUpdate:
-    """Prepare a POST against one snapshot. File reload has separate omission semantics.
+def prepare_update(new: dict, old: dict, env: UpdateEnvironment, *, compatible: bool) -> ConfigUpdate:
+    """Prepare a save against one snapshot. A managed file has separate omission semantics.
 
-    With `approvals` (the stored configuration) an SSE-C connection is guarded by its operator
-    approval, whatever the key variable holds; the caller enforces it (`enforce_web_authority`).
+    `compatible`: the stored configuration may still use private storage endpoints without an
+    explicit list. The caller guards the connection of an approved SSE-C role
+    (`enforce_web_authority`).
     """
     require_roles(new)
     old_roles = old.get("roles", [])
@@ -578,7 +562,7 @@ def prepare_update(new: dict, old: dict, env: UpdateEnvironment, *, approvals: b
     roles = candidate["roles"]
     try:
         _prepare_mcp_settings(candidate, old, env)
-        # Keep the second pass: clearing a blank KMS ID while switching modes can fail only here.
+        # A second pass over the prepared roles: it changes nothing that the first one settled.
         merge_role_security_fields(roles, old_roles)
     except ValueError as error:
         raise ConfigUpdateError(422, str(error)) from None
@@ -592,11 +576,8 @@ def prepare_update(new: dict, old: dict, env: UpdateEnvironment, *, approvals: b
     except ValueError as error:
         raise ConfigUpdateError(400, str(error)) from None
     try:
-        # The operator-managed refusal takes precedence over general encryption errors.
-        if not approvals:
-            env.check_sse_managed_roles(roles, old_roles)
         env.check_roles_encryption(roles)
-        env.check_changed_endpoints(roles, old_roles)
+        env.check_changed_endpoints(roles, old_roles, compatible=compatible)
     except ValueError as error:
         raise ConfigUpdateError(422, str(error)) from None
     return candidate
@@ -776,11 +757,6 @@ def convert_legacy(legacy: dict) -> dict:
             del role[key]
     config["roles"] = read_legacy_bucket_lists(config["roles"])
     return config
-
-
-def config_json_settings(content: dict) -> dict:
-    """`config.json` as schema-2 settings while it is the authority: always the 1.x form, whatever it declares."""
-    return convert_legacy({key: value for key, value in content.items() if key != "schema_version"})
 
 
 def read_legacy_bucket_lists(roles: list) -> list:
@@ -1138,7 +1114,13 @@ def _as_schema_2(sent: dict, stored_roles: list[dict]) -> dict:
 
 
 def prepare_web_publication(
-    new: dict, stored: dict, env: UpdateEnvironment, *, unavailable: Collection[str], locked: Collection[str]
+    new: dict,
+    stored: dict,
+    env: UpdateEnvironment,
+    *,
+    unavailable: Collection[str],
+    locked: Collection[str],
+    compatible: bool,
 ) -> ConfigUpdate:
     """The settings a web save publishes over the stored ones, secrets still in their envelopes.
 
@@ -1146,30 +1128,37 @@ def prepare_web_publication(
     is carried over exactly as stored, without validation (`editable_role` is what a client sees of it): a lost key, a damaged definition or a
     role without its secret never blocks an unrelated save. Every other role must be usable.
     The grants to prune are the publisher's own business. `locked` is
-    `protection.web_locked_roles`. Raises ConfigUpdateError for invalid input and DocumentError
-    for what a web admin may not send.
+    `protection.web_locked_roles`, `compatible` that of `prepare_update`. Raises ConfigUpdateError
+    for invalid input and DocumentError for what a web admin may not send.
     """
     require_roles(new)
+    refuse_references(new)
     old = _with_named_roles(stored)
     sent = _external_settings(new, old, env, from_client=True)
     try:
         _refuse_operator_settings(preserve_auth_fields(sent, old), old)
     except ValueError as error:
         raise ConfigUpdateError(422, str(error)) from None
-    update = _prepare_publication(sent, old, env, unavailable, old)
+    update = _prepare_publication(sent, old, env, unavailable, old, compatible=compatible)
     enforce_web_authority(update, old, locked)
     update["roles"] = without_env_roles(update["roles"], env.env_role_names(), old["roles"])
     return update
 
 
 def prepare_console_publication(
-    new: dict, stored: dict, env: UpdateEnvironment, *, unavailable: Collection[str], defaults: dict
+    new: dict,
+    stored: dict,
+    env: UpdateEnvironment,
+    *,
+    unavailable: Collection[str],
+    defaults: dict,
+    compatible: bool,
 ) -> ConfigUpdate:
     """The settings an operator's file publishes: it replaces the stored ones as a whole.
 
     An omitted (or null) optional setting takes its documented default, an omitted role goes, an
     omitted role field is absent. Only a secret that is left out, blank or redacted is kept, for a
-    role of the same name. `unavailable` and the errors are those of `prepare_web_publication`.
+    role of the same name. The other arguments and the errors are those of `prepare_web_publication`.
     """
     require_roles(new)
     refuse_references(new)
@@ -1180,7 +1169,7 @@ def prepare_console_publication(
     # What a whole replacement may take from a stored role: its secrets, and the endpoint it already used.
     inherited = ("name", "type", "endpoint_url", *ROLE_SECRET_FIELDS)
     baseline = {**sent, "roles": [{key: role[key] for key in inherited if key in role} for role in old["roles"]]}
-    update = _prepare_publication(sent, old, env, unavailable, baseline, omissions_keep=False)
+    update = _prepare_publication(sent, old, env, unavailable, baseline, compatible=compatible, omissions_keep=False)
     existing = {role["name"]: role for role in old["roles"]}
     update["roles"] = [_with_stored_connection(role, existing.get(role["name"])) for role in update["roles"]]
     update["roles"] = without_env_roles(update["roles"], env.env_role_names(), old["roles"])
@@ -1242,6 +1231,7 @@ def _prepare_publication(
     unavailable: Collection[str],
     baseline: dict,
     *,
+    compatible: bool,
     omissions_keep: bool = True,
 ) -> ConfigUpdate:
     """Validate `sent` over the stored settings `old`; `baseline` is what its omissions fall back to."""
@@ -1260,7 +1250,7 @@ def _prepare_publication(
         {**sent, "roles": [role for index, role in enumerate(sent["roles"]) if index not in carried]},
         {**baseline, "roles": old_roles},
         env,
-        approvals=True,
+        compatible=compatible,
     )
     for role in update["roles"]:
         # Not carried, so new or changed: it must be usable once its stored secret can be read. The

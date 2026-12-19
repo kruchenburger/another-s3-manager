@@ -76,14 +76,6 @@ describe("connectionLock", () => {
     expect(connectionLock(sse, config())).toBeNull();
     expect(connectionLock(role({}), config("missing"))).toBeNull();
   });
-
-  it("does not apply to config.json", () => {
-    expect(
-      connectionLock(role({ sse_approved: true }), {
-        roles: [],
-      } as unknown as AppConfig),
-    ).toBeNull();
-  });
 });
 
 describe("bucketAccess", () => {

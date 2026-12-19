@@ -10,8 +10,8 @@ The script is piped into the current image on stdin and never copied into it:
 
     docker exec -i -e ROLLBACK_MERGE_TARGET=... asm-rollback python - < scripts/ci/rollback-fixture.py
 
-It runs in its own Python process against the container's data directory and
-config.json. The job creates the plain local accounts (and their tokens) over
+It runs in its own Python process against the container's data directory; the
+settings go through the real `asm config` commands. The job creates the plain local accounts (and their tokens) over
 HTTP first; this script adds only what needs the Access API.
 
 1.7.0 rows:
@@ -32,9 +32,9 @@ HTTP first; this script adds only what needs the Access API.
   1.8.0 and later enforce it, so "admins" would refuse the member's PAT that the
   job uses to prove that tokens survive the rollback.
 
-2.0.0 (app_config, revision c200a001): the job stores this script's config.json in the
-database and changes it there (rollback-stored-config.py, then `asm config`). The base
-starts on the file that `asm config prepare-rollback` writes.
+2.0.0 (app_config, revision c200a001): the settings above are stored in the database, and the
+job changes them there (`asm config` with files from rollback-edit-config.py). The base starts
+on the file that `asm config prepare-rollback` writes.
 
 Prints nothing secret; progress goes to stderr.
 """
@@ -58,13 +58,14 @@ import hashlib  # noqa: E402
 import json  # noqa: E402
 import secrets  # noqa: E402
 import sys  # noqa: E402
+import tempfile  # noqa: E402
 from datetime import UTC, datetime  # noqa: E402
+from pathlib import Path  # noqa: E402
 from urllib.parse import parse_qs, urlsplit  # noqa: E402
 
 from sqlalchemy import select  # noqa: E402
 
-from another_s3_manager import access, config  # noqa: E402
-from another_s3_manager.constants import CONFIG_FILE  # noqa: E402
+from another_s3_manager import access, cli, config  # noqa: E402
 from another_s3_manager.database import begin_write, session_scope  # noqa: E402
 from another_s3_manager.models import User, UserIdentity  # noqa: E402
 
@@ -104,8 +105,20 @@ def admin_actor():
     return access.principal_for(user_id(ADMIN)).user
 
 
-def write_config(*, email_linking):
-    cfg = config.file_config()
+def asm(*arguments):
+    if cli.main([str(argument) for argument in arguments]) != 0:
+        fail(f"asm {arguments[0]} {arguments[1]} failed")
+
+
+def stored_settings(directory):
+    """The complete stored settings, as the operator's export holds them."""
+    output = Path(directory) / f"{secrets.token_hex(8)}.json"
+    asm("config", "export", "--output", output, "--include-secrets", "--yes")
+    return json.loads(output.read_text(encoding="utf-8"))
+
+
+def write_config(directory, *, email_linking):
+    cfg = stored_settings(directory)
     roles = [role["name"] for role in cfg.get("roles", []) if role.get("name")]
     if not roles:
         fail("the fixture config has no role for the mixed rule")
@@ -122,13 +135,15 @@ def write_config(*, email_linking):
         },
     }
     cfg["mcp_oauth"] = MCP_OAUTH
-    config.save_config(cfg)
-    stored = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+    changed = Path(directory) / "settings.json"
+    changed.write_text(json.dumps(cfg), encoding="utf-8")
+    asm("config", "apply", "--from", changed, "--force", "--yes")
+    stored = stored_settings(directory)
     oidc = stored["auth"]["oidc"]
     if oidc.get("email_linking") is not email_linking or oidc["role_mapping"]["mode"] != "initial":
-        fail("config.json does not hold the fixture values")
+        fail("the stored configuration does not hold the fixture values")
     if stored.get("mcp_oauth") != MCP_OAUTH:
-        fail("config.json does not hold the personal-token policy and the OAuth client")
+        fail("the stored configuration does not hold the personal-token policy and the OAuth client")
 
 
 def create_oauth_grant(owner_id):
@@ -221,17 +236,23 @@ def require_state(target_id, state):
 
 
 def main():
+    config.follow_recorded_authority()
+    with tempfile.TemporaryDirectory() as directory:
+        add_rows(directory)
+    log("merged account, pending link, OAuth grant, 1.7 and 1.8 config written")
+
+
+def add_rows(directory):
     merge_target = user_id(MERGE_TARGET)
     pending_target = user_id(PENDING_TARGET)
-    write_config(email_linking=True)
+    write_config(directory, email_linking=True)
     merge(merge_target, create_sso_duplicate())
     pending(pending_target)
     # Pending rows stay in the database while the flag is off (spec 11.4).
-    write_config(email_linking=False)
+    write_config(directory, email_linking=False)
     require_state(merge_target, "linked")
     require_state(pending_target, "pending")
     create_oauth_grant(merge_target)
-    log("merged account, pending link, OAuth grant, 1.7 and 1.8 config written")
 
 
 if __name__ == "__main__":

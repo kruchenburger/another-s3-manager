@@ -11,6 +11,7 @@ from botocore.config import Config
 
 from another_s3_manager import access, config, move_jobs, s3_client, users
 from another_s3_manager.errors import MoveError
+from tests.settings_store import save_config
 
 
 class Raw:
@@ -38,13 +39,13 @@ def _client():
 def _revoke_delete():
     cfg = config.load_config()
     cfg["roles"][0]["allow_delete"] = False
-    config.save_config(cfg)
+    save_config(cfg)
 
 
 def _drop_bucket(bucket):
     cfg = config.load_config()
     cfg["roles"][0]["allowed_buckets"] = [bucket]
-    config.save_config(cfg)
+    save_config(cfg)
 
 
 def test_plan_fingerprint_binds_storage_target():
@@ -66,7 +67,7 @@ def test_confirmed_plan_does_not_start_on_another_target(moto_s3, monkeypatch):
     # Same role, bucket and listing, but the role now points at another storage.
     cfg = config.load_config()
     cfg["roles"][0]["endpoint_url"] = "http://other-storage.test"
-    config.save_config(cfg)
+    save_config(cfg)
     # The emulator stands in for the new endpoint; only the target identity differs.
     monkeypatch.setattr(s3_client, "get_s3_client", lambda role: moto_s3)
 
@@ -93,10 +94,10 @@ def test_job_target_must_match_confirmed_plan_target(moto_s3, monkeypatch):
     real_build = move_jobs.build_plan
 
     def build_on_a(*args, **kwargs):
-        config.save_config(original)
+        save_config(original)
         return real_build(*args, **kwargs)
 
-    config.save_config(switched)
+    save_config(switched)
     monkeypatch.setattr(move_jobs, "build_plan", build_on_a)
     with pytest.raises(MoveError) as caught:
         move_jobs.registry.start(user, "Default", "move-bucket", req, str(uuid.uuid4()), confirmed)
@@ -171,7 +172,7 @@ def test_move_copy_retry_rechecks_destination_bucket(monkeypatch):
     user = users.load_users()["users"][0]
     cfg = config.load_config()
     cfg["roles"][0]["allowed_buckets"] = ["source-bucket", "dest-bucket"]
-    config.save_config(cfg)
+    save_config(cfg)
     client = _client()
     copies = []
 

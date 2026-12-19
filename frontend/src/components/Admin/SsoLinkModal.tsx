@@ -34,7 +34,7 @@ const PENDING_UNAVAILABLE_TEXT: Record<
   string
 > = {
   EMAIL_LINKING_OFF:
-    "Turn on auth.oidc.email_linking in config.json first (see docs)",
+    "The operator has to turn on auth.oidc.email_linking first (see docs)",
   ADMIN_NEEDS_MERGE: "Administrators can only be linked by merging",
   SSO_NOT_CONFIGURED: "SSO is not configured on this instance",
 };

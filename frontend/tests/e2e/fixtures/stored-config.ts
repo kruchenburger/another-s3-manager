@@ -1,11 +1,9 @@
 import type { BrowserContext } from "@playwright/test";
 
 /**
- * Answers /api/config like a server whose settings are stored in the database: the real
- * answer plus the fields of a versioned configuration. Every save must name the version.
- *
- * The test server keeps its settings in config.json, hence this stand-in. The server side of
- * the same rules is covered by tests/test_web_stored_configuration.py.
+ * Answers /api/config with roles the test server doesn't have: one without buckets and one
+ * whose credential can't be read, after an upgrade. Every save must name the version. How the
+ * server behaves is covered by the two-admin test here and tests/test_web_stored_configuration.py.
  */
 export async function serveStoredConfig(
   context: BrowserContext,

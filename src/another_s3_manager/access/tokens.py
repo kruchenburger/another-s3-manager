@@ -54,8 +54,7 @@ def create_token(
     the same transaction and returns its id, which owns the token when `user_id` is None.
     `config` is the configuration the guard's personal-token policy was read from.
     """
-    with users.write_scope() as session:
-        users.confirm_configuration(session, config)
+    with users.write_scope(config) as session:
         actor_id = guard(session) if guard is not None else None
         if user_id is None:
             user_id = actor_id

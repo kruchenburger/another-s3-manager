@@ -8,6 +8,7 @@ from another_s3_manager import access, config, configuration
 from another_s3_manager.access import users
 from tests.configuration.stored_config import DatabaseStore, FileStore, rows, write_rows
 from tests.configuration.test_configuration_protection import KEY_1, KEY_2, PINNED, VAULT
+from tests.settings_store import sent_back
 from tests.test_web_user_lifecycle import authenticate
 
 DEFAULT = {"name": "Default", "type": "default"}
@@ -15,8 +16,6 @@ CLOSED = {"name": "Closed", "type": "default", "allowed_buckets": []}
 # Stored without its secret: it can't be used, and it must survive every unrelated save.
 KEYED = {"name": "Keyed", "type": "credentials", "access_key_id": "AKIA" + "A" * 16}
 SECRET = "example-only-secret"
-VERSION_FIELDS = {"schema_version", "generation", "configuration"}
-ROLE_MARKERS = {"available", "unavailable_code", "unavailable_reason", "sse_approved"}
 
 
 @pytest.fixture
@@ -24,26 +23,20 @@ def api(app_client, monkeypatch):
     """Build the stored configuration and answer the client and an administrator's headers."""
     for name in ("ASM_CONFIG_KEY_FILE", "ASM_CONFIG_KEY", "ASM_ALLOWED_STORAGE_ORIGINS"):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("ASM_SSE_KEY_VAULT", "k" * 32)
 
     def build(*roles, key=None, pinned=False, store=DatabaseStore):
         if key is not None:
             monkeypatch.setenv("ASM_CONFIG_KEY", key)
         opened = store(monkeypatch, {"roles": list(roles) or [DEFAULT]})
+        if store is DatabaseStore:
+            config.CONFIG_FILE.unlink()  # an import would have renamed it
         if pinned:
             write_rows(json.dumps(PINNED), generation=2)
         boss = users.create_user("boss", "hash", is_admin=True, must_change_password=False)
         return app_client, authenticate(app_client, boss), opened
 
     return build
-
-
-def sent_back(body):
-    """What the settings page sends for an unchanged page: no computed field and no marker."""
-    computed = VERSION_FIELDS | {"auth_runtime", "current_role", "data_dir", "is_read_only"}
-    roles = [
-        {k: v for k, v in role.items() if k not in ROLE_MARKERS | {"sse_kms_key_id_set"}} for role in body["roles"]
-    ]
-    return {**{key: value for key, value in body.items() if key not in computed}, "schema_version": 2, "roles": roles}
 
 
 def role_of(body, name):
@@ -65,22 +58,38 @@ def test_an_administrator_reads_the_version_and_the_state(api):
     assert (body["schema_version"], body["generation"], body["is_read_only"]) == (2, "1", False)
     assert body["configuration"] == {
         "mode": "database",
-        "endpoint_policy": "compatible",
+        "endpoint_policy": "strict",
         "key_state": "not-needed",
         "warnings": [],
     }
     assert role_of(body, "Default") == {**DEFAULT, "available": True, "sse_approved": False}
 
 
-def test_config_json_answers_as_before(api):
-    client, headers, _ = api(CLOSED, store=FileStore)
+def test_a_managed_file_is_shown_without_a_generation(api):
+    client, _, _ = api(CLOSED, store=FileStore)
     response = client.get("/api/config")
-    assert "etag" not in response.headers and not VERSION_FIELDS & response.json().keys()
-    # An empty list in the file is every bucket, shown as such.
-    assert response.json()["roles"] == [{**CLOSED, "allowed_buckets": None}]
-    saved = client.post("/api/config", json={"roles": [DEFAULT]}, headers={**headers, "If-Match": "anything"})
-    assert saved.status_code == 200 and saved.json().keys() == {"message", "removed_mapping_rules"}
-    assert client.post("/api/config", content=b"{", headers=headers).status_code == 422
+    body = response.json()
+    assert "etag" not in response.headers
+    assert (body["schema_version"], body["generation"], body["is_read_only"]) == (2, None, True)
+    assert body["configuration"] == {
+        "mode": "managed",
+        "endpoint_policy": "compatible",
+        "key_state": "not-needed",
+        "warnings": ["ENDPOINT_COMPATIBILITY"],
+    }
+    # An empty list in a file without a schema_version is every bucket, shown as such.
+    assert body["roles"] == [{**CLOSED, "allowed_buckets": None, "available": True}]
+
+
+@pytest.mark.parametrize(
+    "body", [{"roles": [DEFAULT]}, {"schema_version": 2, "roles": [{**DEFAULT, "allowed_buckets": []}]}]
+)
+def test_a_managed_file_is_never_saved_over(api, body):
+    client, headers, _ = api(store=FileStore)
+    before = config.CONFIG_FILE.read_bytes()
+    response = client.post("/api/config", json=body, headers=headers)
+    assert refusal(response) == (403, "CONFIG_MANAGED")
+    assert config.CONFIG_FILE.read_bytes() == before
 
 
 def test_an_unusable_role_is_shown_to_administrators_as_stored_and_to_others_as_a_name(api):
@@ -130,7 +139,8 @@ def test_protection_is_reported_without_its_values(api, key, state, vault):
     [
         (KEY_1, None, ("compatible", ["ENDPOINT_COMPATIBILITY"])),
         (KEY_1, "none", ("strict", [])),
-        (KEY_2, None, ("compatible", [])),
+        # Without the key the kept access can't be proved, so it ends.
+        (KEY_2, None, ("strict", [])),
     ],
 )
 def test_the_kept_private_access_is_a_warning_while_it_matters(api, monkeypatch, key, origins, expected):
@@ -303,18 +313,15 @@ def test_a_body_that_is_not_one_json_object_is_refused(api, content):
     assert response.json()["detail"]["message"] == "Configuration must be a valid JSON object."
 
 
-@pytest.mark.parametrize("store,expected", [(DatabaseStore, dict), (FileStore, str)])
-def test_a_body_over_the_limit_is_refused(api, store, expected):
+@pytest.mark.parametrize("store", [DatabaseStore, FileStore])
+def test_a_body_over_the_limit_is_refused(api, store):
     client, headers, _ = api(store=store)
     response = client.post("/api/config", json={"roles": [], "x": "a" * (1024 * 1024)}, headers=headers)
     assert response.status_code == 413
-    detail = response.json()["detail"]
-    assert isinstance(detail, expected)
-    if expected is dict:
-        assert detail == {
-            "code": "CONFIG_TOO_LARGE",
-            "message": "Configuration exceeds the supported size limit.",
-        }
+    assert response.json()["detail"] == {
+        "code": "CONFIG_TOO_LARGE",
+        "message": "Configuration exceeds the supported size limit.",
+    }
 
 
 @pytest.mark.parametrize(
@@ -332,6 +339,21 @@ def test_what_a_web_client_may_not_send(api, body, expected):
     response = client.post("/api/config", json={"roles": [DEFAULT], **body}, headers=headers)
     assert refusal(response) == expected
     assert rows()[0][0] == 1
+
+
+def test_a_broken_customer_key_costs_only_its_role(api, monkeypatch):
+    """Every other setting can still be saved, and the role keeps what is stored."""
+    monkeypatch.setenv("ASM_SSE_KEY_VAULT", "k" * 31)
+    client, headers, _ = api(key=KEY_1, pinned=True)
+    before = json.loads(rows()[2])
+    body = {**sent_back(client.get("/api/config").json()), "max_client_load": 77}
+    response = client.post("/api/config", json=body, headers=headers)
+    assert response.status_code == 200, response.text
+    after = json.loads(rows()[2])
+    assert after["config"]["max_client_load"] == 77
+    vault = [role for role in before["config"]["roles"] if role["name"] == "Vault"]
+    assert [role for role in after["config"]["roles"] if role["name"] == "Vault"] == vault
+    assert after["protection"] == before["protection"]
 
 
 def test_a_new_secret_waits_for_the_right_key(api):
@@ -437,16 +459,6 @@ def test_an_old_page_saves_what_it_was_shown(api):
     assert config.load_config()["roles"] == [{**DEFAULT, "allowed_buckets": None}]
 
 
-def test_a_versioned_save_is_refused_while_config_json_is_the_authority(api):
-    """The file would read its empty list as every bucket."""
-    client, headers, _ = api(store=FileStore)
-    before = config.CONFIG_FILE.read_bytes()
-    body = {"schema_version": 2, "roles": [{**DEFAULT, "allowed_buckets": []}]}
-    response = client.post("/api/config", json=body, headers=headers)
-    assert refusal(response) == (422, "CONFIG_VERSION_UNSUPPORTED")
-    assert config.CONFIG_FILE.read_bytes() == before
-
-
 # --- Export ---
 
 
@@ -460,7 +472,7 @@ def exported(client):
     return response.text, body
 
 
-def test_the_export_of_config_json_has_no_secret_and_the_new_bucket_meaning(api):
+def test_the_export_of_a_managed_file_has_no_secret_and_the_new_bucket_meaning(api):
     keyed = {**KEYED, "secret_access_key": SECRET, "allowed_buckets": []}
     client, _, _ = api(DEFAULT, keyed, store=FileStore)
     text, body = exported(client)

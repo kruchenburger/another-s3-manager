@@ -9,6 +9,7 @@ import {
   Text,
 } from "@mantine/core";
 import type { UseFormReturnType } from "@mantine/form";
+import { OPERATOR_HINT } from "@/features/admin/configState";
 import type { AppConfig } from "@/types/api";
 import type { SettingsFormValues } from "./SettingsPage";
 
@@ -16,20 +17,17 @@ interface SettingsSecurityTabProps {
   form: UseFormReturnType<SettingsFormValues>;
   readOnly: boolean;
   runtime?: AppConfig["auth_runtime"];
-  /** Set when config.json is not where these settings come from. */
-  operatorHint?: string;
 }
 
 export function SettingsSecurityTab({
   form,
   readOnly,
   runtime,
-  operatorHint,
 }: SettingsSecurityTabProps) {
   return (
     <Stack gap="md" maw={520} mt="md">
       {runtime && (
-        <SingleSignOnSummary runtime={runtime} operatorHint={operatorHint} />
+        <SingleSignOnSummary runtime={runtime} />
       )}
       {runtime && <Divider />}
       <Text fw={600} size="sm">
@@ -102,10 +100,8 @@ const LOCAL_LOGIN_LABELS: Record<string, string> = {
 
 function SingleSignOnSummary({
   runtime,
-  operatorHint,
 }: {
   runtime: NonNullable<AppConfig["auth_runtime"]>;
-  operatorHint?: string;
 }) {
   const rows: Array<[string, string]> = runtime.oidc_enabled
     ? [
@@ -166,8 +162,7 @@ function SingleSignOnSummary({
           ))}
         </Box>
         <Text size="xs" c="dimmed">
-          {operatorHint ?? "Set through environment variables and config.json."}{" "}
-          Secrets are never shown here.
+          {OPERATOR_HINT} Secrets are never shown here.
         </Text>
       </Stack>
     </Paper>

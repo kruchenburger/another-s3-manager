@@ -307,23 +307,21 @@ def test_publication_without_hard_links_is_exclusive(monkeypatch, tmp_path):
 
 
 def test_get_jwt_secret_key_fails_closed_when_config_is_unreadable(monkeypatch, tmp_path):
-    """Without DATA_DIR the key lives next to config's data_dir: a broken config must not move it."""
+    """Without DATA_DIR an unreadable file may name another directory: a second key would end every session."""
     monkeypatch.delenv("DATA_DIR", raising=False)
     monkeypatch.setenv("JWT_SECRET_KEY", "")
     auth = reload_auth()
-    import another_s3_manager.config as config_module
     from another_s3_manager import constants
 
-    def broken(force_reload=False):
-        raise config_module.ConfigInvalid("Expecting value: line 1 column 1 (char 0)")
-
-    fallback_used = []
-    monkeypatch.setattr(config_module, "load_config", broken)
-    monkeypatch.setattr(constants, "get_data_dir", lambda: fallback_used.append(True) or tmp_path)
-    with pytest.raises(ValueError, match="config.json could not be read") as caught:
+    configured = tmp_path / "broken" / "config.json"
+    configured.parent.mkdir()
+    configured.write_text("{broken")
+    monkeypatch.setenv("S3_FILE_MANAGER_CONFIG", str(configured))
+    monkeypatch.setattr(constants, "CONFIG_FILE", configured)
+    with pytest.raises(ValueError, match="could not be read to find the data directory") as caught:
         auth.get_jwt_secret_key()
-    assert "set DATA_DIR or JWT_SECRET_KEY" in str(caught.value)
-    assert fallback_used == [] and not (tmp_path / "jwt_secret").exists()
+    assert "set DATA_DIR" in str(caught.value)
+    assert list(configured.parent.iterdir()) == [configured]
 
 
 def test_verify_password_success():

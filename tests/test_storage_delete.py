@@ -6,6 +6,7 @@ import pytest
 
 from another_s3_manager import access, config, s3_client, users
 from another_s3_manager.errors import MoveError, S3OperationError
+from tests.settings_store import save_config
 
 
 def test_batch_errors_win_and_missing_results_fail():
@@ -44,7 +45,7 @@ def test_current_access_ignores_stale_identity(change, code):
     else:
         cfg = config.load_config()
         cfg["roles"][0]["allowed_buckets"] = ["other"]
-        config.save_config(cfg)
+        save_config(cfg)
     with pytest.raises(MoveError if change == "delete" else access.AccessDenied) as caught:
         s3_client.require_current_destructive(user, "Default", "bucket")
     assert caught.value.code == code
@@ -109,7 +110,7 @@ def test_cached_client_changes_with_storage_target(monkeypatch):
     first = s3_client.get_s3_client("Default")
     cfg = config.load_config()
     cfg["roles"][0]["endpoint_url"] = "http://new.test"
-    config.save_config(cfg)
+    save_config(cfg)
     second = s3_client.get_s3_client("Default")
     assert second is not first
     assert len(built) == 2
@@ -155,7 +156,7 @@ def test_target_change_between_delete_batches_stops_next_batch(moto_s3):
     assert moves.delete_batch(job, ["first"]) == {"first"}
     cfg = config.load_config()
     cfg["roles"][0]["endpoint_url"] = "http://changed.test"
-    config.save_config(cfg)
+    save_config(cfg)
     with pytest.raises(MoveError) as caught:
         moves.delete_batch(job, ["second"])
     assert caught.value.code == "ROLE_CHANGED"
@@ -181,7 +182,7 @@ def test_cleanup_stops_on_target_change_after_partial_cleanup(moto_s3, monkeypat
         result = original(**kwargs)
         cfg = config.load_config()
         cfg["roles"][0]["endpoint_url"] = "http://changed.test"
-        config.save_config(cfg)
+        save_config(cfg)
         return result
 
     monkeypatch.setattr(moto_s3, "delete_objects", delete_and_change)
@@ -288,7 +289,7 @@ def test_delete_pins_first_storage_target(monkeypatch, kind):
             changed["roles"].append({"name": "other", "type": "default", "endpoint_url": "http://b.test"})
         elif kind != "rebuilt_client":
             changed["roles"][0]["endpoint_url"] = "http://b.test"
-        config.save_config(changed)
+        save_config(changed)
         if kind == "folder_retry":
             second._asm_storage_fingerprint = s3_client.role_storage_fingerprint("Default", changed)
 

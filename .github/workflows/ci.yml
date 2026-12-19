@@ -203,7 +203,7 @@ jobs:
 
       - name: Seed admin config (MinIO-e2e role)
         # The Playwright specs expect a role named "MinIO-e2e" pointing at MinIO.
-        # We seed it directly in data/config.json so the backend serves it on first start.
+        # We seed it in data/config.json: the backend imports that file on its first start.
         run: |
           mkdir -p data
           cat > data/config.json <<'EOF'
@@ -247,6 +247,8 @@ jobs:
           S3_FILE_MANAGER_CONFIG: ./data/config.json
           COOKIE_SECURE: "false"
           UVICORN_HOST: "127.0.0.1"
+          # A new installation refuses private endpoints that are not listed.
+          ASM_ALLOWED_STORAGE_ORIGINS: http://localhost:9000
           # Without this, python block-buffers stdout when redirected to the
           # nohup log file and the "dump backend log on failure" step shows
           # only the startup lines — request-time errors never get flushed.
@@ -376,6 +378,8 @@ jobs:
           # nohup log file and the "dump backend log on failure" step shows
           # only the startup lines — request-time errors never get flushed.
           PYTHONUNBUFFERED: "1"
+          # A new installation refuses private endpoints that are not listed.
+          ASM_ALLOWED_STORAGE_ORIGINS: http://localhost:4566
           AWS_ENDPOINT_URL: http://localhost:4566
           AWS_ENDPOINT_URL_STS: http://localhost:4566
           AWS_REGION: us-east-1
@@ -458,6 +462,9 @@ jobs:
         run: |
           status=$(docker run --rm asm:pr-check asm db status)
           grep -Ex 'schema:[[:space:]]+not initialised' <<< "$status"
+
+      - name: First start on a 1.8.0 volume, on a read-only file and on an empty volume
+        run: bash scripts/ci/upgrade-check.sh asm:pr-check
 
       - name: Verify SQLite rollback to the previous release
         shell: bash
@@ -550,15 +557,15 @@ jobs:
           docker stop asm-rollback >/dev/null
           docker rm asm-rollback >/dev/null
 
-          # Configuration stored in the database (2.0.0): a setting, a credential and a
-          # role are changed there with the real commands, so config.json is out of date.
-          # The base must get all of it from the file that prepare-rollback writes.
+          # The configuration lives in the database (2.0.0): a setting, a credential and a
+          # role are changed there with the real commands. The base must get all of it from
+          # the file that prepare-rollback writes.
           asm() {
             docker run --rm -i -v "$volume:/app/data" --entrypoint asm asm:pr-check "$@"
           }
-          stored_config() {
+          edit_config() {
             docker run --rm -i -v "$volume:/app/data" -e ROLLBACK_SECRET --entrypoint python asm:pr-check \
-              - "$@" < scripts/ci/rollback-stored-config.py
+              - "$@" < scripts/ci/rollback-edit-config.py
           }
           expect_refusal() { # expect_refusal <expected text> <asm argument...>
             local expected=$1 output
@@ -574,28 +581,35 @@ jobs:
           }
           rollback_config=/app/data/config-1.8.json
           prepare=(config prepare-rollback --to 1.8 --output "$rollback_config" --yes)
-          stored_config store
-          asm config set /mcp_oauth/grant_days --value-json - --if-generation 1 --yes <<< 5
+          # Generation 1 is the first start, 2 and 3 are the fixture's two changes.
+          asm config set /mcp_oauth/grant_days --value-json - --if-generation 3 --yes <<< 5
           asm config export --output /app/data/full.json --include-secrets --yes
           ROLLBACK_SECRET=$(openssl rand -hex 20)
           export ROLLBACK_SECRET
-          stored_config edit /app/data/full.json /app/data/first.json closed
-          asm config apply --from /app/data/first.json --if-generation 2 --yes </dev/null
+          edit_config /app/data/full.json /app/data/first.json closed
+          asm config apply --from /app/data/first.json --if-generation 4 --yes </dev/null
           expect_refusal 'ASM 1.8 cannot represent No buckets.' "${prepare[@]}"
+          edit_config /app/data/full.json /app/data/customer-key.json customer-key
+          asm config apply --from /app/data/customer-key.json --if-generation 5 --yes </dev/null
+          expect_refusal 'Rollback requires every SSE-C role to have a valid approval.' "${prepare[@]}"
           ROLLBACK_SECRET=$(openssl rand -hex 20)
           echo "::add-mask::$ROLLBACK_SECRET"
-          stored_config edit /app/data/full.json /app/data/second.json
-          asm config apply --from /app/data/second.json --if-generation 3 --yes </dev/null
+          edit_config /app/data/full.json /app/data/second.json
+          asm config apply --from /app/data/second.json --if-generation 6 --yes </dev/null
           downgrade=(db downgrade --to "$ROLLBACK_DB_REVISION" --yes)
           expect_refusal 'Export it with asm config prepare-rollback' "${downgrade[@]}"
           expect_refusal 'does not match the current ASM 1.8 configuration export' \
-            "${downgrade[@]}" --config-file /app/data/config.json
-          asm "${prepare[@]}" </dev/null
+            "${downgrade[@]}" --config-file /app/data/full.json
+          asm "${prepare[@]}" </dev/null 2>&1 | tee "$lists/prepare"
+          # A new 2.0 installation is strict, and ASM 1.8 is so only when it is told: the next
+          # start uses exactly what prepare-rollback prints.
+          origins=$(sed -n 's/.*\(ASM_ALLOWED_STORAGE_ORIGINS=[^ ]*\)$/\1/p' "$lists/prepare")
+          test "$origins" = ASM_ALLOWED_STORAGE_ORIGINS=none
 
           # The documented rollback (docs/database.md): with ASM stopped, the current
           # image downgrades the schema to the previous release's head first. Older
           # images refuse an unknown revision, so this precedes every start of the base.
-          asm "${downgrade[@]}" --config-file "$rollback_config" --if-generation 4 </dev/null |
+          asm "${downgrade[@]}" --config-file "$rollback_config" --if-generation 7 </dev/null |
             tee "$lists/downgrade"
           grep -Fxq 'Dropped: app_config.' "$lists/downgrade"
           # The fixture's OAuth grant must survive the downgrade and the start of the base.
@@ -656,10 +670,21 @@ jobs:
             echo "$image accepts the 1.7 config unchanged; no downgrade transform"
           fi
 
-          start_image "$image" -e S3_FILE_MANAGER_CONFIG="$rollback_config"
+          start_image "$image" -e S3_FILE_MANAGER_CONFIG="$rollback_config" -e "$origins"
           check_grant "after $image started"
-          login admin "$ADMIN_PASSWORD" >/dev/null
-          # The base runs on what was changed in the database, not on the old config.json.
+          csrf=$(login admin "$ADMIN_PASSWORD")
+          # Private storage stays refused on the base.
+          curl -fsS -b "$jar" "$base/api/config" | jq '{roles: (.roles + [{
+            name: "rollback-private", type: "s3_compatible", endpoint_url: "http://10.0.0.5:9000",
+            access_key_id: "example", secret_access_key: "example"}])}' > "$lists/private.json"
+          code=$(curl -s -o "$lists/private" -w '%{http_code}' --max-time 10 -b "$jar" -H "X-CSRF-Token: $csrf" \
+            --json "@$lists/private.json" "$base/api/config")
+          if [ "$code" != 422 ] || ! grep -Fq ASM_ALLOWED_STORAGE_ORIGINS "$lists/private"; then
+            echo "::error::$image did not refuse private storage ($code)"
+            head -c 500 "$lists/private"
+            exit 1
+          fi
+          # The base runs on what was changed in the database.
           curl -fsS -b "$jar" "$base/api/config" | jq -e '
             .max_file_size == 12345678 and
             any(.roles[]; .name == "rollback-s3" and .allowed_buckets == ["rollback-files"]) and

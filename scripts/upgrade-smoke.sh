@@ -5,7 +5,7 @@
 #
 # Exercises the real upgrade seams:
 #   - users.json (v0.1.x file store) -> SQLite auto-migration on first boot
-#   - config.json written by v0.1.x (items_per_page et al) loads + migrates
+#   - config.json written by v0.1.x (items_per_page et al) is imported into the database
 #   - the removed ITEMS_PER_PAGE env var still set in .env -> ignored, no crash
 #   - vanilla URLs (/, /login, /admin) now served by the SPA (HTTP 200)
 #   - bare /mcp still reachable (307 -> /mcp/), unknown /api/* -> JSON 404
@@ -169,7 +169,7 @@ else
 fi
 
 # Admin API through the new cookie auth: the role survived; the API no longer
-# exposes items_per_page; the stale key stays on disk until the next save.
+# exposes items_per_page; the imported file is kept as a backup, as it was.
 COOKIES="$(mktemp)"
 curl -s -c "$COOKIES" -o /dev/null -X POST "$BASE/api/login" \
   -d 'username=admin' -d 'password=UpgradeTest1'
@@ -185,10 +185,10 @@ if printf '%s' "$CONFIG_JSON" | grep -q 'items_per_page'; then
 else
   ok "/api/config no longer exposes items_per_page"
 fi
-if grep -q '"items_per_page"' "${DATA_DIR}/config.json"; then
-  ok "stale items_per_page still on disk (dropped on the next admin save)"
+if [ ! -e "${DATA_DIR}/config.json" ] && [ -e "${DATA_DIR}/config.json.migrated.bak" ]; then
+  ok "config.json was imported and renamed to config.json.migrated.bak"
 else
-  fail "stale key vanished from config.json without an admin save"
+  fail "config.json was not imported/renamed"
 fi
 
 echo

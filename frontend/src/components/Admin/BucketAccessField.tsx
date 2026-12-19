@@ -10,10 +10,10 @@ interface Props {
   /** People may already use the role: taking every bucket away asks first. */
   confirmNone: boolean;
   /** The surrounding drawer must not close on the Escape that closes the question. */
-  onConfirming: (open: boolean) => void;
+  onConfirming?: (open: boolean) => void;
 }
 
-/** Every bucket, only the listed ones, or none (a versioned configuration only). */
+/** Every bucket, only the listed ones, or none. */
 export function BucketAccessField({
   form,
   disabled,
@@ -25,7 +25,7 @@ export function BucketAccessField({
 
   const ask = (open: boolean) => {
     setConfirming(open);
-    onConfirming(open);
+    onConfirming?.(open);
   };
   const choose = (next: BucketAccess) => {
     form.setFieldValue("bucket_access", next);

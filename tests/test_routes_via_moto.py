@@ -18,6 +18,7 @@ The pattern is:
 
 import pytest
 
+from tests.settings_store import save_config
 from tests.test_main import login
 
 
@@ -94,7 +95,7 @@ def test_web_folder_delete_refused_for_role_keeps_objects(app_client, moto_s3):
     _, headers = login(app_client)
     cfg = config.load_config()
     cfg["roles"][0]["allow_delete"] = False
-    config.save_config(cfg)
+    save_config(cfg)
     moto_s3.create_bucket(Bucket="blocked-delete")
     for key in ["folder/", "folder/a", "folder/b"]:
         moto_s3.put_object(Bucket="blocked-delete", Key=key, Body=b"keep")
@@ -134,7 +135,7 @@ def test_no_delete_role_config_round_trip_and_upload_overwrite(app_client, moto_
     _, headers = login(app_client)
     cfg = config.load_config()
     cfg["roles"][0]["allow_delete"] = False
-    config.save_config(cfg)
+    save_config(cfg)
     assert app_client.get("/api/config", headers=headers).json()["roles"][0]["allow_delete"] is False
     moto_s3.create_bucket(Bucket="overwrite-allowed")
     moto_s3.put_object(Bucket="overwrite-allowed", Key="same.txt", Body=b"old")
@@ -155,7 +156,7 @@ def test_web_delete_hides_inaccessible_role_policy(app_client, denial):
 
     cfg = config.load_config()
     cfg["roles"][0].update(allow_delete=False, allowed_buckets=["allowed-bucket"])
-    config.save_config(cfg)
+    save_config(cfg)
     create_user("limited", allowed_roles=[] if denial == "role" else ["Default"])
     _, headers = login(app_client, "limited", "password")
     response = app_client.delete("/api/buckets/secret-bucket/files?path=file&role=Default", headers=headers)
@@ -198,13 +199,13 @@ def test_web_delete_reports_objects_deleted_before_revocation(app_client, monkey
     }
 
 
-def test_config_post_rejects_inherited_invalid_delete_permission(app_client):
+def test_config_post_rejects_inherited_invalid_delete_permission(app_client, stored_settings):
     from another_s3_manager import config
 
     _, headers = login(app_client)
     cfg = config.load_config()
     cfg["roles"][0]["allow_delete"] = "false"
-    config.save_config(cfg)
+    save_config(cfg)
     response = app_client.post("/api/config", json={"roles": [{"name": "Default", "type": "default"}]}, headers=headers)
     assert response.status_code == 422
     assert response.json()["detail"] == "allow_delete must be boolean"

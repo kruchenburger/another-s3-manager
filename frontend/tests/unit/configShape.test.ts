@@ -74,10 +74,6 @@ describe("toWritableConfig with versions", () => {
       },
     ]);
   });
-
-  it("sends no version for config.json", () => {
-    expect(toWritableConfig(config)).not.toHaveProperty("schema_version");
-  });
 });
 
 describe("toWritableConfig encryption", () => {
@@ -90,13 +86,11 @@ describe("toWritableConfig encryption", () => {
           type: "default",
           sse_type: "SSE-KMS",
           sse_kms_key_id_set: true,
-          sse_key_from_env: true,
         },
       ],
     } as unknown as AppConfig;
     const [role] = toWritableConfig(withMarker).roles;
     expect(role).not.toHaveProperty("sse_kms_key_id_set");
-    expect(role).not.toHaveProperty("sse_key_from_env");
     expect(role!.sse_type).toBe("SSE-KMS");
   });
 });

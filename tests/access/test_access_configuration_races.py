@@ -194,6 +194,36 @@ def test_a_publication_waits_for_a_grant_write_and_prunes_its_result(monkeypatch
     assert users.get_user_by_username("member")["allowed_roles"] == ["Default"]
 
 
+@pytest.mark.parametrize("edit", [lambda file: file.unlink(), lambda file: file.write_text("{broken")])
+def test_a_managed_file_that_became_unusable_prevents_the_write(app_client, monkeypatch, edit):
+    """Nobody loaded the file since: the write itself has to look."""
+    FileStore(monkeypatch, {"roles": [DEFAULT, TEAM]})
+    headers = web_admin(app_client)
+    started = before_write(monkeypatch, lambda: edit(config.CONFIG_FILE))
+    response = create_member(app_client, headers)
+    assert response.status_code == 503
+    assert response.json()["detail"]["code"] in ("CONFIG_UNAVAILABLE", "CONFIG_INVALID")
+    assert users.get_user_by_username("member") is None and len(started) == 1
+
+
+def test_a_managed_file_is_not_read_inside_the_transaction_and_followed_after_it(monkeypatch):
+    """An edit during the write counts as one made after it: no reload slips in before the commit."""
+    store = FileStore(monkeypatch, {"roles": [DEFAULT, TEAM]})
+    decided_on, done = config.load_config(), Event()
+
+    def reload():
+        roles = config.load_config()["roles"]
+        done.set()
+        return roles
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with users.write_scope(decided_on):
+            store.change(roles=[DEFAULT])
+            reloaded = pool.submit(reload)
+            assert not done.wait(0.5)
+        assert [role["name"] for role in reloaded.result(30)] == ["Default"]
+
+
 # --- Local sign-in ---
 
 
@@ -487,8 +517,7 @@ def test_use_still_revokes_for_the_current_policy(oauth_store, monkeypatch):
 # --- What carries no check ---
 
 
-def test_a_plain_dictionary_confirms_nothing():
-    with users.write_scope() as session:
-        users.confirm_configuration(session, None)
-        users.confirm_configuration(session, {"roles": []})
+@pytest.mark.parametrize("decided_on", [None, {"roles": []}])
+def test_a_plain_dictionary_confirms_nothing(decided_on):
+    with users.write_scope(decided_on) as session:
         assert session.scalar(select(func.count()).select_from(User)) == 0

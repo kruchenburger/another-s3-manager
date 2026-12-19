@@ -10,6 +10,7 @@ from botocore.config import Config
 
 from another_s3_manager import access, config, s3_client, users
 from another_s3_manager.errors import MoveError
+from tests.settings_store import save_config
 
 
 class Raw:
@@ -60,7 +61,7 @@ def test_plain_copy_sdk_retry_rechecks_target_and_access(monkeypatch, change, co
     user = users.load_users()["users"][0]
     cfg = config.load_config()
     cfg["roles"][0]["allowed_buckets"] = ["source-bucket", "dest-bucket"]
-    config.save_config(cfg)
+    save_config(cfg)
     sent = []
     with ExitStack() as stack:
         client = client_for(stack, cfg)
@@ -91,7 +92,7 @@ def test_plain_copy_sdk_retry_rechecks_target_and_access(monkeypatch, change, co
                 client._asm_storage_fingerprint = "different-target"
             else:
                 fresh["roles"].append({"name": "Other", "type": "default", "endpoint_url": "http://b.test"})
-            config.save_config(fresh)
+            save_config(fresh)
 
         monkeypatch.setattr(client._endpoint.http_session, "send", send)
         monkeypatch.setattr("botocore.endpoint.time.sleep", lambda _: None)
@@ -118,7 +119,7 @@ def test_plain_copy_credential_retry_keeps_first_target(monkeypatch):
 
         def send_a(request):
             sent_a.append(request.url)
-            config.save_config(fresh)
+            save_config(fresh)
             return AWSResponse(request.url, 400, {}, Raw(b"<Error><Code>ExpiredToken</Code></Error>"))
 
         def send_b(request):
@@ -142,7 +143,7 @@ def test_plain_copy_ignores_delete_permission(monkeypatch):
     cfg = config.load_config()
     cfg["roles"][0]["allow_delete"] = False
     cfg["disable_deletion"] = True
-    config.save_config(cfg)
+    save_config(cfg)
     monkeypatch.setenv("DISABLE_DELETION", "true")
     sent = []
     with ExitStack() as stack:
@@ -164,7 +165,7 @@ def test_plain_copy_refuses_stale_client_before_first_write(monkeypatch):
         client = client_for(stack, config.load_config())
         cfg = config.load_config()
         cfg["roles"][0]["endpoint_url"] = "http://b.test"
-        config.save_config(cfg)
+        save_config(cfg)
         sent = []
         monkeypatch.setattr(client._endpoint.http_session, "send", lambda request: sent.append(request))
         monkeypatch.setattr(s3_client, "get_s3_client", lambda role: client)

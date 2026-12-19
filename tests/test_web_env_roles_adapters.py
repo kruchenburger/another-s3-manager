@@ -1,10 +1,13 @@
 """Thin web adapter checks for s3manager environment roles (spec 2.3, 2.5)."""
 
+import json
 import logging
 
 import pytest
 
-from another_s3_manager import config, users
+from another_s3_manager import access, config, users
+from tests.configuration.stored_config import rows
+from tests.settings_store import import_settings, own_settings, save_config, sent_back
 from tests.test_admin_password_sync import _fresh_main
 from tests.test_main import login
 from tests.test_role_grants import member
@@ -47,23 +50,27 @@ def test_get_config_marks_env_roles_and_hides_secret(app_client, monkeypatch):
     assert SECRET not in str(body)
 
 
-def test_post_config_without_env_role_keeps_grants(app_client, monkeypatch):
+def test_post_config_without_env_role_keeps_grants(app_client, stored_settings, monkeypatch):
     set_env(monkeypatch, LOCAL)
     member(("local",))
     _, headers = login(app_client)
     pruned = []
-    real_prune = users.prune_role_grants
-    monkeypatch.setattr(users, "prune_role_grants", lambda names: pruned.append(set(names)) or real_prune(names))
-    payload = config.file_config()  # what the SPA sends: no env role
+    real_prune = access.prune_role_grants_in_transaction
+    monkeypatch.setattr(
+        access,
+        "prune_role_grants_in_transaction",
+        lambda session, names: pruned.append(set(names)) or real_prune(session, names),
+    )
+    payload = own_settings()  # what the SPA sends: no env role
     payload["roles"].append({"name": "Extra", "type": "default"})
     response = app_client.post("/api/config", json=payload, headers=headers)
     assert response.status_code == 200, response.text
     assert pruned == [{"Extra"}]
     assert users.get_user_by_username("member")["allowed_roles"] == ["local"]
-    assert "local" not in config.CONFIG_FILE.read_text(encoding="utf-8")
+    assert '"local"' not in rows()[2] and SECRET not in rows()[2]
 
 
-def test_post_config_edited_env_role_answers_422(app_client, monkeypatch):
+def test_post_config_edited_env_role_answers_422(app_client, stored_settings, monkeypatch):
     set_env(monkeypatch, LOCAL)
     _, headers = login(app_client)
     payload = config.load_config(force_reload=True)
@@ -154,7 +161,7 @@ def test_allow_delete_false_blocks_web_delete(app_client, moto_s3, monkeypatch):
     assert moto_s3.get_object(Bucket="env-bucket", Key="keep.txt")["Body"].read() == b"x"
 
 
-def test_post_config_env_role_with_other_secret_answers_422(app_client, monkeypatch):
+def test_post_config_env_role_with_other_secret_answers_422(app_client, stored_settings, monkeypatch):
     set_env(monkeypatch, LOCAL)
     _, headers = login(app_client)
     payload = app_client.get("/api/config", headers=headers).json()
@@ -164,11 +171,12 @@ def test_post_config_env_role_with_other_secret_answers_422(app_client, monkeypa
     assert "another-secret-value" not in response.text
 
 
-def test_post_config_env_role_as_get_shows_it_is_accepted(app_client, monkeypatch):
+def test_post_config_env_role_as_get_shows_it_is_accepted(app_client, stored_settings, monkeypatch):
     set_env(monkeypatch, LOCAL)
     _, headers = login(app_client)
-    payload = app_client.get("/api/config", headers=headers).json()
-    payload["roles"][0]["secret_access_key"] = "***REDACTED***"
+    shown = app_client.get("/api/config", headers=headers).json()
+    payload = sent_back(shown)
+    payload["roles"][0] = {**shown["roles"][0], "secret_access_key": "***REDACTED***"}
     response = app_client.post("/api/config", json=payload, headers=headers)
     assert response.status_code == 200, response.text
 
@@ -275,9 +283,9 @@ def test_startup_warns_when_default_placeholder_yields(monkeypatch, tmp_path, ma
     member(("Default",), username="first")
     member(("Default", "Other"), username="second")
     # A fully migrated config whose only role is the untouched first-boot placeholder.
-    current = config.file_config()
+    current = own_settings()
     current["roles"] = [dict(config._DEFAULT_ROLE_PLACEHOLDER)]
-    config.save_config(current)
+    save_config(current)
     set_env(monkeypatch, {"ACCESS_KEY_ID": "AK", "SECRET_ACCESS_KEY": SECRET})
     with main_log.at_level(logging.WARNING):
         main.run_startup_tasks()
@@ -293,18 +301,19 @@ def test_startup_without_yield_has_no_default_warning(monkeypatch, tmp_path, mai
     assert "role Default now uses" not in main_log.text
 
 
-def test_compat_off_after_saves_gives_default_and_grants_back(app_client, monkeypatch):
-    current = config.file_config()
+def test_compat_off_after_saves_gives_default_and_grants_back(app_client, stored_settings, monkeypatch):
+    current = own_settings()
     current["roles"] = [dict(config._DEFAULT_ROLE_PLACEHOLDER), {"name": "Files", "type": "default"}]
-    config.save_config(current)
+    save_config(current)
     member(("Default",))
     set_env(monkeypatch, {"ACCESS_KEY_ID": "AK", "SECRET_ACCESS_KEY": SECRET})
     _, headers = login(app_client)
-    payload = config.file_config()
+    payload = own_settings()
     payload["roles"] = [role for role in payload["roles"] if role["name"] != "Default"]  # what the SPA sends
     payload["roles"].append({"name": "Extra", "type": "default"})
     assert app_client.post("/api/config", json=payload, headers=headers).status_code == 200
     monkeypatch.setenv("S3MANAGER_COMPAT", "off")
+    import_settings(monkeypatch)  # the restart a changed environment needs; nothing is imported again
     roles = {role["name"]: role for role in config.load_config(force_reload=True)["roles"]}
     assert roles["Default"] == config._DEFAULT_ROLE_PLACEHOLDER
     assert users.get_user_by_username("member")["allowed_roles"] == ["Default"]
@@ -328,7 +337,7 @@ def test_startup_refuses_unstorable_names_on_server(monkeypatch, tmp_path, main_
     if source == "env":
         set_env(monkeypatch, {**LOCAL, "S3_1_NAME": name})
     elif source == "file":
-        config.save_config({"roles": [{"type": "default", "name": name}]})
+        config.CONFIG_FILE.write_text(json.dumps({"roles": [{"type": "default", "name": name}]}))
     else:
         set_env(
             monkeypatch,

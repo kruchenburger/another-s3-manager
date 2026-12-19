@@ -3,6 +3,7 @@ import uuid
 import pytest
 
 from another_s3_manager import move_jobs as moves
+from tests.settings_store import save_config
 from tests.test_main import login
 
 
@@ -73,7 +74,7 @@ def test_required_role_without_s3(session, monkeypatch, query, status):
 def test_deletion_gate_allows_new_folder(session):
     client, _, headers = session
     cfg = moves.config.load_config()
-    moves.config.save_config({**cfg, "disable_deletion": True})
+    save_config({**cfg, "disable_deletion": True})
     assert (
         client.post(
             "/api/buckets/folder-routes/folders?role=Default", json={"path": "new"}, headers=headers
@@ -213,11 +214,11 @@ def test_unsupported_nested_key_and_destination_length_are_400(session):
     assert response.json()["detail"]["code"] == "KEY_TOO_LONG"
 
 
-def test_move_limit_config_is_preserved_and_validated(session):
+def test_move_limit_config_is_preserved_and_validated(stored_settings, session):
     client, _, headers = session
     cfg = moves.config.load_config()
     cfg["move_max_objects"] = 17
-    moves.config.save_config(cfg)
+    save_config(cfg)
     body = {"roles": cfg["roles"]}
     assert client.post("/api/config", json=body, headers=headers).status_code == 200
     assert moves.config.load_config(force_reload=True)["move_max_objects"] == 17

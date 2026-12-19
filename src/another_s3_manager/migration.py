@@ -114,6 +114,30 @@ def _backup_file(path: Path) -> None:
     logger.info("Migration: renamed %s → %s", path.name, backup.name)
 
 
+def _nothing_to_import() -> tuple[int, str] | None:
+    """Why no account waits in users.json or bans.json, as a log level and a message. None: some do."""
+    if not get_users_file().exists() and not get_bans_file().exists():
+        return logging.INFO, "Migration: no JSON files found, nothing to migrate."
+
+    from another_s3_manager import database
+
+    if database.get_engine().dialect.name != "sqlite":
+        return logging.WARNING, (
+            "users.json / bans.json found, but they are imported only into SQLite. "
+            "Start ASM once without DATABASE_URL to import them, then run: asm db copy"
+        )
+    if count_users():
+        # Includes a file whose rename failed after an earlier import: its accounts are in use
+        # and may have changed since, so the files are never read again.
+        return logging.INFO, "Migration: DB already has users, skipping JSON import."
+    return None
+
+
+def legacy_accounts_wait() -> bool:
+    """Whether the accounts of 1.x are still to be adopted from the JSON files."""
+    return _nothing_to_import() is None
+
+
 def migrate_json_if_needed() -> None:
     """Import users.json and bans.json into a SQLite database that has no users yet.
 
@@ -124,23 +148,8 @@ def migrate_json_if_needed() -> None:
     users_file = get_users_file()
     bans_file = get_bans_file()
 
-    if not users_file.exists() and not bans_file.exists():
-        logger.info("Migration: no JSON files found, nothing to migrate.")
-        return
-
-    from another_s3_manager import database
-
-    if database.get_engine().dialect.name != "sqlite":
-        logger.warning(
-            "users.json / bans.json found, but they are imported only into SQLite. "
-            "Start ASM once without DATABASE_URL to import them, then run: asm db copy"
-        )
-        return
-
-    if count_users():
-        # Includes a file whose rename failed after an earlier import: its accounts are in use
-        # and may have changed since, so the files are never read again.
-        logger.info("Migration: DB already has users, skipping JSON import.")
+    if (reason := _nothing_to_import()) is not None:
+        logger.log(*reason)
         return
 
     from another_s3_manager.config import load_config

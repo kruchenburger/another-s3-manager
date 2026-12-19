@@ -6,6 +6,8 @@ from unittest.mock import Mock
 import pytest
 from botocore.exceptions import ClientError, CredentialRetrievalError
 
+from tests.settings_store import save_config
+
 
 @pytest.fixture(autouse=True)
 def _mocked_sessions_skip_endpoint_guard(monkeypatch):
@@ -338,7 +340,7 @@ def test_get_s3_client_with_named_role(mocker):
             "use_ssl": False,
         }
     ]
-    config_module.save_config(config_data)
+    save_config(config_data)
 
     client = module.get_s3_client("Custom")
     assert client is mock_client
@@ -404,9 +406,8 @@ def test_get_s3_client_without_roles_uses_default(mocker):
     fake = mocker.MagicMock()
     fake.list_buckets.return_value = {"Buckets": []}
     _mock_session_client(mocker, return_value=fake)
-    import another_s3_manager.config as config_module
 
-    config_module.save_config(
+    save_config(
         {
             "roles": [],
             "enable_lazy_loading": True,
@@ -421,9 +422,8 @@ def test_get_s3_client_without_roles_uses_default(mocker):
 def test_get_s3_client_missing_named_role_raises(mocker):
     module = reload_s3_client()
     _mock_session_client(mocker, return_value="client")
-    import another_s3_manager.config as config_module
 
-    config_module.save_config(
+    save_config(
         {
             "roles": [{"name": "OnlyDefault", "type": "default"}],
             "enable_lazy_loading": True,
@@ -2297,7 +2297,7 @@ def test_folder_delete_rechecks_policy_between_batches(moto_s3, monkeypatch, ret
         if len(calls) == (2 if retry else 1):
             cfg = config.load_config()
             cfg["roles"][0]["allow_delete"] = False
-            config.save_config(cfg)
+            save_config(cfg)
             if retry:
                 raise ClientError({"Error": {"Code": "ExpiredToken"}}, "DeleteObjects")
         return result
@@ -2325,7 +2325,7 @@ def test_single_delete_rechecks_after_listing(moto_s3, monkeypatch):
         result = original(**kwargs)
         cfg = config.load_config()
         cfg["roles"][0]["allow_delete"] = False
-        config.save_config(cfg)
+        save_config(cfg)
         return result
 
     monkeypatch.setattr(moto_s3, "list_objects_v2", list_and_revoke)
@@ -2351,7 +2351,7 @@ def test_folder_delete_denies_role_missing_after_listing(moto_s3, monkeypatch, c
             cfg["roles"] = []
         else:
             cfg["roles"][0]["name"] = "Renamed"
-        config.save_config(cfg)
+        save_config(cfg)
         return result
 
     monkeypatch.setattr(moto_s3, "list_objects_v2", list_and_change_role)
@@ -2369,7 +2369,7 @@ def test_delete_denied_before_listing(moto_s3, monkeypatch, mocker):
 
     cfg = config.load_config()
     cfg["roles"][0]["allow_delete"] = False
-    config.save_config(cfg)
+    save_config(cfg)
     moto_s3.create_bucket(Bucket="early-denied")
     moto_s3.put_object(Bucket="early-denied", Key="folder/a", Body=b"keep")
     client = moto_s3
@@ -2409,7 +2409,7 @@ def test_exact_key_delete_rechecks_before_call(moto_s3, monkeypatch):
     def get_client_and_revoke(role):
         cfg = config.load_config()
         cfg["roles"][0]["allow_delete"] = False
-        config.save_config(cfg)
+        save_config(cfg)
         return moto_s3
 
     monkeypatch.setattr(s3_client, "get_s3_client", get_client_and_revoke)
@@ -2425,7 +2425,7 @@ def test_exact_key_delete_checks_access(moto_s3, denial):
 
     cfg = config.load_config()
     cfg["roles"][0]["allowed_buckets"] = ["allowed"]
-    config.save_config(cfg)
+    save_config(cfg)
     moto_s3.create_bucket(Bucket="exact-denied")
     moto_s3.put_object(Bucket="exact-denied", Key="file", Body=b"keep")
     user = _make_user(allowed_roles=[] if denial == "role" else ["Default"])
@@ -2498,7 +2498,7 @@ def test_saved_config_is_visible_without_forced_client_reload(monkeypatch):
     first = s3_client.get_s3_client("Default")
     cfg = config.load_config()
     cfg["roles"][0]["endpoint_url"] = "http://new-storage.test"
-    config.save_config(cfg)
+    save_config(cfg)
     load = Mock(wraps=config.load_config)
     monkeypatch.setattr(config, "load_config", load)
     second = s3_client.get_s3_client("Default")

@@ -211,7 +211,9 @@ def test_address_classes(ip, expected):
     ],
 )
 def test_address_policy(value, listed, internal_allowed):
-    policy = accounts.parse_endpoint_policy(value)
+    """An upgraded installation; without a list any other one is strict."""
+    policy = accounts.parse_endpoint_policy(value, compatible=True)
+    assert accounts.parse_endpoint_policy(value).allows("internal", listed=listed) is (internal_allowed and bool(value))
     assert policy.listed(accounts.endpoint_origin("http://store")) is listed
     assert policy.allows("public", listed=listed)
     assert policy.allows("internal", listed=listed) is internal_allowed

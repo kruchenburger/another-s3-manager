@@ -4,6 +4,7 @@ import pytest
 from sqlalchemy import inspect
 
 from another_s3_manager.database import get_engine
+from tests.settings_store import save_config
 
 
 def _test_password_hash() -> str:
@@ -97,7 +98,8 @@ def test_update_user_accepts_explicit_default_role(app_client):
 
 def test_api_me_returns_explicit_default_role_when_in_allowed(app_client):
     """If user.default_role is set AND is in allowed_roles → return it."""
-    from another_s3_manager.config import load_config, save_config
+    from another_s3_manager.config import load_config
+    from tests.settings_store import save_config
 
     cfg = load_config(force_reload=True)
     cfg["roles"].extend({"name": name, "type": "default"} for name in ["RoleA", "RoleB"])
@@ -122,7 +124,8 @@ def test_api_me_returns_explicit_default_role_when_in_allowed(app_client):
 
 def test_api_me_falls_back_to_first_allowed_when_default_role_missing(app_client):
     """If user.default_role is NULL → return first of allowed_roles."""
-    from another_s3_manager.config import load_config, save_config
+    from another_s3_manager.config import load_config
+    from tests.settings_store import save_config
 
     cfg = load_config(force_reload=True)
     cfg["roles"].extend({"name": name, "type": "default"} for name in ["RoleA", "RoleB"])
@@ -163,7 +166,8 @@ def test_api_me_returns_null_default_role_when_no_allowed_roles(app_client):
 
 def test_put_my_default_role_sets_explicit_value(app_client):
     """PUT /api/me/default-role with a valid role updates the user's record."""
-    from another_s3_manager.config import load_config, save_config
+    from another_s3_manager.config import load_config
+    from tests.settings_store import save_config
 
     cfg = load_config(force_reload=True)
     cfg["roles"].extend({"name": name, "type": "default"} for name in ["RoleA", "RoleB"])
@@ -205,7 +209,8 @@ def test_put_my_default_role_rejects_role_not_in_allowed(app_client):
 
 def test_put_my_default_role_null_clears_explicit_choice(app_client):
     """PUT with role=null clears the explicit choice (fallback to first allowed)."""
-    from another_s3_manager.config import load_config, save_config
+    from another_s3_manager.config import load_config
+    from tests.settings_store import save_config
 
     cfg = load_config(force_reload=True)
     cfg["roles"].extend({"name": name, "type": "default"} for name in ["RoleA", "RoleB"])
@@ -252,7 +257,7 @@ def test_startup_migration_imports_legacy_global_default_role(app_client, monkey
     cfg["default_role"] = "RoleA"
     cfg.setdefault("roles", []).append({"name": "RoleA", "type": "default"})
     cfg.setdefault("roles", []).append({"name": "RoleB", "type": "default"})
-    config_module.save_config(cfg)
+    save_config(cfg)
 
     # Trigger the startup migration manually.
     main_module._migrate_legacy_default_role()
@@ -285,7 +290,7 @@ def test_startup_migration_is_idempotent_and_skips_users_with_explicit_default(a
             {"name": "RoleB", "type": "default"},
         ]
     )
-    config_module.save_config(cfg)
+    save_config(cfg)
 
     main_module._migrate_legacy_default_role()
     main_module._migrate_legacy_default_role()  # twice — must be idempotent
@@ -430,7 +435,7 @@ def test_grant_order_on_migrated_sqlite(app_client, tmp_path, monkeypatch, inser
     schema.ensure_schema()
     cfg = config.load_config(force_reload=True)
     cfg["roles"] = [{"name": name, "type": "default"} for name in inserted]
-    config.save_config(cfg)
+    save_config(cfg)
     password_hash = _test_password_hash()
     user = users.create_user("member", password_hash, allowed_roles=inserted, must_change_password=False)
     assert user["default_role"] is None
