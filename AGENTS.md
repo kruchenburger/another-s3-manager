@@ -302,8 +302,8 @@ call it and translate its error.
   write. Inside it the stored configuration is read once and `force_reload=True` moves on to the
   current generation. Outside (move jobs) every load is current. `config.json` is never pinned:
   an edit is visible on the next load, also inside an operation.
-- `configuration/` also holds the building blocks of the 2.0.0 database configuration. Nothing
-  selects them at runtime yet: `config._database_configuration` is None, `config.json` is the only
+- `configuration/` also holds the building blocks of the 2.0.0 database configuration. The server
+  does not select them yet: `config._database_configuration` is None, `config.json` is the only
   authority and 1.x behaviour is unchanged. `service.DatabaseConfiguration` reads, caches and
   publishes the rows of `app_config`; `publish` is the only writer. Under role_grants_lock → config
   lock → writer: generation, actor, document, grant pruning, both rows, one commit. It derives added and
@@ -322,6 +322,15 @@ call it and translate its error.
   the key check goes with the last protected value; web saves treat `web_locked_roles` as approved; only `approve_sse_role` turns an unapproved role into an approved one; no key, secret or envelope
   reaches a repr, log or error. The stored formats are pinned by literal vectors in
   `tests/configuration/test_configuration_protection.py`: never regenerate them.
+- `asm config` is a thin adapter: `cli.py` parses, asks and prints, `configuration.Console`
+  (`config.console()`) holds every rule and returns names, never secrets. A change is a `Proposal`:
+  it is computed once for the confirmation (with a throwaway key if one would be generated) and again
+  inside `publish`, which refuses when the confirmed generation is gone. Codes are in `DocumentError`;
+  an `OperatorRefusal` carries its whole console message. A file replaces the configuration as a whole,
+  but a secret it omits, blanks or redacts is kept for the role of the same name; `set` takes only
+  `settable_paths()`. `${NAME}` is allowed in the credential fields of a managed file only. Until
+  adoption every change is refused on an `uninitialized` control row. Output files are new, 0600 and
+  fsynced.
 - Boundaries are enforced by import-linter (`[tool.importlinter]` in `pyproject.toml`,
   `uv run lint-imports`, also in CI): adapters (`main`, `mcp_server`,
   `reset_admin_password`, `cli`) do not import each other, `access` imports no adapter, no
@@ -377,7 +386,7 @@ call it and translate its error.
   s3manager env rules once in `tests/accounts/test_accounts_s3manager_env_*`, publication in
   `tests/test_config_env_roles.py`, adapters in `tests/test_web_env_roles_adapters.py` and
   `tests/test_mcp_env_roles.py`; Configuration boundaries, formats, protection, publisher and snapshots in
-  `tests/configuration/`; what a lost race with a publication does to each Access write in
+  `tests/configuration/`, the `asm config` commands in `tests/test_cli_config.py`; what a lost race with a publication does to each Access write in
   `tests/access/test_access_configuration_races.py` (both authorities, `stored_config.before_write`);
   `tests/conftest.py` clears every s3manager variable.
 
@@ -404,7 +413,8 @@ call it and translate its error.
   test compares the models with the revision chain. PR CI checks rollback
   on the same volume to the newest published non-prerelease `vX.Y.Z`
   release (`scripts/ci/previous_release.py`, override `ROLLBACK_BASE`),
-  seeded by `scripts/ci/rollback-fixture.py` and the documented config
+  seeded by `scripts/ci/rollback-fixture.py`, with configuration stored and changed in the
+  database (`scripts/ci/rollback-stored-config.py`, `asm config`), and the documented config
   transform `scripts/ci/rollback_config_transform.py`.
 - Access returns stored grants in Unicode code-point order. With no valid
   explicit default the first available grant wins. Admins keep config order.
@@ -429,7 +439,7 @@ call it and translate its error.
 - Identity links have unique issuer/subject and user/issuer constraints with user-delete cascade. The login ledger stores only SHA-256 hashes of consumed states and timestamps. Under the writer lock, consumption rechecks expiry, purges at most 100 expired hashes, and accepts a state once by updating an unconsumed legacy row or inserting an absent hash. Starts write no row.
 - Access uses `write_scope()` for dependent writes, including token creation, edits and revocation, grant pruning and the lazy admin seed (hash first, recheck emptiness under lock). `touch_last_used` remains a single conditional update. The login window lock covers only in-memory changes. `ban_user` checks the current account and admin exemption under the writer lock. It and `unban_user` remove expired rows. `load_bans` and `check_ban` only read active bans. Bulk `save_bans` is for compatibility callers.
 - Migration `c200a001` follows `c180a001` and adds `app_config` with its control row (`control_record.py` owns the format: mode, upgrade origin, downgrade mark). The origin (`fresh`, `legacy-database`, `legacy-sqlite-files`) is classified by `schema.py` before migrating, passed as the Alembic attribute `app_config_origin`, committed before the revision row moves and never overwritten. Without the attribute the revision refuses a database with accounts or a leftover table and records `fresh` otherwise. A leftover `app_config` (MySQL commits each DDL) is reused only with the exact shape and no document, else refused and never dropped.
-- Leaving `c200a001` is a protocol in `schema._leave_app_config`, each step its own commit: mark the control row with the target, move revision by revision (`app_config` kept), check the catalog, drop `app_config` last. Every start, `asm db status` and `asm db migrate` refuse a marked table; rerunning the downgrade resumes it. A missing `oauth_grants` at `c180a001` is recoverable only with the mark `c131a001`; otherwise it is damage. A new downgrade target belongs in `control_record.DOWNGRADE_TARGETS`. It refuses any mode other than `uninitialized` and any stored document. So does startup (settings still come from `config.json`), while `asm db status`, `asm db migrate` and `asm db copy --replace` keep working.
+- Leaving `c200a001` is a protocol in `schema._leave_app_config`, each step its own commit: mark the control row with the target, move revision by revision (`app_config` kept), check the catalog, drop `app_config` last. Every start, `asm db status` and `asm db migrate` refuse a marked table; rerunning the downgrade resumes it. A missing `oauth_grants` at `c180a001` is recoverable only with the mark `c131a001`; otherwise it is damage. A new downgrade target belongs in `control_record.DOWNGRADE_TARGETS`. With stored configuration (or managed mode) every run, a resumed one too, first needs `--config-file`: `Console.require_rollback_export` compares it as JSON with the 1.8 form of what the database holds, read through the downgrade's own connection. Startup refuses stored configuration (settings still come from `config.json`), while `asm db status`, `asm db migrate` and `asm db copy` work.
 - Migration `c180a001` follows `c131a001` and only adds `oauth_grants`; its downgrade drops that table and nothing else (`asm db downgrade --to c131a001`, required before starting 1.7.x on the same data).
 - Migration `c131a001` follows `35173f08b83b`. Downgrade is test/dev-only and loses the new security fields, identities and ledger. Both 1.5.0 and 1.4.2 use `c131a001` on SQLite. Rolling back between these images needs no schema downgrade. After serving users on a server database, restoring old SQLite can restore revoked access. Keep ASM closed to users until access is reviewed.
 - Module: `database.py` (engine + `session_scope()`), `models.py` (ORM)
@@ -449,7 +459,7 @@ this variable. Exit codes are 0 for success, 1 for refusal or failure and
 asm --version
 asm db status
 asm db migrate
-asm db downgrade --to <revision> [--yes]
+asm db downgrade --to <revision> [--config-file <file> [--if-generation N]] [--yes]
 asm db copy [--from <sqlite path>] [--to <URL>] [--replace] [--yes]
 ```
 
@@ -469,13 +479,32 @@ out of shell history. The source must be at this version's revision.
 Confirm the destination and counts interactively or pass `--yes` (required
 without a TTY). A nonempty target requires `--replace`, which deletes the
 six data tables' rows in the same transaction as the verified copy. The
-`app_config` control row travels with the data: a target holding only its own
-dormant control row counts as empty. Schema
+`app_config` rows travel with the data, byte for byte: a target holding only its own
+dormant control row counts as empty. Stored configuration is copied only with a key that
+opens it (it may hold roles nobody can use: warnings), and a replaced one is named by mode
+and generation in the confirmation. Schema
 creation is separate, so a failed copy can leave an empty schema.
 Start ASM with the target database selected. Keep the JWT secret, `DATA_DIR`,
 `COOKIE_SECURE` and base path unchanged to retain existing sessions and tokens.
 See [database setup](docs/database.md) for the `docker/docker-compose.postgres.yml`
 and `docker/docker-compose.mysql.yml` overlays, secret files and recovery steps.
+
+Configuration commands (2.0.0). They work on an initialized database; before that only `status`,
+`validate` and `export` do anything. Same exit codes; 2 also for a missing `--yes` without a TTY.
+The first six are safe while ASM runs, the others need it stopped.
+
+```bash
+asm config status [--json]
+asm config validate --from FILE [--legacy] [--managed]
+asm config export --output FILE [--include-secrets] [--resolve-references] [--yes]
+asm config apply --from FILE [--legacy] (--if-generation N | --force) [--endpoint-default strict] [--yes]
+asm config set PATH --value-json FILE|- [--if-generation N] [--yes]
+asm config approve-sse ROLE --endpoint URL|aws [--if-generation N] [--yes]
+asm config switch-mode database|managed --from FILE [--yes]
+asm config rekey [--yes]
+asm config recover [--yes]
+asm config prepare-rollback --to 1.8 --output FILE [--yes]
+```
 
 SQLite development commands:
 
