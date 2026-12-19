@@ -17,6 +17,7 @@ import boto3
 import pytest
 from botocore.awsrequest import AWSResponse
 from botocore.config import Config
+from fastapi import HTTPException
 
 from another_s3_manager import access, config, mcp_server, s3_client, users
 from another_s3_manager import move_jobs as moves
@@ -35,7 +36,10 @@ PART = 8 * 1024 * 1024
 NOTE = "An unfinished multipart upload was left in the bucket"
 ERROR = b"<Error><Code>%s</Code><Message>scripted</Message></Error>"
 BODIES = {
-    "ListBuckets": b"<ListAllMyBucketsResult><Buckets/></ListAllMyBucketsResult>",
+    "ListBuckets": (
+        b"<ListAllMyBucketsResult><Buckets><Bucket><Name>bucket</Name></Bucket><Bucket><Name>private</Name></Bucket>"
+        b"</Buckets></ListAllMyBucketsResult>"
+    ),
     "CreateMultipartUpload": b"<InitiateMultipartUploadResult><UploadId>u</UploadId></InitiateMultipartUploadResult>",
     "CompleteMultipartUpload": b'<CompleteMultipartUploadResult><ETag>"e"</ETag></CompleteMultipartUploadResult>',
     "CopyObject": b'<CopyObjectResult><ETag>"e"</ETag></CopyObjectResult>',
@@ -410,6 +414,74 @@ async def test_read_file_never_goes_on_at_another_storage(store, ready, agent, l
         await mcp_server.read_file("Team", "bucket", "file.unknown")
     assert error.value.code == "ROLE_CHANGED"
     assert ready.sent[-1] == last and ready.sent.count(last) == 1 and ready.built == []
+
+
+# --- The list of all buckets ---
+
+
+def allow_every_bucket(store):
+    store.change(roles=[{**TEAM, "allowed_buckets": None}, OTHER])
+
+
+def narrow(store):
+    store.change(roles=[TEAM, OTHER])
+
+
+def close(store):
+    store.change(roles=[{**TEAM, "allowed_buckets": []}, OTHER])
+
+
+async def list_in_web(user):
+    from another_s3_manager import main
+
+    with pytest.raises(HTTPException) as error:
+        await main.list_buckets("Team", user)
+    assert error.value.status_code == 409
+    return error.value.detail["code"]
+
+
+async def list_in_mcp(_user):
+    with pytest.raises(McpError) as error:
+        await mcp_server.list_buckets("Team")
+    return error.value.code
+
+
+# In config.json an empty list is every bucket, so only a stored role can be closed.
+@pytest.mark.parametrize(
+    "store,change", [("file", narrow), ("database", narrow), ("database", close)], indirect=["store"]
+)
+@pytest.mark.parametrize("moment", ["cached client", "before the probe", "during the probe"])
+@pytest.mark.parametrize("listing", [list_in_web, list_in_mcp])
+async def test_all_bucket_names_need_a_role_that_still_allows_every_bucket(
+    store, wire, alice, agent, monkeypatch, change, moment, listing
+):
+    allow_every_bucket(store)
+    sent = []
+    if moment == "cached client":
+        get_client = s3_client.get_s3_client
+        get_client("Team")
+        wire.sent.clear()
+
+        def change_first(role):
+            client = get_client(role)
+            change(store)
+            return client
+
+        monkeypatch.setattr(s3_client, "get_s3_client", change_first)
+    elif moment == "before the probe":
+        wire.building = lambda role: change(store)
+    else:
+        wire.at("ListBuckets", 1, lambda: change(store))
+        sent = ["ListBuckets"]  # the probe itself, whose answer nobody sees
+    assert await listing(alice) == "ROLE_CHANGED"
+    assert wire.sent == sent
+
+
+def test_all_bucket_names_survive_an_unrelated_change(store, wire, alice):
+    allow_every_bucket(store)
+    wire.at("ListBuckets", 1, lambda: store.change(max_file_size=2048))
+    assert s3_client.list_buckets_for_role("Team", alice) == ["bucket", "private"]
+    assert wire.sent == ["ListBuckets"] * 2
 
 
 def test_separate_actions_follow_the_role(store, ready, alice):

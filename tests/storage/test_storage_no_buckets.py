@@ -6,7 +6,7 @@ import pytest
 from tests.configuration.stored_config import DatabaseStore
 from tests.test_mcp_tools import _call, _fake_request, alice_user, tool_registry  # noqa: F401
 
-from another_s3_manager import storage_service
+from another_s3_manager import s3_client, storage_service
 from another_s3_manager.errors import S3OperationError
 from another_s3_manager.mcp_server import McpError
 
@@ -29,6 +29,11 @@ def closed(monkeypatch, no_s3):
 @pytest.mark.parametrize("user", [ADMIN, MEMBER])
 def test_listing_is_empty_without_a_client(closed, no_s3, user):
     assert storage_service.list_buckets_for_role("Default", user) == []
+    no_s3.assert_not_called()
+
+
+def test_a_role_closed_just_before_the_operation_is_admitted_has_no_buckets_either(closed, no_s3):
+    assert s3_client.list_buckets_for_role("Default", ADMIN) == []
     no_s3.assert_not_called()
 
 

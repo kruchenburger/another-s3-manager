@@ -47,7 +47,12 @@ def bucket_is_allowed(role_config: dict, bucket: str) -> bool:
     the file turns it into null.
     """
     allowed = role_config.get("allowed_buckets")
-    return allowed is None or (isinstance(allowed, list) and bucket in allowed)
+    return allows_every_bucket(role_config) or (isinstance(allowed, list) and bucket in allowed)
+
+
+def allows_every_bucket(role_config: dict) -> bool:
+    """Only such a role may be told the names of all buckets in its storage."""
+    return role_config.get("allowed_buckets") is None
 
 
 def allows_no_bucket(role_config: dict) -> bool:

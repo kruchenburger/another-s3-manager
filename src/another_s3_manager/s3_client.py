@@ -191,6 +191,8 @@ class Attempt:
     buckets: tuple[str, ...] = ()
     fingerprint: str | None = None
     binding: _Binding | None = field(default=None, repr=False)
+    # It asks for the names of all buckets, so the role must allow every bucket.
+    every_bucket: bool = False
     # A refused abort left the parts of a multipart upload in the bucket.
     abandoned_upload: bool = False
 
@@ -207,7 +209,11 @@ class Attempt:
         for bucket in self.buckets:
             access_service.require_bucket(self.role, bucket, user, cfg)
         _require_role_available(self.role, cfg)
-        self.require_connection(_role_binding(_role_definition(self.role, cfg)))
+        role_config = _role_definition(self.role, cfg)
+        if self.every_bucket and not access_service.allows_every_bucket(role_config):
+            # The role is still granted but has another answer now; a new call gives it.
+            raise MoveError("ROLE_CHANGED", 409)
+        self.require_connection(_role_binding(role_config))
         if client is not None:
             self.require_client(client)
 
@@ -1593,7 +1599,8 @@ def list_buckets_for_role(role: str, user_dict: Dict[str, Any]) -> list:
 
     Raises PermissionError if the user cannot use `role`.
     If the role has allowed_buckets configured, returns that list directly.
-    Otherwise lists all buckets via S3 (requires s3:ListAllMyBuckets).
+    Otherwise lists all buckets via S3 (requires s3:ListAllMyBuckets), as long as the role
+    still allows every bucket when the request is sent.
     """
     attempt = admit(role, user_dict)
     validated_role = attempt.role
@@ -1606,11 +1613,13 @@ def list_buckets_for_role(role: str, user_dict: Dict[str, Any]) -> list:
     if role_config is None:
         raise RoleNotFoundError(f"Role '{validated_role}' not found in configuration")
 
-    if role_config and "allowed_buckets" in role_config and role_config["allowed_buckets"]:
+    if not access_service.allows_every_bucket(role_config):
         allowed_buckets = role_config["allowed_buckets"]
         if isinstance(allowed_buckets, list):
             return allowed_buckets
         raise ValueError("allowed_buckets must be a list")
+
+    attempt.every_bucket = True
 
     def fetch_buckets(s3_client):
         response = s3_client.list_buckets()

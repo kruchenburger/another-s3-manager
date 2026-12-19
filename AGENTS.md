@@ -217,7 +217,8 @@ call it and translate its error.
   public API. Adapters map `AccessDenied.code` to their own answer in one table each.
   A bucket list means one thing in `policies.py`: missing or `null` is every bucket, a list is its members, `[]` is
   none (`allows_no_bucket`). `config.json` keeps its 1.x meaning because the snapshot turns its `[]` into `null`.
-  `list_buckets_for_role` answers `[]` for a No buckets role without calling S3.
+  `list_buckets_for_role` answers `[]` for a No buckets role without calling S3. Only a role that
+  `allows_every_bucket` may ask S3 for all names; `Attempt.check` repeats that (`every_bucket`) before each request.
 - `storage/` — path and prefix rules (`paths.py`: object key, folder prefix, delete
   target, search prefix, exact move/folder keys) and limit checks (`limits.py`: upload
   size, presigned TTL grant and its 60 s floor). Pure: imports no config, Access, S3
@@ -289,7 +290,8 @@ call it and translate its error.
   active for the block. A `before-sign.s3` handler on every client runs `Attempt.check` before each
   signed HTTP attempt (pages, parts, SDK and credential retries, aborts, probes, presign): account by id
   and generation, role, buckets, role availability, target, all against `config.current_config()`,
-  never the operation's pinned snapshot. A different connection is `ROLE_CHANGED`.
+  never the operation's pinned snapshot. A different connection is `ROLE_CHANGED`,
+  and so is a bucket listing whose role no longer allows every bucket.
   An adapter that calls several operations for one request wraps them in `storage_service.one_action()`
   (`read_file`); a nested one joins the outer. `move_object_for_role` is one action; a move job pins the
   target for the whole job and the secret per unit. Requests of a destructive
