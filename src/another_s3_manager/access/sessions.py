@@ -13,6 +13,7 @@ from jose import JWTError, jwt
 
 from another_s3_manager import constants
 from another_s3_manager.constants import ACCESS_TOKEN_EXPIRE_MINUTES, JWT_ALGORITHM
+from another_s3_manager.secret_files import create_secret_file
 
 logger = logging.getLogger(__name__)
 
@@ -91,54 +92,14 @@ def _generated_jwt_secret(path: Path) -> str:
 
 
 def _create_secret_file(path: Path) -> bool:
-    """Publish a fresh key atomically: the final name never holds a partial key.
-
-    The key is written and fsynced to a private temp file (O_EXCL, 0600) in the same
-    directory, then hard-linked to the final name, which fails if another process already
-    published its complete key. False when another process won.
-    """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    value = secrets.token_urlsafe(48)
-    temporary = path.parent / f".jwt_secret-{secrets.token_hex(8)}.tmp"
-    try:
-        _write_exclusive(temporary, value)
-        try:
-            os.link(temporary, path)
-        except FileExistsError:
-            return False  # another process won the race; its complete key is the one to use
-        except OSError:
-            # Hard links unsupported (some network or FAT filesystems).
-            if not _publish_without_link(temporary, path, value):
-                return False
-    finally:
-        temporary.unlink(missing_ok=True)
+    """Publish a fresh signing key (see `secret_files`). False when another process won."""
+    if not create_secret_file(path, secrets.token_urlsafe(48)):
+        return False
     logger.warning(
         "JWT_SECRET_KEY is not set; generated a signing key in %s. Keep DATA_DIR on a persistent volume "
         "(or set JWT_SECRET_KEY): otherwise every session ends when the container is recreated.",
         path,
     )
-    return True
-
-
-def _write_exclusive(path: Path, value: str) -> None:
-    descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600)
-    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-        handle.write(value)
-        handle.flush()
-        os.fsync(handle.fileno())
-
-
-def _publish_without_link(temporary: Path, path: Path, value: str) -> bool:
-    """Exclusive fallback without hard links. False when the final name already exists."""
-    try:
-        if os.name == "nt":
-            os.rename(temporary, path)  # atomic, and refuses an existing target on Windows
-        else:
-            # No exclusive rename in the standard library: create exclusively and write; a
-            # crash here leaves a short file that the reader refuses with the delete hint.
-            _write_exclusive(path, value)
-    except FileExistsError:
-        return False
     return True
 
 

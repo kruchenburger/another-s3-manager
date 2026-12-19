@@ -196,6 +196,7 @@ source_modules = [
     "another_s3_manager.reset_admin_password",
     "another_s3_manager.s3_client",
     "another_s3_manager.schema",
+    "another_s3_manager.secret_files",
     "another_s3_manager.control_record",
     "another_s3_manager.database_copy",
     "another_s3_manager.storage",
@@ -341,6 +342,7 @@ source_modules = [
     "another_s3_manager.reset_admin_password",
     "another_s3_manager.s3_client",
     "another_s3_manager.schema",
+    "another_s3_manager.secret_files",
     "another_s3_manager.control_record",
     "another_s3_manager.database_copy",
     "another_s3_manager.storage_service",
@@ -417,6 +419,7 @@ source_modules = [
     "another_s3_manager.reset_admin_password",
     "another_s3_manager.s3_client",
     "another_s3_manager.schema",
+    "another_s3_manager.secret_files",
     "another_s3_manager.control_record",
     "another_s3_manager.database_copy",
     "another_s3_manager.storage",
@@ -464,6 +467,7 @@ source_modules = [
     "another_s3_manager.reset_admin_password",
     "another_s3_manager.s3_client",
     "another_s3_manager.schema",
+    "another_s3_manager.secret_files",
     "another_s3_manager.storage",
     "another_s3_manager.storage_service",
     "another_s3_manager.users",
@@ -472,6 +476,7 @@ source_modules = [
 ]
 forbidden_modules = [
     "another_s3_manager.configuration.document",
+    "another_s3_manager.configuration.protection",
     "another_s3_manager.configuration.service",
 ]
 # Reaching the internals through the package root is the point of the public API.
@@ -515,6 +520,49 @@ name = "Configuration document rules reach no ORM, file access, stateful module 
 type = "forbidden"
 source_modules = ["another_s3_manager.configuration.document"]
 forbidden_modules = [
+    "another_s3_manager.configuration.protection",
+    "another_s3_manager.configuration.service",
+    "another_s3_manager.config",
+    "another_s3_manager.constants",
+    "another_s3_manager.access",
+    "another_s3_manager.database",
+    "another_s3_manager.database_copy",
+    "another_s3_manager.migration",
+    "another_s3_manager.models",
+    "another_s3_manager.schema",
+    "another_s3_manager.main",
+    "another_s3_manager.mcp_errors",
+    "another_s3_manager.mcp_server",
+    "another_s3_manager.cli",
+    "another_s3_manager.reset_admin_password",
+    "another_s3_manager.auth",
+    "another_s3_manager.web_base",
+    "another_s3_manager.s3_client",
+    "another_s3_manager.move_jobs",
+    "another_s3_manager.move_reservations",
+    "another_s3_manager.secret_files",
+    "another_s3_manager.storage_service",
+    "sqlalchemy",
+    "alembic",
+    "fastapi",
+    "starlette",
+    "mcp",
+    "boto3",
+    "botocore",
+    "os",
+    "pathlib",
+    "shutil",
+    "tempfile",
+]
+# Storage only splits an object key's suffix with Path; no file is touched.
+ignore_imports = ["another_s3_manager.storage.uploads -> pathlib"]
+
+[[tool.importlinter.contracts]]
+id = "configuration-protection-isolated"
+name = "Configuration protection reaches no adapter, ORM, S3 client, stateful module or framework"
+type = "forbidden"
+source_modules = ["another_s3_manager.configuration.protection"]
+forbidden_modules = [
     "another_s3_manager.configuration.service",
     "another_s3_manager.config",
     "another_s3_manager.constants",
@@ -542,10 +590,4 @@ forbidden_modules = [
     "mcp",
     "boto3",
     "botocore",
-    "os",
-    "pathlib",
-    "shutil",
-    "tempfile",
 ]
-# Storage only splits an object key's suffix with Path; no file is touched.
-ignore_imports = ["another_s3_manager.storage.uploads -> pathlib"]

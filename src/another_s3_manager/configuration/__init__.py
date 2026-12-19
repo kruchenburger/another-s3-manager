@@ -7,6 +7,7 @@ resolvers (`ConfigurationFile`).
 from another_s3_manager.configuration.document import (
     DEFAULT_ROLE_PLACEHOLDER,
     ROLE_SECRET_FIELDS,
+    SSE_ROLE_EDITABLE_FIELDS,
     ConfigInvalid,
     ConfigUpdate,
     ConfigUpdateError,
@@ -30,6 +31,7 @@ from another_s3_manager.configuration.service import (
 __all__ = [
     "DEFAULT_ROLE_PLACEHOLDER",
     "ROLE_SECRET_FIELDS",
+    "SSE_ROLE_EDITABLE_FIELDS",
     "ConfigInvalid",
     "ConfigUpdate",
     "ConfigUpdateError",

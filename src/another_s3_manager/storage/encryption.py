@@ -131,6 +131,41 @@ def check_encryption_fields(role: Mapping) -> None:
         )
 
 
+def sse_key_env_for(role_name: object) -> str:
+    """The one variable a config.json role may read its SSE-C key from: ASM_SSE_KEY_<ROLE>.
+
+    <ROLE> is the role name upper-cased with every character outside A-Z and 0-9 turned
+    into `_` (`team-a` -> `ASM_SSE_KEY_TEAM_A`). Binding the variable to the role's own name
+    means an admin who controls a role's endpoint can't point it at another role's key,
+    the s3manager `SSE_KEY` or any other secret: ASM would send that value to the endpoint.
+    Renaming a role changes its variable. `SSE_KEY` belongs to the environment roles only.
+    """
+    return "ASM_SSE_KEY_" + re.sub(r"[^A-Z0-9]", "_", str(role_name).upper())
+
+
+def check_key_variable(role: Mapping, *, from_env: bool) -> str | None:
+    """The SSE-C key variable a role may read (None unless SSE-C with a variable named).
+
+    `from_env`: an environment (s3manager) role, which reads `SSE_KEY`.
+    """
+    key_env = role.get("sse_customer_key_env")
+    if role.get("sse_type") != "SSE-C" or key_env is None:
+        return None
+    if not from_env and not re.search(r"[A-Z0-9]", str(role.get("name")).upper()):
+        raise InvalidEncryption(
+            "name",
+            "SSE-C reads its key from a variable named after the role, so the name needs "
+            "a letter A-Z or a digit; rename the role",
+        )
+    expected = "SSE_KEY" if from_env else sse_key_env_for(role.get("name"))
+    if key_env != expected:
+        raise InvalidEncryption(
+            "sse_customer_key_env",
+            f"must be {expected}: a role reads its SSE-C key only from the variable named after it",
+        )
+    return expected
+
+
 def check_customer_key(key_env: str, customer_key: bytes) -> None:
     """The SSE-C key read from `key_env` is exactly 32 bytes (the error names the variable only)."""
     if len(customer_key) != SSE_C_KEY_BYTES:
