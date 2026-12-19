@@ -259,15 +259,15 @@ class _Killed(BaseException):
 @pytest.mark.parametrize("crash_at", ["write", "fsync"])
 def test_crash_before_publication_leaves_no_final_file(monkeypatch, tmp_path, crash_at):
     data_dir, auth = _fresh_key_dir(monkeypatch, tmp_path)
-    from another_s3_manager.access import sessions
+    from another_s3_manager import secret_files
 
     def killed(*_args):
         raise _Killed()
 
     if crash_at == "write":
-        monkeypatch.setattr(sessions, "_write_exclusive", lambda *_a: killed())
+        monkeypatch.setattr(secret_files, "_write_exclusive", lambda *_a: killed())
     else:
-        monkeypatch.setattr(sessions.os, "fsync", killed)
+        monkeypatch.setattr(secret_files.os, "fsync", killed)
     with pytest.raises(_Killed):
         auth.get_jwt_secret_key()
     assert not (data_dir / "jwt_secret").exists()

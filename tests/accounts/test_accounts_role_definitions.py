@@ -60,3 +60,59 @@ def test_legacy_types_and_presence_only_checks(fields):
     role = {"name": "a", **fields}
     accounts.validate_role_definition(role)
     assert role == {"name": "a", **fields}
+
+
+KEYS = {"access_key_id": "any-id", "secret_access_key": "secret"}
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"type": "default"},
+        {"type": "default", "endpoint_url": "", "region": None},
+        {"type": "profile", "profile_name": "p", "region": 5},
+        {"type": "assume_role", "role_arn": "arn"},
+        # Looser than a save: the client never checked the AWS key format.
+        {"type": "credentials", **KEYS, "endpoint_url": "http://127.0.0.1:9000"},
+        {"type": "s3_compatible", **KEYS, "endpoint_url": " https://s3.example.com/path ", "later": 1},
+    ],
+)
+def test_a_definition_the_client_can_use_has_no_problem(fields):
+    role = {"name": "a", **fields}
+    assert accounts.role_definition_problem(role) is None
+    assert role == {"name": "a", **fields}
+
+
+@pytest.mark.parametrize(
+    ("fields", "problem"),
+    [
+        ({}, "Unknown role type: None"),
+        ({"type": ["default"]}, "Unknown role type: ['default']"),
+        ({"type": "later"}, "Unknown role type: later"),
+        ({"type": "profile", "profile_name": ""}, "profile_name is required for profile type"),
+        ({"type": "profile", "profile_name": 5}, "profile_name must be a string"),
+        ({"type": "assume_role", "role_arn": None}, "role_arn is required for assume_role type"),
+        (
+            {"type": "credentials", "access_key_id": "id"},
+            "access_key_id and secret_access_key are required for credentials type",
+        ),
+        (
+            {"type": "credentials", "access_key_id": "id", "secret_access_key": " "},
+            "access_key_id and secret_access_key cannot be empty after trimming",
+        ),
+        ({"type": "credentials", **KEYS, "region": 5}, "region must be a string"),
+        ({"type": "credentials", **KEYS, "secret_access_key": ["s"]}, "secret_access_key must be a string"),
+        ({"type": "s3_compatible", **KEYS}, "endpoint_url is required for s3_compatible type"),
+        ({"type": "s3_compatible", **KEYS, "endpoint_url": 5}, "endpoint_url must be a string"),
+        (
+            {"type": "s3_compatible", **KEYS, "endpoint_url": " "},
+            "access_key_id, secret_access_key, and endpoint_url cannot be empty after trimming",
+        ),
+        (
+            {"type": "default", "endpoint_url": "ftp://s3.example.com"},
+            "endpoint_url must be an http:// or https:// URL with a plain host name or IP address",
+        ),
+    ],
+)
+def test_a_definition_no_client_can_be_built_from(fields, problem):
+    assert accounts.role_definition_problem({"name": "a", **fields}) == problem

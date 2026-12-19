@@ -592,6 +592,7 @@ def _create_s3_client_from_role(role: Dict[str, Any]) -> AnyType:
         if _parse_bool(role.get("path_style") or role.get("use_path_style"), False):
             addressing_style = "path"
     boto_config = _get_boto3_config(addressing_style=addressing_style)
+    accounts.require_connection_fields(role)
 
     endpoint_url = role.get("endpoint_url")
     use_ssl = _parse_bool(role.get("use_ssl"), S3_USE_SSL)
@@ -613,8 +614,6 @@ def _create_s3_client_from_role(role: Dict[str, Any]) -> AnyType:
 
     elif role_type == "profile":
         profile_name = role.get("profile_name")
-        if not profile_name:
-            raise ValueError("profile_name is required for profile type")
         session = boto3.Session(profile_name=profile_name)
         client_kwargs = {
             "use_ssl": use_ssl,
@@ -627,8 +626,6 @@ def _create_s3_client_from_role(role: Dict[str, Any]) -> AnyType:
 
     elif role_type == "assume_role":
         role_arn = role.get("role_arn")
-        if not role_arn:
-            raise ValueError("role_arn is required for assume_role type")
 
         # Region for the STS + assumed-role S3 clients: the role's own region
         # wins, then the AWS_REGION env this app documents. botocore itself only
@@ -879,15 +876,9 @@ def _create_s3_client_from_role(role: Dict[str, Any]) -> AnyType:
         secret_access_key = role.get("secret_access_key")
         region = role.get("region")
 
-        if not access_key_id or not secret_access_key:
-            raise ValueError("access_key_id and secret_access_key are required for credentials type")
-
         # Trim whitespace from credentials (common issue when copying from AWS console)
         access_key_id = access_key_id.strip()
         secret_access_key = secret_access_key.strip()
-
-        if not access_key_id or not secret_access_key:
-            raise ValueError("access_key_id and secret_access_key cannot be empty after trimming")
 
         client_kwargs = {
             "aws_access_key_id": access_key_id,
@@ -903,7 +894,7 @@ def _create_s3_client_from_role(role: Dict[str, Any]) -> AnyType:
 
         return _build_s3_client(_new_boto3_session(), role, **client_kwargs)
 
-    elif role_type == "s3_compatible":
+    else:  # s3_compatible: require_connection_fields refuses an unknown type
         access_key_id = role.get("access_key_id")
         secret_access_key = role.get("secret_access_key")
         region = role.get("region")
@@ -917,18 +908,10 @@ def _create_s3_client_from_role(role: Dict[str, Any]) -> AnyType:
                 addressing_style = "path"
         boto_config = _get_boto3_config(addressing_style=addressing_style)
 
-        if not access_key_id or not secret_access_key:
-            raise ValueError("access_key_id and secret_access_key are required for s3_compatible type")
-        if not endpoint_url:
-            raise ValueError("endpoint_url is required for s3_compatible type")
-
         # Trim whitespace from credentials
         access_key_id = access_key_id.strip()
         secret_access_key = secret_access_key.strip()
         endpoint_url = endpoint_url.strip()
-
-        if not access_key_id or not secret_access_key or not endpoint_url:
-            raise ValueError("access_key_id, secret_access_key, and endpoint_url cannot be empty after trimming")
 
         client_kwargs = {
             "aws_access_key_id": access_key_id,
@@ -942,9 +925,6 @@ def _create_s3_client_from_role(role: Dict[str, Any]) -> AnyType:
             client_kwargs["region_name"] = region.strip()
 
         return _build_s3_client(_new_boto3_session(), role, **client_kwargs)
-
-    else:
-        raise ValueError(f"Unknown role type: {role_type}")
 
 
 # Internal callers may use the default; request paths must validate an explicit role first.
