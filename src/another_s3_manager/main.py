@@ -769,9 +769,12 @@ async def http_exception_handler(request: Request, exc: HTTPException):
 
 
 @app.exception_handler(config_module.ConfigInvalid)
-async def config_invalid_handler(request: Request, exc: config_module.ConfigInvalid):
+@app.exception_handler(access_service.ConfigurationChanged)
+async def config_invalid_handler(
+    request: Request, exc: config_module.ConfigInvalid | access_service.ConfigurationChanged
+):
     # The edited config file is never applied; requests that read it are refused until it is fixed.
-    return JSONResponse(status_code=503, content={"detail": exc.public_message()})
+    return JSONResponse(status_code=503, content={"detail": exc.public_detail()})
 
 
 class _MoveBodyGuard:
@@ -984,7 +987,7 @@ async def _mcp_kill_switch(request: Request, call_next):
 async def _config_invalid_guard(request: Request, call_next):
     try:
         return await call_next(request)
-    except config_module.ConfigInvalid as exc:
+    except (config_module.ConfigInvalid, access_service.ConfigurationChanged) as exc:
         return await config_invalid_handler(request, exc)
 
 
@@ -1002,6 +1005,26 @@ async def _anti_framing(request: Request, call_next):
             response.headers["Content-Security-Policy"] = f"{policy}; frame-ancestors 'none'"
         response.headers.setdefault("X-Frame-Options", "DENY")
     return response
+
+
+class _ConfigurationOperation:
+    """One HTTP request is one configuration operation, its guards and middlewares included.
+
+    Plain ASGI: every task the middlewares above start for the request inherits the operation.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        with config_module.operation():
+            await self.app(scope, receive, send)
+
+
+# After every @app.middleware, so it is outside them all; only BasePathMiddleware is further out.
+app.add_middleware(_ConfigurationOperation)
 
 
 def _check_metrics_auth(request: Request) -> None:
@@ -1063,20 +1086,22 @@ def _migrate_legacy_default_role() -> None:
     is silently ignored on read (the field may still appear in config.json on
     disk — that's fine, harmless legacy data).
     """
-    config = load_config()
-    legacy_default = config.get("default_role")
-    if not legacy_default:
-        return
-
     from another_s3_manager import users  # avoid circular imports
 
     updated_count = 0
-    all_users = users.load_users().get("users", [])
-    for user in all_users:
-        if user.get("default_role") is None and legacy_default in user.get("allowed_roles", []):
-            users.update_user(user["username"], default_role=legacy_default)
-            updated_count += 1
 
+    def migrate():
+        nonlocal updated_count
+        config = load_config()
+        legacy_default = config.get("default_role")
+        if legacy_default:
+            for user in users.load_users().get("users", []):
+                if user.get("default_role") is None and legacy_default in user.get("allowed_roles", []):
+                    users.update_user(user["username"], default_role=legacy_default, config=config)
+                    updated_count += 1
+        return legacy_default
+
+    legacy_default = access_service.retry_on_configuration_change(migrate)
     if updated_count > 0:
         logger.info(
             "Migrated legacy config.default_role='%s' to %d user records",
@@ -1085,14 +1110,16 @@ def _migrate_legacy_default_role() -> None:
         )
 
 
-def _enforce_password_policy(password: str) -> None:
+def _enforce_password_policy(password: str, config: dict | None = None) -> None:
     """Reject the request if the password fails the configured policy.
 
     Raises HTTPException(422) with a structured detail so the frontend can
     render per-requirement checkmarks. Loads the policy from the cached
-    config (no file IO unless the cache is cold).
+    config (no file IO unless the cache is cold), or from the `config` the password is
+    written under.
     """
-    config = config_module.load_config(force_reload=False)
+    if config is None:
+        config = config_module.load_config(force_reload=False)
     failures = validate_password(password, config)
     if failures:
         raise HTTPException(
@@ -1397,7 +1424,7 @@ async def delete_sso_link(
 ):
     """Cancel a pending link, remove a retained link, or unlink an SSO account back to local."""
     body = await _sso_link_body(request)
-    password_hash = None
+    password = password_hash = None
     if "password" in body:
         password = body["password"]
         if not isinstance(password, str) or not password.strip():
@@ -1408,17 +1435,27 @@ async def delete_sso_link(
         _enforce_password_policy(password)
         password_hash = hash_password(password)
     result = _sso_link_call(
-        access_service.unlink_sso, current_user, user_id, confirm=body.get("confirm"), password_hash=password_hash
+        access_service.unlink_sso,
+        current_user,
+        user_id,
+        confirm=body.get("confirm"),
+        password_hash=password_hash,
+        password=password,
     )
     return JSONResponse(result, headers=_NO_STORE)
 
 
-def _validate_role_grants(roles: list[str]) -> None:
-    """Validate requested grants while the caller holds role_grants_lock."""
+def _validate_role_grants(roles: list[str]) -> dict:
+    """Validate requested grants while the caller holds role_grants_lock.
+
+    Returns the configuration they were validated against, for the write to confirm.
+    """
+    config = load_config(force_reload=True)
     try:
-        access_service.validate_role_grants(roles, load_config(force_reload=True))
+        access_service.validate_role_grants(roles, config)
     except access_service.AccessDenied as error:
         raise _account_error(error) from None
+    return config
 
 
 @app.post("/api/admin/users")
@@ -1440,6 +1477,7 @@ async def create_user(
     if get_user_by_username(username):
         raise HTTPException(status_code=400, detail="User already exists")
     _enforce_password_policy(password)
+    submitted_password = password
 
     # Hash password
     password_bytes = password.encode("utf-8")
@@ -1452,22 +1490,26 @@ async def create_user(
     # Parse allowed roles
     roles_list = [r.strip() for r in allowed_roles.split(",") if r.strip()] if allowed_roles else []
 
-    with users_module.role_grants_lock:
-        _validate_role_grants(roles_list)
-        try:
-            users_module.create_user(
-                username,
-                hashed_password,
-                is_admin=is_admin,
-                allowed_roles=roles_list,
-                must_change_password=must_change_password,
-                password_set_via=PASSWORD_SET_VIA_UI,
-            )
-        except access_service.InvalidUsername as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail="User already exists") from exc
+    def create() -> None:
+        with users_module.role_grants_lock:
+            config = _validate_role_grants(roles_list)
+            _enforce_password_policy(submitted_password, config)
+            try:
+                users_module.create_user(
+                    username,
+                    hashed_password,
+                    is_admin=is_admin,
+                    allowed_roles=roles_list,
+                    must_change_password=must_change_password,
+                    password_set_via=PASSWORD_SET_VIA_UI,
+                    config=config,
+                )
+            except access_service.InvalidUsername as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="User already exists") from exc
 
+    access_service.retry_on_configuration_change(create)
     return {"message": "User created successfully", "username": username}
 
 
@@ -1512,7 +1554,9 @@ async def update_user_password(
     # Hash password using auth module
     hashed_password = hash_password(payload.password)
 
-    try:
+    def reset() -> None:
+        config = config_module.load_config()
+        _enforce_password_policy(payload.password, config)
         access_service.update_account(
             current_user,
             username,
@@ -1521,7 +1565,11 @@ async def update_user_password(
                 "must_change_password": payload.must_change_password,
                 "password_set_via": PASSWORD_SET_VIA_UI,
             },
+            config=config,
         )
+
+    try:
+        access_service.retry_on_configuration_change(reset)
     except access_service.AccessDenied as error:
         raise _account_error(error) from None
 
@@ -1604,16 +1652,6 @@ class UpdateDefaultRoleResponse(BaseModel):
     default_role: Optional[str]
 
 
-def _effective_allowed_roles(current_user: Dict[str, Any]) -> list[str]:
-    """Same admin-vs-user role resolution used by GET /api/me.
-
-    Admins see every configured role; regular users see only their assigned
-    `allowed_roles`. Extracted so the PUT endpoint validates against the same
-    set the GET endpoint reports.
-    """
-    return access_service.allowed_roles(current_user, load_config())
-
-
 @app.put("/api/me/default-role", response_model=UpdateDefaultRoleResponse)
 async def update_my_default_role(
     payload: UpdateDefaultRolePayload,
@@ -1633,15 +1671,19 @@ async def update_my_default_role(
         validate_default_role_choice,
     )
 
-    try:
-        validate_default_role_choice(payload.role, _effective_allowed_roles(current_user))
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+    def choose() -> None:
+        config = load_config()
+        try:
+            # The same admin-vs-user resolution GET /api/me reports.
+            validate_default_role_choice(payload.role, access_service.allowed_roles(current_user, config))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        try:
+            users_update_user_role(current_user["username"], default_role=payload.role, config=config)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
 
-    try:
-        users_update_user_role(current_user["username"], default_role=payload.role)
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
+    access_service.retry_on_configuration_change(choose)
     return UpdateDefaultRoleResponse(default_role=payload.role)
 
 
@@ -1892,14 +1934,19 @@ async def update_user(
         if value not in ("true", "false"):
             raise HTTPException(status_code=422, detail="is_disabled must be true or false")
         update_kwargs["is_disabled"] = value == "true"
-    if update_kwargs:
+
+    def update() -> None:
         with users_module.role_grants_lock:
+            config = None
             if "allowed_roles" in update_kwargs:
-                _validate_role_grants(update_kwargs["allowed_roles"])
+                config = _validate_role_grants(update_kwargs["allowed_roles"])
             try:
-                access_service.update_account(current_user, username, update_kwargs)
+                access_service.update_account(current_user, username, update_kwargs, config=config)
             except access_service.AccessDenied as error:
                 raise _account_error(error) from None
+
+    if update_kwargs:
+        access_service.retry_on_configuration_change(update)
 
     return {"message": f"User {username} updated successfully"}
 

@@ -220,7 +220,8 @@ class AppConfig(Base):
     """Configuration storage (revision c200a001): a control row id=0 and, later, one document row id=1.
 
     The control row says how the schema got here (`control_record.py` owns its format).
-    Nothing writes a document yet: config.json is the only configuration authority.
+    `configuration/service.py` is the one writer of the document and of both generations. Nothing
+    stores a document at runtime yet: config.json is the only configuration authority.
     """
 
     __tablename__ = "app_config"

@@ -2,7 +2,7 @@
 purge (6.5), refresh rotation (6.3), revocation and the per-use projection.
 
 Every read and write of `oauth_grants` lives here. Config is read by the caller before the
-writer transaction (config lock before database writer lock).
+writer transaction (config lock before database writer lock), and confirmed inside it.
 """
 
 import logging
@@ -218,6 +218,7 @@ class NewGrant:
 def insert(new: NewGrant, settings: OAuthSettings, config: dict, now: datetime) -> int:
     """Re-check the account in the writer transaction, enforce the limit, purge, insert. Returns the id."""
     with users.write_scope() as session:
+        users.confirm_configuration(session, config)
         user = _user_snapshot(session, new.facts.user_id)
         reason = check(new.facts, user, settings, config, now)
         if reason is None:
@@ -249,9 +250,14 @@ def insert(new: NewGrant, settings: OAuthSettings, config: dict, now: datetime) 
         return row.id
 
 
-def revoke(grant_id: int, reason: str, now: datetime) -> bool:
-    """Revoke one grant; True when this call revoked it."""
+def revoke(grant_id: int, reason: str, now: datetime, *, config: dict | None = None) -> bool:
+    """Revoke one grant; True when this call revoked it.
+
+    With `config` the reason was decided on that configuration, which must still be current:
+    a policy the operator has just relaxed must not end a grant for good.
+    """
     with users.write_scope() as session:
+        users.confirm_configuration(session, config)
         row = session.get(OAuthGrant, grant_id)
         if row is None or row.revoked_at is not None:
             return False
@@ -296,7 +302,7 @@ def use(grant_id: int, issued_at_us: int, settings: OAuthSettings, config: dict,
     refusal = check(grant, user, settings, config, now)
     if refusal is not None:
         if refusal not in KEEP_ON_REFUSAL:
-            revoke(grant_id, refusal, now)
+            revoke(grant_id, refusal, now, config=config)
         raise GrantRefused(refusal)
     mark_successor = (
         seen_rotated_at is not None and not successor_used and issued_at_us >= to_microseconds(seen_rotated_at)
@@ -342,6 +348,7 @@ def _use_locked(grant_id: int, issued_at_us: int, settings: OAuthSettings, confi
     """The serialized path for an account row that still needs its generation materialized."""
     refusal = None
     with users.write_scope() as session:
+        users.confirm_configuration(session, config)
         row = session.get(OAuthGrant, grant_id)
         if row is None:
             refusal = "unknown_grant"
@@ -399,6 +406,7 @@ def rotate(
         raise GrantRefused("unknown_refresh_token")
     refusal = None
     with users.write_scope() as session:
+        users.confirm_configuration(session, config)
         row = session.execute(select(OAuthGrant).where(OAuthGrant.refresh_hash == presented_hash)).scalar_one_or_none()
         if row is None:
             previous = session.execute(

@@ -165,10 +165,10 @@ def _file_too_large(error: _storage.ReadTooLarge) -> McpError:
 
 
 def _unexpected_tool_error(tool: str, error: Exception) -> McpError:
-    """Translate a tool's catch-all once: an invalid config is CONFIG_INVALID, anything else INTERNAL_ERROR."""
-    if isinstance(error, _config_module.ConfigInvalid):
-        logger.warning("mcp.%s.config_invalid", tool)
-        return McpError("CONFIG_INVALID", error.public_message())
+    """Translate a tool's catch-all once: an unusable config is its own code, anything else INTERNAL_ERROR."""
+    if isinstance(error, (_config_module.ConfigInvalid, access_service.ConfigurationChanged)):
+        logger.warning("mcp.%s.%s", tool, error.code.lower())
+        return McpError(error.code, error.public_message())
     logger.exception("mcp.%s.error", tool)
     return McpError("INTERNAL_ERROR", "Internal server error")
 
@@ -577,8 +577,14 @@ _S3_LOG_EVENTS = {
 
 @contextmanager
 def _tool_call(tool: str) -> Iterator[McpToolOutcome]:
-    """Observe the entire call, including authentication and translation of failures."""
-    with observe_mcp_tool(tool, calls=mcp_tool_calls_total, duration=mcp_tool_duration_seconds) as outcome:
+    """Observe the entire call, including authentication and translation of failures.
+
+    One call is one configuration operation: every check in it sees the same configuration.
+    """
+    with (
+        _config_module.operation(),
+        observe_mcp_tool(tool, calls=mcp_tool_calls_total, duration=mcp_tool_duration_seconds) as outcome,
+    ):
         try:
             yield outcome
         except McpError as error:

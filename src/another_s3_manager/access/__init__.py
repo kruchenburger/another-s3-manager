@@ -5,6 +5,7 @@ from another_s3_manager.access.errors import (
     CURRENT_ACCOUNT_DENIALS,
     AccessDenied,
     AuthenticationError,
+    ConfigurationChanged,
     InvalidUsername,
     OAuthError,
     TokenError,
@@ -82,6 +83,7 @@ from another_s3_manager.access.service import (
     recovery_password_policy,
     recovery_target_identity,
     require_bucket,
+    require_current_admin,
     require_destructive,
     require_not_deletion_disabled,
     require_password_current,
@@ -103,6 +105,7 @@ from another_s3_manager.access.service import (
     update_account,
     update_account_token,
     validate_role_grants,
+    write_recovery_password,
 )
 from another_s3_manager.access.sessions import (
     create_access_token,
@@ -121,6 +124,7 @@ from another_s3_manager.access.users import (
     prune_role_grants,
     prune_role_grants_in_transaction,
     reset_admin_password,
+    retry_on_configuration_change,
     role_grants_lock,
     startup_roles,
     stored_name_problem,
@@ -251,4 +255,10 @@ __all__ += [
     "mcp_resource_metadata_url",
     "mcp_oauth_root_paths",
     "mcp_access_summary",
+]
+__all__ += [
+    "ConfigurationChanged",
+    "require_current_admin",
+    "retry_on_configuration_change",
+    "write_recovery_password",
 ]

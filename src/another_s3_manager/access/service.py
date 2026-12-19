@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 from sqlalchemy.exc import IntegrityError
 
 from another_s3_manager.access import passwords, policies, sessions, tokens, users
-from another_s3_manager.access.errors import AccessDenied, AuthenticationError, TokenError
+from another_s3_manager.access.errors import AccessDenied, AuthenticationError, ConfigurationChanged, TokenError
 from another_s3_manager.access.principal import BearerAuthentication, Principal, account_identity
 from another_s3_manager.constants import BAN_DURATION_MINUTES, MAX_LOGIN_ATTEMPTS
 from another_s3_manager.models import ApiToken
@@ -339,22 +339,26 @@ def create_account_token(
     """Issue a PAT; `owner_username` pins admin issuance to the account the admin picked."""
     from another_s3_manager.config import load_config
 
-    # Read before the writer transaction: config lock before database writer lock.
-    policy = policies.personal_tokens_policy(load_config())
-    if target_user_id is None:
-        guard = _token_actor_guard(actor, personal_tokens=policy)
-        owner_id = None
-    else:
-        _require_token_admin(actor)
-        # Check before INSERT so a missing owner is distinct from a name conflict.
-        if users.username_for_id(target_user_id) is None:
-            raise TokenError("user_not_found", f"User with id {target_user_id} not found")
-        guard = _token_actor_guard(
-            actor, admin=True, owner_id=target_user_id, owner_username=owner_username, personal_tokens=policy
-        )
-        owner_id = target_user_id
+    owner_id = target_user_id
+
+    def issue():
+        # Read before the writer transaction: config lock before database writer lock.
+        config = load_config()
+        policy = policies.personal_tokens_policy(config)
+        if owner_id is None:
+            guard = _token_actor_guard(actor, personal_tokens=policy)
+        else:
+            _require_token_admin(actor)
+            # Check before INSERT so a missing owner is distinct from a name conflict.
+            if users.username_for_id(owner_id) is None:
+                raise TokenError("user_not_found", f"User with id {owner_id} not found")
+            guard = _token_actor_guard(
+                actor, admin=True, owner_id=owner_id, owner_username=owner_username, personal_tokens=policy
+            )
+        return tokens.create_token(owner_id, name, is_read_only, max_read_bytes, guard=guard, config=config)
+
     try:
-        return tokens.create_token(owner_id, name, is_read_only, max_read_bytes, guard=guard)
+        return users.retry_on_configuration_change(issue)
     except IntegrityError:
         if owner_id is not None and users.username_for_id(owner_id) is None:
             # The owner vanished: a foreign-key failure, not a duplicate name.
@@ -459,13 +463,17 @@ def _password_snapshot(user):
     return (*account_identity(user), user["session_epoch"], user["password_hash"])
 
 
-def _confirm_password_snapshot(snapshot, *, new_hash=None):
-    """A proof of one hash never acquires a later generation or epoch."""
+def _confirm_password_snapshot(snapshot, *, new_hash=None, config=None):
+    """A proof of one hash never acquires a later generation or epoch.
+
+    `config` is the configuration whose policy accepted the new password.
+    """
     from sqlalchemy import select
 
     from another_s3_manager.models import User
 
     with users.write_scope() as session:
+        users.confirm_configuration(session, config)
         row = session.execute(select(User).where(User.id == snapshot["id"])).scalar_one_or_none()
         if row is None:
             raise AuthenticationError("ACCOUNT_REPLACED", "Invalid authentication credentials")
@@ -480,6 +488,7 @@ def _confirm_password_snapshot(snapshot, *, new_hash=None):
 
 
 def change_own_password(actor, current_password, new_password, *, policy=None):
+    """Replace the actor's own password under `policy`, a loaded configuration (None: no requirements)."""
     principal = principal_for(actor["id"], expected_identity=account_identity(actor))
     snapshot = principal.user
     if snapshot["auth_source"] != "local":
@@ -489,7 +498,18 @@ def change_own_password(actor, current_password, new_password, *, policy=None):
     if current_password == new_password:
         raise AccessDenied("same_password", "New password must differ from the current one")
     passwords.require_password_policy(new_password, policy or {})
-    _confirm_password_snapshot(snapshot, new_hash=passwords.hash_password(new_password))
+    new_hash = passwords.hash_password(new_password)
+    try:
+        _confirm_password_snapshot(snapshot, new_hash=new_hash, config=policy)
+    except ConfigurationChanged:
+        from another_s3_manager.config import load_config
+
+        def attempt():
+            current = load_config()
+            passwords.require_password_policy(new_password, current)
+            _confirm_password_snapshot(snapshot, new_hash=new_hash, config=current)
+
+        users.retry_on_configuration_change(attempt)
 
 
 def _current_actor(session, actor):
@@ -515,12 +535,22 @@ def _admin_actor(session, actor):
     return acting
 
 
-def _lifecycle(actor, username, changes, *, deleting=False):
+def require_current_admin(session, actor):
+    """The web actor of a write that another context commits, rechecked in its transaction.
+
+    The same rules as every account change: the account still exists unchanged, its session was
+    not ended, it is enabled, an administrator, and owes no password change.
+    """
+    require_password_current(users._user_to_dict(_admin_actor(session, actor)))
+
+
+def _lifecycle(actor, username, changes, *, deleting=False, config=None):
     from sqlalchemy import select
 
     from another_s3_manager.models import User
 
     with users.write_scope() as session:
+        users.confirm_configuration(session, config)
         acting = _admin_actor(session, actor)
         row = session.execute(select(User).where(User.username == username)).scalar_one_or_none()
         if row is None:
@@ -549,8 +579,10 @@ def _lifecycle(actor, username, changes, *, deleting=False):
         return users.update_user(username, _session=session, **changes)
 
 
-def update_account(actor, username, changes):
-    return _lifecycle(actor, username, changes)
+def update_account(actor, username, changes, *, config=None):
+    """Change an account. `config` is the configuration the grants or the password were checked
+    against; ConfigurationChanged means it has to be checked again."""
+    return _lifecycle(actor, username, changes, config=config)
 
 
 def delete_account(actor, username):
@@ -677,7 +709,7 @@ async def complete_oidc_login(query, transaction_cookies):
 
     try:
         return await asyncio.to_thread(_complete_oidc_login, dict(query), dict(transaction_cookies))
-    except ConfigInvalid:
+    except (ConfigInvalid, ConfigurationChanged):
         # Reaches the web handler, which answers 503 with the reason.
         raise
     except Exception:
@@ -744,14 +776,22 @@ def _complete_oidc_login(query, cookies):
     sub_hash = hashlib.sha256(claims["sub"].encode()).hexdigest()
     expected = login_snapshot(claims["iss"], claims["sub"])
     seed_hash = passwords.hash_password(os.environ.get("ADMIN_PASSWORD", "change_me_pls")) if expected is None else None
-    with security_snapshot() as config:
-        current = oidc_settings(config)
-        if current.issuer != settings.issuer or current.client_id != settings.client_id:
-            return refusal("expired", "oidc_state")
-        try:
-            token, error, mapped = commit_login(claims, config, current, expected, seed_hash)
-        except AuthenticationError:
-            return refusal("username_conflict", "oidc_conflict")
+
+    def commit():
+        # Only this part repeats when the configuration moves: the code is already exchanged.
+        with security_snapshot() as config:
+            current = oidc_settings(config)
+            if current.issuer != settings.issuer or current.client_id != settings.client_id:
+                return None
+            return current, commit_login(claims, config, current, expected, seed_hash)
+
+    try:
+        committed = users.retry_on_configuration_change(commit)
+    except AuthenticationError:
+        return refusal("username_conflict", "oidc_conflict")
+    if committed is None:
+        return refusal("expired", "oidc_state")
+    current, (token, error, mapped) = committed
     matched_rules = mapped.matched_rules
     if error:
         return refusal(error, "disabled" if error == "disabled" else "oidc_no_access")
@@ -775,6 +815,12 @@ def recovery_target_identity(username):
 
 def recovery_password_policy() -> tuple[dict, bool]:
     """Return only the console password requirements and whether recovery used the fallback."""
+    policy, config = _recovery_policy()
+    return policy, config is None
+
+
+def _recovery_policy() -> tuple[dict, dict | None]:
+    """The password requirements and the configuration they are from, None for the fallback."""
     from another_s3_manager.config import ConfigInvalid, load_config
 
     fallback = {
@@ -787,15 +833,31 @@ def recovery_password_policy() -> tuple[dict, bool]:
     try:
         config = load_config(force_reload=True)
     except (ConfigInvalid, ValueError, OSError):
-        return fallback, True
-    return {key: config[key] for key in fallback if key in config}, False
+        return fallback, None
+    return {key: config[key] for key in fallback if key in config}, config
 
 
 def require_recovery_password(password: str) -> bool:
     """Raise on refusal, otherwise return whether the fallback policy was used."""
-    policy, fallback = recovery_password_policy()
-    passwords.require_password_policy(password, policy, report_failures=not fallback)
-    return fallback
+    return _require_recovery_password(password) is None
+
+
+def _require_recovery_password(password: str) -> dict | None:
+    policy, config = _recovery_policy()
+    passwords.require_password_policy(password, policy, report_failures=config is not None)
+    return config
+
+
+def write_recovery_password(password: str, write: Callable[[dict | None], Any]) -> Any:
+    """Check the console policy, then call `write(config)`; both again if the configuration moved.
+
+    `write` hands `config` to the repository that commits. It is None under the fallback policy:
+    an unreadable configuration never blocks a recovery, so there is nothing to confirm.
+    """
+    from another_s3_manager.config import operation
+
+    with operation():
+        return users.retry_on_configuration_change(lambda: write(_require_recovery_password(password)))
 
 
 def recover_local_account(username, *, password=None, enable=False, expected_identity=None):
@@ -807,20 +869,26 @@ def recover_local_account(username, *, password=None, enable=False, expected_ide
     if snapshot is None:
         raise AccessDenied("account_not_found", "User not found")
     expected_identity = expected_identity or account_identity(snapshot)
-    new_hash = None
-    if not enable:
+
+    def write(config, new_hash=None):
+        with users.write_scope() as session:
+            users.confirm_configuration(session, config)
+            row = session.scalar(select(User).where(User.username == username))
+            if row is None or account_identity(users._user_to_dict(row)) != expected_identity:
+                raise AuthenticationError("ACCOUNT_REPLACED", "Account changed")
+            if enable:
+                row.is_disabled = False
+            else:
+                users.become_local(row, new_hash, "cli", must_change_password=False)
+
+    if enable:
+        write(None)
+    else:
         if not isinstance(password, str) or not password.strip() or password == "!":
             raise AccessDenied("password_policy", "Password does not meet policy")
         require_recovery_password(password)
         new_hash = passwords.hash_password(password)
-    with users.write_scope() as session:
-        row = session.scalar(select(User).where(User.username == username))
-        if row is None or account_identity(users._user_to_dict(row)) != expected_identity:
-            raise AuthenticationError("ACCOUNT_REPLACED", "Account changed")
-        if enable:
-            row.is_disabled = False
-        else:
-            users.become_local(row, new_hash, "cli", must_change_password=False)
+        write_recovery_password(password, lambda config: write(config, new_hash))
     logger.warning("Console recovery action=%s target=%s outcome=success", "enable" if enable else "local", username)
 
 
@@ -836,16 +904,27 @@ def _link_denied(code, message):
 
 
 def _link_context():
-    """Lock order role_grants_lock -> config lock -> database writer lock; `now` after the lock."""
-    from contextlib import contextmanager
+    """Lock order role_grants_lock -> config lock -> database writer lock; `now` after the lock.
+
+    Enters again while the configuration moves; the body then runs once, on a confirmed one.
+    """
+    from contextlib import ExitStack, contextmanager
 
     from another_s3_manager.config import security_snapshot
 
     from .oidc.settings import oidc_settings
 
+    def enter():
+        with ExitStack() as stack:
+            config = stack.enter_context(security_snapshot())
+            session = stack.enter_context(users.write_scope())
+            users.confirm_configuration(session, config)
+            return config, session, stack.pop_all()
+
     @contextmanager
     def scope():
-        with security_snapshot() as config, users.write_scope() as session:
+        config, session, stack = users.retry_on_configuration_change(enter)
+        with stack:
             yield config, oidc_settings(config), session, datetime.now(UTC)
 
     return scope()
@@ -1126,8 +1205,12 @@ def link_sso_pending(actor, user_id, *, email, days, confirm=None) -> dict:
         return {"user": _account_projection(session, row, settings.issuer, now), "removed": None, "revoked_tokens": 0}
 
 
-def unlink_sso(actor, user_id, *, confirm, password_hash=None) -> dict:
-    """L3: cancel a pending link, remove a retained one, or unlink an SSO account back to local."""
+def unlink_sso(actor, user_id, *, confirm, password_hash=None, password=None) -> dict:
+    """L3: cancel a pending link, remove a retained one, or unlink an SSO account back to local.
+
+    `password` is the plaintext of `password_hash`: hashing stays outside the locks, the policy
+    is checked against the configuration this unlink commits under.
+    """
     from .oidc import links
 
     with _link_context() as (config, settings, session, now):
@@ -1153,6 +1236,8 @@ def unlink_sso(actor, user_id, *, confirm, password_hash=None) -> dict:
         revoked = 0
         if action == "unlink" and not password_hash:
             raise _link_denied("PASSWORD_REQUIRED", "A temporary password is required.")
+        if action == "unlink" and password is not None:
+            passwords.require_password_policy(password, config)
         links.delete_identity(session, identity)
         if action == "unlink":
             users.become_local(row, password_hash, "ui", must_change_password=True)

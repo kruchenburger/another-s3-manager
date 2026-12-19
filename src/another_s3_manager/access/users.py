@@ -9,7 +9,7 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from contextlib import contextmanager, nullcontext
 from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence
 
@@ -17,7 +17,7 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from another_s3_manager import database
-from another_s3_manager.access.errors import AccessDenied, InvalidUsername
+from another_s3_manager.access.errors import AccessDenied, ConfigurationChanged, InvalidUsername
 from another_s3_manager.access.policies import effective_allowed_roles as effective_allowed_roles
 from another_s3_manager.constants import (
     DEFAULT_ADMIN_PASSWORD,
@@ -42,6 +42,36 @@ def write_scope():
     with role_grants_lock, session_scope() as session:
         begin_write(session)
         yield session
+
+
+def confirm_configuration(session: Session, config: Mapping | None) -> None:
+    """First step of every write decided on `config`: raise ConfigurationChanged if it is outdated.
+
+    Runs inside the writer transaction, through the check the loaded configuration carries
+    (`config.load_config()`), so Access never reads the configuration here nor takes its lock
+    under the database writer. None and a plain dictionary carry no check: nothing to confirm.
+    """
+    recheck = getattr(config, "recheck", None)
+    if recheck is not None:
+        recheck(session)
+
+
+_CONFIGURATION_ATTEMPTS = 3
+
+
+def retry_on_configuration_change[T](attempt: Callable[[], T]) -> T:
+    """Run `attempt` again, from its own `load_config()` on, when the configuration moved under it.
+
+    Keep external calls and password hashing outside `attempt`. The last ConfigurationChanged
+    leaves: a configuration that changes three times in a row is not decided on by waiting.
+    """
+    for remaining in reversed(range(_CONFIGURATION_ATTEMPTS)):
+        try:
+            return attempt()
+        except ConfigurationChanged:
+            if not remaining:
+                raise
+    raise AssertionError("unreachable")
 
 
 def materialize_generation(session, user):
@@ -415,7 +445,7 @@ def admin_password_set_via() -> str | None:
         return session.execute(select(User.password_set_via).where(User.username == "admin")).scalar_one_or_none()
 
 
-def reset_admin_password(new_password_hash: str) -> str:
+def reset_admin_password(new_password_hash: str, *, config: Mapping | None = None) -> str:
     """Break-glass reset of the 'admin' user — used by the reset_admin_password CLI.
 
     Updates the stored hash in place, or creates the user (is_admin=True, no roles) if it was
@@ -431,9 +461,12 @@ def reset_admin_password(new_password_hash: str) -> str:
     Deliberately does not log: the CLI runs in its own process (docker compose exec), so its
     printed output — not container logs — is the audit surface the operator sees.
 
+    `config` is the configuration whose password policy accepted the password.
+
     Returns "updated" or "created".
     """
     with write_scope() as session:
+        confirm_configuration(session, config)
         admin = session.execute(select(User).where(User.username == "admin")).scalar_one_or_none()
         if admin is None:
             _refuse_before_legacy_adoption(session)
@@ -742,6 +775,7 @@ def create_user(
     allowed_roles: Optional[List[str]] = None,
     must_change_password: bool = True,
     password_set_via: str = PASSWORD_SET_VIA_UI,
+    config: Mapping | None = None,
 ) -> Dict[str, Any]:
     """Create a single user. Does NOT seed default admin (that's load_users's job).
 
@@ -754,9 +788,12 @@ def create_user(
     the password, user must change it on first login). Admin can opt out via
     the UserDrawer checkbox or by passing False explicitly. The seed admin
     bootstrap path (_seed_default_admin_if_empty) bypasses this with False.
+
+    `config` is the configuration the grants and the password were checked against.
     """
     validate_new_username(username)
     with write_scope() as session:
+        confirm_configuration(session, config)
         existing = session.execute(select(User).where(User.username == username)).scalar_one_or_none()
         if existing:
             raise ValueError(f"User {username} already exists")
@@ -788,8 +825,12 @@ def update_user(username: str, **kwargs: Any) -> Dict[str, Any]:
       - implicit reset: if `allowed_roles` changes such that the current
         default is no longer in the new set, reset to the first of the new
         set (or NULL if the new set is empty)
+
+    `config` is the configuration the changes were checked against, if any.
     """
+    config = kwargs.pop("config", None)
     with nullcontext(kwargs.pop("_session")) if "_session" in kwargs else write_scope() as session:
+        confirm_configuration(session, config)
         user = session.execute(select(User).where(User.username == username)).scalar_one_or_none()
         if not user:
             raise ValueError(f"User {username} not found")

@@ -193,6 +193,8 @@ def main(argv: list[str] | None = None) -> int:
             )
         except access.AccessDenied as error:
             _fail(error.message)
+        except access.ConfigurationChanged as error:
+            _fail(error.public_message())
         except SQLAlchemyError:
             _fail("database recovery failed")
         print(f"Recovery completed for user '{target}'.")
@@ -208,10 +210,14 @@ def main(argv: list[str] | None = None) -> int:
     from another_s3_manager import access
     from another_s3_manager.access import hash_password, reset_admin_password
 
+    new_hash = hash_password(password)
     try:
-        outcome = reset_admin_password(hash_password(password))
+        # The policy again: the prompt above may have waited for minutes.
+        outcome = access.write_recovery_password(password, lambda config: reset_admin_password(new_hash, config=config))
     except access.AccessDenied as error:
         _fail(error.message)
+    except access.ConfigurationChanged as error:
+        _fail(error.public_message())
     except SQLAlchemyError as exc:
         # SQLAlchemyError is the outer net: a corrupt database file raises DatabaseError (e.g.
         # "database disk image is malformed"), a constraint violation raises IntegrityError — neither
