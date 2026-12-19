@@ -165,11 +165,12 @@ $C pull app &&
 ```
 
 On success, check `$C exec app asm db status` and sign in. The SQLite file
-stays unchanged.
+stays unchanged. Use `$C` instead of `docker compose` from now on. If the copy failed, ASM
+is stopped: `docker compose up -d` without the overlay starts it on SQLite again.
 
 If you started ASM on the server first, it may already contain an admin.
 Stop ASM, inspect the target and back it up. Only if you intend to delete
-all existing target data, repeat the copy step with
+all existing target data, repeat the copy step with ASM stopped:
 `$C run --rm app asm db copy --replace`. Check the counts and the stored
 configuration named in the prompt before confirming. Run `$C up -d` only after the copy succeeds.
 
@@ -236,8 +237,8 @@ The following refusals exit with code 1 and leave target data unchanged.
 ## Inspect or migrate the schema
 
 ```bash
-asm --version
-asm db status
+docker compose exec app asm --version
+docker compose exec app asm db status
 ```
 
 `status` reads the configured database. A missing SQLite file or empty
@@ -246,8 +247,16 @@ A known older revision reports `behind: run asm db migrate` and also exits 0. At
 
 To manage migrations separately, set `ASM_DB_MIGRATE_ON_START=false`.
 Startup then requires the current revision and all tables on every engine.
-Stop ASM and run `asm db migrate` with the same configuration. It ignores
-the startup flag. In a source checkout, prefix CLI commands with `uv run`.
+To migrate, stop ASM and run the command with the same configuration. It ignores
+the startup flag:
+
+```bash
+docker compose stop app &&
+docker compose run --rm app asm db migrate &&
+docker compose up -d
+```
+
+In a source checkout, prefix `asm` with `uv run`.
 Exit codes are 0 for success, 1 for refusal or failure and 2 for usage errors.
 
 ### Downgrade the schema
@@ -339,13 +348,24 @@ volumes:
 
 ## Backups
 
-Wait for moves to finish and stop ASM for a consistent backup. Save together:
+Wait for moves to finish and stop ASM for a consistent backup:
+
+```bash
+docker compose stop app &&
+(umask 077; docker compose run --rm --no-deps -T app tar -C /app/data -cf - . > asm-data.tar) &&
+tar -tf asm-data.tar
+```
+
+The last command lists what is in the copy of `DATA_DIR`. Start ASM again with
+`docker compose up -d`, unless your next step needs it stopped. Save together:
 
 - **`DATA_DIR`**: the SQLite database, `config.key` and `jwt_secret`.
 - **With PostgreSQL or MySQL**: a dump with `pg_dump` or `mysqldump`, **and
   `config.key`** from `DATA_DIR`. The dump alone has no usable storage credentials.
 - **Keys you pass yourself**: the content of `ASM_CONFIG_KEY_FILE` or
   `ASM_CONFIG_KEY`, `JWT_SECRET_KEY` and the `ASM_SSE_KEY_…` variables.
+- **Before an upgrade from 1.x**: also `config.json`. If `S3_FILE_MANAGER_CONFIG` names a
+  file outside `DATA_DIR`, copy that file too: it holds all roles and their credentials.
 - **In [managed mode](configuration.md#managed-file)**: your configuration file, **and
   the value of every `${NAME}` in it**: the environment file or the Kubernetes Secret
   they come from. The file holds only the names, and ASM can't use it without the values.
@@ -353,6 +373,37 @@ Wait for moves to finish and stop ASM for a consistent backup. Save together:
 For live SQLite backups use `sqlite3 .backup`. Copying a running database file alone
 can miss committed WAL changes. A backup with its key is a credential: keep it as
 safe as one. Back up objects separately at the provider.
+
+### Restore a backup
+
+**This replaces everything in `DATA_DIR`.** The old content is deleted first, so check that
+the file is complete before you start:
+
+```bash
+tar -tf asm-data.tar
+```
+
+It must finish without an error. A 2.0 backup in database mode lists `config.key`, and with
+SQLite also `another_s3_manager.db`. The image must be the version
+the backup was made with, or a newer one, which upgrades the database at its start. Also put
+back the keys and variables that were set then. Then, with SQLite:
+
+```bash
+docker compose stop app &&
+docker compose run --rm --no-deps -T app sh -c \
+  'umask 077; find /app/data -mindepth 1 -delete && tar -C /app/data -xf -' < asm-data.tar &&
+docker compose up -d
+```
+
+- **With PostgreSQL or MySQL**, run the block without its last line. Load the dump from the
+  **same** backup into an empty database with `psql` or `mysql`, then start ASM. The dump holds
+  the settings, and `config.key` from `DATA_DIR` reads their credentials: one without the
+  other gives roles with **Credentials unavailable**.
+- **In managed mode, or with a 1.x backup**, also put the configuration file back if it was
+  outside `DATA_DIR`. A 1.x backup and managed mode have no `config.key`.
+
+A restore also brings back old passwords, tokens and grants. Check them before you let users
+in.
 
 ## Going back
 
@@ -374,7 +425,7 @@ docker compose run --rm --no-deps app asm db downgrade \
   --to c180a001 --config-file /app/data/config.json
 ```
 
-On Kubernetes:
+On Kubernetes, after [checking the current context and namespace](configuration.md#kubernetes):
 
 ```bash
 kubectl exec -it deploy/asm -- asm config prepare-rollback \
@@ -383,9 +434,14 @@ kubectl exec -it deploy/asm -- asm db downgrade \
   --to c180a001 --config-file /app/data/config.json
 ```
 
-It worked if you see `Schema downgraded from c200a001 to c180a001.`
-Otherwise don't start 1.8.x: see the messages below. If you stay on 2.0, delete the
-file you wrote, because it holds all credentials in plain text.
+It worked if you see `Schema downgraded from c200a001 to c180a001.` From then on **the file
+is the only copy of your current settings**, because the downgrade removes them from the
+database. Keep it, also if you change your mind: 2.0 imports it again when
+`S3_FILE_MANAGER_CONFIG` names it.
+
+Otherwise don't start 1.8.x: see the messages below. Delete the file only if the downgrade
+was refused or never ran and you stay on 2.0. It holds all credentials in plain text. Keep
+it if the message says `Configuration downgrade is incomplete.`
 
 Before you start 1.8.x:
 
@@ -402,14 +458,14 @@ Before you start 1.8.x:
    apply the Deployment. Then open a bucket of every role.
 
 Accounts, tokens and connected MCP apps stay. 1.8 needs the credentials in the file in
-plain text. The settings are no longer in the database, so don't
-delete the file. Upgrading again imports it like the first time.
+plain text. Upgrading again imports it like the first time.
 
 - `The output file already exists.` In [managed mode](configuration.md#managed-file),
   or when an old `config.json` is mounted, write another file, for example
   `/app/data/config-1.8.json`, and pass the same file to the downgrade. In managed mode 1.8 can also go on with
   your own file if it has no `schema_version` and no `${NAME}`: then keep your
-  `S3_FILE_MANAGER_CONFIG`, set the printed `DATA_DIR`, and delete the file you wrote.
+  `S3_FILE_MANAGER_CONFIG`, set the printed `DATA_DIR`, and delete the file you wrote
+  once 1.8 works.
 - `ASM 1.8 cannot represent No buckets.` For 1.8 an empty list means every bucket.
   Remove the listed roles or give them buckets, then run the command again.
 - `Rollback requires every SSE-C role to have a valid approval.`
