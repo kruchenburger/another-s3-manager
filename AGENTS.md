@@ -166,7 +166,7 @@ another-s3-manager/
 │       ├── access/          # Access context: authentication, repositories and access policies
 │       ├── storage/          # Storage context: path/prefix, upload/TTL/limit, listing-pagination rules (pure)
 │       ├── accounts/         # Accounts context: s3manager env → roles, role-setting validation (pure)
-│       ├── configuration/    # Configuration context: document rules, config.json load/save, publication
+│       ├── configuration/    # Configuration context: document formats and rules, key and protected values, config.json load/save, publication
 │       ├── main.py          # FastAPI app, API endpoints
 │       ├── auth.py           # Web auth dependencies and compatibility exports
 │       ├── config.py         # Configuration facade: cached state, env roles, setting resolvers
@@ -174,6 +174,7 @@ another-s3-manager/
 │       ├── database.py       # SQLAlchemy engine + session_scope()
 │       ├── models.py         # ORM models (User, Role, Ban)
 │       ├── s3_client.py      # S3 client, role management
+│       ├── secret_files.py   # Exclusive, durable creation of generated secret files (JWT and configuration key)
 │       ├── storage_service.py # Storage application service: the adapters' only S3 boundary
 │       ├── errors.py         # Typed S3 errors and the one boto error classifier
 │       ├── users.py          # Import-only compatibility shim for access/users.py
@@ -286,6 +287,19 @@ call it and translate its error.
   `configuration/` as the injected dependency: a name that `ConfigurationFile` or
   `UpdateEnvironment` lists takes effect there when replaced on `config`, other names do not; never import `config` from `configuration/`. `document.py`
   gets the Access rules the same way, because importing Access would reach the database.
+- `configuration/` also holds two building blocks of the 2.0.0 database configuration. Nothing
+  calls them at runtime yet: 1.x behaviour is unchanged. `document.py` owns the schema-2 formats:
+  strict JSON (`parse_json`, the one reader; errors never quote input), the interchange form
+  (`parse_interchange`, `dump_interchange`; no `schema_version` means 1.x, where an empty
+  `allowed_buckets` becomes `null`), the stored form (`parse_stored`, `dump_stored`), what only the
+  operator may change (`enforce_web_authority`) and why one stored role can't be used.
+  `protection.py` owns the key source (`ASM_CONFIG_KEY_FILE`, `ASM_CONFIG_KEY`, then
+  `DATA_DIR/config.key`; a set source is never skipped), the encrypted role secrets, the key check,
+  the SSE-C approval and endpoint-exception tags, `rekey` and `recover`. Rules: an envelope is
+  kept byte for byte unless its secret is replaced; one bad role never affects another;
+  only `approve_sse_role` turns an unapproved role into an approved one; no key, secret or envelope
+  reaches a repr, log or error. The stored formats are pinned by literal vectors in
+  `tests/configuration/test_configuration_protection.py`: never regenerate them.
 - Boundaries are enforced by import-linter (`[tool.importlinter]` in `pyproject.toml`,
   `uv run lint-imports`, also in CI): adapters (`main`, `mcp_server`,
   `reset_admin_password`, `cli`) do not import each other, `access` imports no adapter, no
@@ -299,9 +313,10 @@ call it and translate its error.
   Other contracts include `adapters-independent`, `access-no-adapters`,
   `access-api-only`, `storage-no-adapters`, `adapters-use-storage-service`, `storage-package-pure`,
   `storage-api-only`, `accounts-package-pure`, `accounts-api-only`, `configuration-api-only`,
-  `configuration-no-adapters`, `configuration-no-s3-client` (client-cache clearing is injected)
-  and `configuration-document-pure` (no ORM, file access, Access or framework, directly or
-  through another module).
+  `configuration-no-adapters`, `configuration-no-s3-client` (client-cache clearing is injected),
+  `configuration-document-pure` (no ORM, file access, Access or framework, directly or
+  through another module) and `configuration-protection-isolated` (no adapter, ORM, S3 client,
+  stateful module or framework; it may create the key file through `secret_files`).
 - Config update has one entry point, `config.prepare_config_update(new, old)`: it validates a
   POST against one snapshot and raises `ConfigUpdateError(status, message)`; `apply_config_update`
   (`configuration.publish_update`) runs it under `access.role_grants_lock` with grant pruning, save and client-cache clearing.
@@ -338,7 +353,7 @@ call it and translate its error.
   thin adapter test (`tests/test_web_storage_adapters.py`, `tests/test_mcp_storage_adapters.py`).
   s3manager env rules once in `tests/accounts/test_accounts_s3manager_env_*`, publication in
   `tests/test_config_env_roles.py`, adapters in `tests/test_web_env_roles_adapters.py` and
-  `tests/test_mcp_env_roles.py`; Configuration boundaries in `tests/configuration/`;
+  `tests/test_mcp_env_roles.py`; Configuration boundaries, formats and protection in `tests/configuration/`;
   `tests/conftest.py` clears every s3manager variable.
 
 ## Database
