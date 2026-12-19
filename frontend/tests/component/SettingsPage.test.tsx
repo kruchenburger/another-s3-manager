@@ -775,10 +775,17 @@ describe("SettingsPage Download config button", () => {
     vi.mocked(saveConfig).mockResolvedValue(undefined);
   });
 
-  it("renders the Download config (JSON) button", async () => {
+  it("offers a redacted download and says it is not a backup", async () => {
     renderPage();
-    const btn = await screen.findByRole("button", { name: /download config/i });
+    const btn = await screen.findByRole("button", {
+      name: "Download redacted config",
+    });
     expect(btn).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Credentials are omitted. This download is not a complete backup.",
+      ),
+    ).toBeInTheDocument();
   });
 
   it("calls exportConfig and triggers a download when clicked", async () => {
@@ -786,12 +793,20 @@ describe("SettingsPage Download config button", () => {
     const revokeObjectURL = vi.fn();
     global.URL.createObjectURL = createObjectURL;
     global.URL.revokeObjectURL = revokeObjectURL;
+    const names: string[] = [];
+    const click = vi
+      .spyOn(HTMLAnchorElement.prototype, "click")
+      .mockImplementation(function (this: HTMLAnchorElement) {
+        names.push(this.download);
+      });
 
     const blob = new Blob(['{"roles":[]}'], { type: "application/json" });
     vi.mocked(exportConfig).mockResolvedValue(blob);
 
     renderPage();
-    const btn = await screen.findByRole("button", { name: /download config/i });
+    const btn = await screen.findByRole("button", {
+      name: /download redacted config/i,
+    });
     fireEvent.click(btn);
 
     await waitFor(() => {
@@ -799,18 +814,24 @@ describe("SettingsPage Download config button", () => {
       expect(createObjectURL).toHaveBeenCalledWith(blob);
       expect(revokeObjectURL).toHaveBeenCalledWith("blob:test");
     });
+    expect(names).toEqual(["config.redacted.json"]);
+    click.mockRestore();
   });
 
   it("shows an error notification when exportConfig fails", async () => {
     vi.mocked(exportConfig).mockRejectedValue(new Error("Forbidden"));
 
     renderPage();
-    const btn = await screen.findByRole("button", { name: /download config/i });
+    const btn = await screen.findByRole("button", {
+      name: /download redacted config/i,
+    });
     fireEvent.click(btn);
 
     await waitFor(() => {
       expect(
-        screen.getByText(/failed to download config/i),
+        screen.getByText(
+          "Could not download the redacted configuration. Try again.",
+        ),
       ).toBeInTheDocument();
     });
   });

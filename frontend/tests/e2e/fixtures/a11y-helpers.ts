@@ -19,6 +19,7 @@ import { expect } from "@playwright/test";
 export async function expectNoSeriousAxeViolations(
   page: Page,
   scopeDescription: string,
+  knownGaps: string[] = [],
 ): Promise<void> {
   // Wait until network is idle so Mantine's CSS-vars-driven theme has
   // fully applied. Without this wait, axe occasionally captures a
@@ -32,6 +33,7 @@ export async function expectNoSeriousAxeViolations(
 
   const results = await new AxeBuilder({ page })
     .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "best-practice"])
+    .disableRules(knownGaps)
     .analyze();
 
   const blocking = results.violations.filter(

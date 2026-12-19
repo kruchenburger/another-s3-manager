@@ -26,6 +26,12 @@ vi.mock("@/features/auth/hooks/useMe", () => ({
   useMe: () => ({ data: { is_admin: false } }),
 }));
 
+const useConfigMock = vi.fn((): { data: unknown; isLoading: boolean } => ({
+  data: undefined,
+  isLoading: false,
+}));
+vi.mock("@/hooks/useConfig", () => ({ useConfig: () => useConfigMock() }));
+
 function renderPage() {
   return render(
     <MantineProvider>
@@ -35,6 +41,36 @@ function renderPage() {
     </MantineProvider>,
   );
 }
+
+describe("RolePage without buckets", () => {
+  const show = (config: unknown) => {
+    useBucketsMock.mockReturnValue({ data: [], isLoading: false, error: null });
+    useConfigMock.mockReturnValue({ data: config, isLoading: false });
+    renderPage();
+  };
+  const role = (allowed_buckets: string[] | null) => [
+    { name: "my-role", type: "default", allowed_buckets },
+  ];
+
+  it("says so when an administrator gave the role no buckets", () => {
+    show({ schema_version: 2, roles: role([]) });
+    expect(
+      screen.getByText(
+        "This role has no bucket access. Ask an administrator to change its bucket access.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it.each([
+    ["an account without buckets", { schema_version: 2, roles: role(null) }],
+    ["config.json, where an empty list is every bucket", { roles: role([]) }],
+  ])("keeps the general text for %s", (_case, config) => {
+    show(config);
+    expect(
+      screen.getByText(/has no buckets configured\. Contact your admin\./),
+    ).toBeInTheDocument();
+  });
+});
 
 describe("RolePage auto-open single bucket", () => {
   beforeEach(() => {

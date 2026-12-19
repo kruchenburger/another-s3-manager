@@ -16,21 +16,36 @@ import { AlertTriangle, Plus, Pencil, Trash2 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useMatch, useNavigate } from "react-router-dom";
 import {
-  useAdminConfig,
-  useSaveConfig,
-} from "@/features/admin/hooks/useAdminConfig";
+  bucketAccess,
+  isManaged,
+  isVersioned,
+  MANAGED_HINT,
+  roleProblem,
+} from "@/features/admin/configState";
+import { useConfigEditor } from "@/features/admin/hooks/useConfigEditor";
 import { toWritableConfig } from "@/features/admin/api/configShape";
 import {
+  managedRolePayload,
   roleAllowsDelete,
   stripIrrelevantFields,
 } from "@/features/admin/api/roleShape";
 import { ConfirmDeleteModal } from "@/components/Confirm/ConfirmDeleteModal";
 import { EmptyState } from "@/components/EmptyState/EmptyState";
-import { RoleDrawer } from "@/components/Admin/RoleDrawer";
-import { runWithToasts } from "@/utils/mutationToast";
-import { getErrorMessage } from "@/utils/apiError";
+import {
+  ConfigConflictDialog,
+  StaleDraftAlert,
+} from "@/components/Admin/ConfigConflict";
+import {
+  ConfigErrorState,
+  ConfigLoading,
+  ConfigNotices,
+} from "@/components/Admin/ConfigNotices";
+import {
+  RoleDrawer,
+  type RoleSubmitOptions,
+} from "@/components/Admin/RoleDrawer";
 import type { AppConfig, AppRole } from "@/types/api";
-import { roleTypeMeta } from "@/components/Admin/roleTypeMeta";
+import { isKnownRoleType, roleTypeMeta } from "@/components/Admin/roleTypeMeta";
 import classes from "@/components/rowActions.module.css";
 import { docsPage } from "@/constants/links";
 
@@ -38,14 +53,27 @@ const ENV_ROLE_HINT =
   "Set by environment variables. Change them and restart to edit this role.";
 
 /** Why a row's Edit/Delete is disabled, or null when it isn't. */
-function lockedReason(role: AppRole, readOnly: boolean): string | null {
+function lockedReason(
+  role: AppRole,
+  config: AppConfig,
+  action: "edit" | "delete",
+): string | null {
   if (role.managed_by_env) return ENV_ROLE_HINT;
-  return readOnly ? "Roles are read-only (managed via ConfigMap)" : null;
+  if (config.is_read_only) {
+    return isManaged(config)
+      ? MANAGED_HINT
+      : "Roles are read-only (managed via ConfigMap)";
+  }
+  return action === "edit" ? uneditableReason(role, config) : null;
+}
+
+/** A stored role of a type the form doesn't know can only be deleted. */
+function uneditableReason(role: AppRole, config: AppConfig): string | null {
+  const problem = roleProblem(role, config);
+  return problem && !isKnownRoleType(role.type) ? problem.hint : null;
 }
 
 export function RolesPage() {
-  const { data: config, isLoading, error } = useAdminConfig();
-  const save = useSaveConfig();
   const navigate = useNavigate();
   const [deleteTarget, setDeleteTarget] = useState<AppRole | undefined>();
 
@@ -67,6 +95,11 @@ export function RolesPage() {
     : editRoleName
       ? "edit"
       : null;
+
+  const editor = useConfigEditor(
+    drawerMode !== null || deleteTarget !== undefined,
+  );
+  const { config } = editor;
 
   // Keep the last opened mode around so the drawer keeps its layout during the
   // close-animation (Mantine Drawer animates out over ~250ms — a sudden mode
@@ -94,7 +127,13 @@ export function RolesPage() {
   // loaded config, bounce back to the list and notify. We can only do this
   // once `config` is loaded — otherwise we'd false-trigger during the load.
   // Same bounce for a role set by environment variables: it can't be edited here.
-  const editIsEnvRole = editRole?.managed_by_env === true;
+  // So does a stored role of a type the form doesn't know.
+  const editRefusal =
+    editRole && config
+      ? editRole.managed_by_env
+        ? ENV_ROLE_HINT
+        : uneditableReason(editRole, config)
+      : null;
   useEffect(() => {
     if (editRoleName && config && !editRole) {
       notifications.show({
@@ -102,17 +141,14 @@ export function RolesPage() {
         color: "red",
       });
       navigate("/admin/roles", { replace: true });
-    } else if (editRoleName && editIsEnvRole) {
-      notifications.show({ message: ENV_ROLE_HINT });
+    } else if (editRoleName && editRefusal) {
+      notifications.show({ message: editRefusal });
       navigate("/admin/roles", { replace: true });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editRoleName, config]);
 
-  const onSubmitRole = (
-    role: AppRole,
-    opts: { mode: "create" | "edit"; previousName?: string },
-  ): void => {
+  const onSubmitRole = (role: AppRole, opts: RoleSubmitOptions): void => {
     if (!config) return;
 
     // Role lists start from the writable roles, so roles set by environment
@@ -123,7 +159,7 @@ export function RolesPage() {
         ...writable,
         roles: [...writable.roles, role],
       };
-      runWithToasts(save, next, `Role ${role.name} created`, () =>
+      editor.submit(next, `Role ${role.name} created`, () =>
         navigate("/admin/roles"),
       );
       return;
@@ -141,26 +177,28 @@ export function RolesPage() {
           ? role.secret_access_key
           : existing.secret_access_key,
     };
-    const cleaned = stripIrrelevantFields(merged);
+    const cleaned = opts.connectionLocked
+      ? managedRolePayload(merged)
+      : stripIrrelevantFields(merged);
     const next: AppConfig = {
       ...writable,
       roles: writable.roles.map((r) =>
         r.name === opts.previousName ? cleaned : r,
       ),
     };
-    runWithToasts(save, next, `Role ${role.name} saved`, () =>
+    editor.submit(next, `Role ${role.name} saved`, () =>
       navigate("/admin/roles"),
     );
   };
 
-  if (isLoading) return null;
+  if (editor.isLoading) return <ConfigLoading />;
 
-  if (error) {
+  if (editor.error) {
     return (
-      <EmptyState
-        tone="warning"
+      <ConfigErrorState
         title="Couldn't load roles"
-        description={getErrorMessage(error)}
+        error={editor.error}
+        onRetry={editor.retry}
       />
     );
   }
@@ -168,6 +206,7 @@ export function RolesPage() {
   if (!config) return null;
 
   const readOnly = config.is_read_only === true;
+  const versioned = isVersioned(config);
 
   const onConfirmDelete = (): void => {
     if (!deleteTarget) return;
@@ -177,9 +216,9 @@ export function RolesPage() {
       ...writable,
       roles: writable.roles.filter((r) => r.name !== targetName),
     };
-    runWithToasts(save, next, `Role ${targetName} deleted`, () =>
-      setDeleteTarget(undefined),
-    );
+    const close = (): void => setDeleteTarget(undefined);
+    // A refused deletion is not retried: the dialog was about the previous version.
+    editor.submit(next, `Role ${targetName} deleted`, close, close);
   };
 
   // Visual: project primary for credentials-bearing types (signal "this role
@@ -190,10 +229,19 @@ export function RolesPage() {
 
   return (
     <Stack gap="md">
+      <ConfigNotices config={config} />
       {config.roles.length === 0 ? (
         <EmptyState
-          title="No roles defined"
-          description="Click 'Add role' to create your first role."
+          title={
+            isManaged(config)
+              ? "No roles are defined in the managed configuration."
+              : "No roles defined"
+          }
+          description={
+            isManaged(config)
+              ? undefined
+              : "Click 'Add role' to create your first role."
+          }
           cta={
             !readOnly ? (
               <Button
@@ -218,158 +266,182 @@ export function RolesPage() {
             </Button>
           </Group>
 
-          <Table highlightOnHover striped="even">
-            <Table.Thead>
-              <Table.Tr>
-                <Table.Th>Name</Table.Th>
-                <Table.Th w={140}>Type</Table.Th>
-                <Table.Th w={140}>Buckets</Table.Th>
-                <Table.Th>Description</Table.Th>
-                <Table.Th w={140}>Actions</Table.Th>
-              </Table.Tr>
-            </Table.Thead>
-            <Table.Tbody>
-              {config.roles.map((r) => (
-                <Table.Tr key={r.name} className={classes.row}>
-                  <Table.Td>
-                    {r.name}
-                    {!roleAllowsDelete(r) && (
-                      <Badge ml="xs" variant="light" color="gray">
-                        no delete
-                      </Badge>
-                    )}
-                    {r.sse_type && (
-                      <Badge ml="xs" variant="light" color="gray">
-                        {r.sse_type}
-                      </Badge>
-                    )}
-                    {r.sse_key_from_env && (
-                      <Badge ml="xs" variant="light" color="gray">
-                        key from environment
-                      </Badge>
-                    )}
-                    {r.sse_type === "SSE-C" &&
-                      !r.sse_key_from_env &&
-                      !r.managed_by_env && (
-                        <Badge ml="xs" variant="light" color="yellow">
-                          key not set
+          <Table.ScrollContainer minWidth={640} type="native">
+            <Table highlightOnHover striped="even">
+              <Table.Thead>
+                <Table.Tr>
+                  <Table.Th>Name</Table.Th>
+                  <Table.Th w={140}>Type</Table.Th>
+                  <Table.Th w={140}>Buckets</Table.Th>
+                  <Table.Th>Description</Table.Th>
+                  <Table.Th w={140}>Actions</Table.Th>
+                </Table.Tr>
+              </Table.Thead>
+              <Table.Tbody>
+                {config.roles.map((r) => (
+                  <Table.Tr key={r.name} className={classes.row}>
+                    <Table.Td>
+                      {r.name}
+                      {!roleAllowsDelete(r) && (
+                        <Badge ml="xs" variant="light" color="gray">
+                          no delete
                         </Badge>
                       )}
-                    {r.managed_by_env && (
-                      // Click-to-open like FieldLabelWithHelp: a Tooltip can't hold a link.
-                      <Popover width={280} position="top" withArrow shadow="md">
-                        <Popover.Target>
-                          <Badge
-                            ml="xs"
-                            variant="light"
-                            color="gray"
-                            component="button"
-                            type="button"
-                          >
-                            From environment
+                      {typeof r.sse_type === "string" && r.sse_type && (
+                        <Badge ml="xs" variant="light" color="gray">
+                          {r.sse_type}
+                        </Badge>
+                      )}
+                      {r.sse_key_from_env && (
+                        <Badge ml="xs" variant="light" color="gray">
+                          key from environment
+                        </Badge>
+                      )}
+                      {r.sse_type === "SSE-C" &&
+                        r.available !== false &&
+                        !r.sse_key_from_env &&
+                        !r.managed_by_env && (
+                          <Badge ml="xs" variant="light" color="yellow">
+                            key not set
                           </Badge>
-                        </Popover.Target>
-                        <Popover.Dropdown>
-                          <Stack gap={4}>
-                            <Text size="xs" c="dimmed">
-                              {ENV_ROLE_HINT}
-                            </Text>
-                            <Anchor
-                              href={docsPage("migrating-from-s3manager")}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              size="xs"
+                        )}
+                      {r.managed_by_env && (
+                        // Click-to-open like FieldLabelWithHelp: a Tooltip can't hold a link.
+                        <Popover
+                          width={280}
+                          position="top"
+                          withArrow
+                          shadow="md"
+                        >
+                          <Popover.Target>
+                            <Badge
+                              ml="xs"
+                              variant="light"
+                              color="gray"
+                              component="button"
+                              type="button"
                             >
-                              How it works
-                            </Anchor>
-                          </Stack>
-                        </Popover.Dropdown>
-                      </Popover>
-                    )}
-                  </Table.Td>
-                  <Table.Td>
-                    {(() => {
-                      const meta = roleTypeMeta(r.type);
-                      const TypeIcon = meta.icon;
-                      return (
-                        <Tooltip label={meta.description}>
+                              From environment
+                            </Badge>
+                          </Popover.Target>
+                          <Popover.Dropdown>
+                            <Stack gap={4}>
+                              <Text size="xs" c="dimmed">
+                                {ENV_ROLE_HINT}
+                              </Text>
+                              <Anchor
+                                href={docsPage("migrating-from-s3manager")}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                size="xs"
+                              >
+                                How it works
+                              </Anchor>
+                            </Stack>
+                          </Popover.Dropdown>
+                        </Popover>
+                      )}
+                      <RoleProblemNote role={r} config={config} />
+                    </Table.Td>
+                    <Table.Td>
+                      {(() => {
+                        const meta = roleTypeMeta(r.type);
+                        const TypeIcon = meta.icon;
+                        return (
+                          <Tooltip label={meta.description}>
+                            <Badge
+                              color={typeColor(r.type)}
+                              variant="light"
+                              leftSection={<TypeIcon size={12} />}
+                            >
+                              {meta.badgeLabel}
+                            </Badge>
+                          </Tooltip>
+                        );
+                      })()}
+                    </Table.Td>
+                    <Table.Td>
+                      {versioned && bucketAccess(r) === "none" ? (
+                        <Text size="sm" c="dimmed">
+                          No buckets
+                        </Text>
+                      ) : (r.allowed_buckets?.length ?? 0) === 0 &&
+                        (!versioned || bucketAccess(r) === "all") ? (
+                        <Tooltip
+                          multiline
+                          w={280}
+                          label="No bucket restriction set — this role lists every bucket its credentials can access (requires the s3:ListAllMyBuckets permission). Add buckets to limit it to specific ones."
+                        >
                           <Badge
-                            color={typeColor(r.type)}
-                            variant="light"
-                            leftSection={<TypeIcon size={12} />}
+                            color="orange"
+                            variant="filled"
+                            leftSection={<AlertTriangle size={12} />}
                           >
-                            {meta.badgeLabel}
+                            All buckets
                           </Badge>
                         </Tooltip>
-                      );
-                    })()}
-                  </Table.Td>
-                  <Table.Td>
-                    {(r.allowed_buckets?.length ?? 0) === 0 ? (
-                      <Tooltip
-                        multiline
-                        w={280}
-                        label="No bucket restriction set — this role lists every bucket its credentials can access (requires the s3:ListAllMyBuckets permission). Add buckets to limit it to specific ones."
-                      >
-                        <Badge
-                          color="orange"
-                          variant="filled"
-                          leftSection={<AlertTriangle size={12} />}
-                        >
-                          All buckets
-                        </Badge>
-                      </Tooltip>
-                    ) : (
-                      <Text size="sm" c="dimmed">
-                        {r.allowed_buckets!.length} buckets
+                      ) : (
+                        <Text size="sm" c="dimmed">
+                          {Array.isArray(r.allowed_buckets)
+                            ? `${r.allowed_buckets.length} buckets`
+                            : "Unknown"}
+                        </Text>
+                      )}
+                    </Table.Td>
+                    <Table.Td>
+                      <Text size="sm" lineClamp={1}>
+                        {typeof r.description === "string" ? r.description : ""}
                       </Text>
-                    )}
-                  </Table.Td>
-                  <Table.Td>
-                    <Text size="sm" lineClamp={1}>
-                      {r.description ?? ""}
-                    </Text>
-                  </Table.Td>
-                  <Table.Td>
-                    <Group gap={4} className={classes.actions}>
-                      <Tooltip label={lockedReason(r, readOnly) ?? "Edit"}>
-                        {/* <span> so the Tooltip still fires while the ActionIcon
+                    </Table.Td>
+                    <Table.Td>
+                      <Group gap={4} className={classes.actions}>
+                        <Tooltip
+                          label={lockedReason(r, config, "edit") ?? "Edit"}
+                        >
+                          {/* <span> so the Tooltip still fires while the ActionIcon
                             is disabled (read-only) — disabled controls drop
                             pointer events; mirrors the UsersPage pattern. */}
-                        <span>
-                          <ActionIcon
-                            variant="subtle"
-                            aria-label={`Edit ${r.name}`}
-                            disabled={lockedReason(r, readOnly) !== null}
-                            onClick={() =>
-                              navigate(
-                                `/admin/roles/${encodeURIComponent(r.name)}`,
-                              )
-                            }
-                          >
-                            <Pencil size={16} />
-                          </ActionIcon>
-                        </span>
-                      </Tooltip>
-                      <Tooltip label={lockedReason(r, readOnly) ?? "Delete"}>
-                        <span>
-                          <ActionIcon
-                            variant="subtle"
-                            color="red"
-                            aria-label={`Delete ${r.name}`}
-                            disabled={lockedReason(r, readOnly) !== null}
-                            onClick={() => setDeleteTarget(r)}
-                          >
-                            <Trash2 size={16} />
-                          </ActionIcon>
-                        </span>
-                      </Tooltip>
-                    </Group>
-                  </Table.Td>
-                </Table.Tr>
-              ))}
-            </Table.Tbody>
-          </Table>
+                          <span>
+                            <ActionIcon
+                              variant="subtle"
+                              aria-label={`Edit ${r.name}`}
+                              disabled={
+                                lockedReason(r, config, "edit") !== null
+                              }
+                              onClick={() =>
+                                navigate(
+                                  `/admin/roles/${encodeURIComponent(r.name)}`,
+                                )
+                              }
+                            >
+                              <Pencil size={16} />
+                            </ActionIcon>
+                          </span>
+                        </Tooltip>
+                        <Tooltip
+                          label={lockedReason(r, config, "delete") ?? "Delete"}
+                        >
+                          <span>
+                            <ActionIcon
+                              variant="subtle"
+                              color="red"
+                              aria-label={`Delete ${r.name}`}
+                              disabled={
+                                lockedReason(r, config, "delete") !== null
+                              }
+                              onClick={() => setDeleteTarget(r)}
+                            >
+                              <Trash2 size={16} />
+                            </ActionIcon>
+                          </span>
+                        </Tooltip>
+                      </Group>
+                    </Table.Td>
+                  </Table.Tr>
+                ))}
+              </Table.Tbody>
+            </Table>
+          </Table.ScrollContainer>
         </>
       )}
 
@@ -378,19 +450,46 @@ export function RolesPage() {
         onClose={() => setDeleteTarget(undefined)}
         onConfirm={onConfirmDelete}
         items={deleteTarget ? [deleteTarget.name] : []}
-        loading={save.isPending}
+        loading={editor.saving}
       />
 
       <RoleDrawer
-        opened={drawerMode !== null && !editIsEnvRole}
+        opened={drawerMode !== null && !editRefusal}
         mode={renderMode}
         initialRole={editRole}
         config={config}
-        readOnly={readOnly}
+        readOnly={readOnly || editor.locked}
         onClose={() => navigate("/admin/roles")}
         onSubmit={onSubmitRole}
-        loading={save.isPending}
+        loading={editor.saving}
+        notice={<StaleDraftAlert editor={editor} />}
+        saveBlocked={editor.stale}
+        revision={editor.revision}
+        covered={editor.dialog !== null}
       />
+      <ConfigConflictDialog editor={editor} />
+    </Stack>
+  );
+}
+
+/** Why a stored role can't be used and what to do, in the row: a tooltip can't be tapped. */
+function RoleProblemNote({
+  role,
+  config,
+}: {
+  role: AppRole;
+  config: AppConfig;
+}) {
+  const problem = roleProblem(role, config);
+  if (!problem) return null;
+  return (
+    <Stack gap={2} mt={4} align="flex-start">
+      <Badge variant="light" color="yellow">
+        {problem.label}
+      </Badge>
+      <Text size="xs" c="dimmed">
+        {problem.hint}
+      </Text>
     </Stack>
   );
 }

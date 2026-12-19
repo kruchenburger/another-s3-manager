@@ -11,16 +11,24 @@ import {
 import { useForm } from "@mantine/form";
 import { notifications } from "@mantine/notifications";
 import { Download } from "lucide-react";
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import {
-  useAdminConfig,
-  useSaveConfig,
-} from "@/features/admin/hooks/useAdminConfig";
+  isManaged,
+  isVersioned,
+  OPERATOR_HINT,
+} from "@/features/admin/configState";
+import { useConfigEditor } from "@/features/admin/hooks/useConfigEditor";
 import { exportConfig } from "@/features/admin/api/adminApi";
 import { toWritableConfig } from "@/features/admin/api/configShape";
-import { EmptyState } from "@/components/EmptyState/EmptyState";
-import { runWithToasts } from "@/utils/mutationToast";
-import { getErrorMessage } from "@/utils/apiError";
+import {
+  ConfigConflictDialog,
+  StaleDraftAlert,
+} from "@/components/Admin/ConfigConflict";
+import {
+  ConfigErrorState,
+  ConfigLoading,
+  ConfigNotices,
+} from "@/components/Admin/ConfigNotices";
 import type { AppConfig } from "@/types/api";
 import { SettingsGeneralTab } from "./SettingsGeneralTab";
 import { SettingsSecurityTab } from "./SettingsSecurityTab";
@@ -71,9 +79,6 @@ export interface SettingsFormValues {
  * when dirty so the user always knows their state.
  */
 export function SettingsPage() {
-  const { data: config, isLoading, error } = useAdminConfig();
-  const save = useSaveConfig();
-
   const form = useForm<SettingsFormValues>({
     initialValues: {
       max_client_load: 10000,
@@ -124,8 +129,15 @@ export function SettingsPage() {
     },
   });
 
+  const isDirty = form.isDirty();
+  const editor = useConfigEditor(isDirty);
+  const { config, revision } = editor;
+
+  const populatedRevision = useRef(revision);
   useEffect(() => {
     if (!config) return;
+    const draftDropped = populatedRevision.current !== revision;
+    populatedRevision.current = revision;
     // Background refetch guard: useAdminConfig invalidates on save and may
     // also refetch on its own (the query has no staleTime: Infinity opt-out).
     // If the user has uncommitted edits, a refetch that fires while they're
@@ -133,7 +145,7 @@ export function SettingsPage() {
     // dirty check bails out in that window — when the user clicks Save (or
     // Discard) we explicitly advance the baseline below, which clears
     // isDirty and lets the next refetch populate normally.
-    if (form.isDirty()) return;
+    if (form.isDirty() && !draftDropped) return;
     const populated: SettingsFormValues = {
       max_client_load: config.max_client_load,
       disable_deletion: config.disable_deletion,
@@ -163,16 +175,16 @@ export function SettingsPage() {
     form.setInitialValues(populated);
     form.setValues(populated);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [config]);
+  }, [config, revision]);
 
-  if (isLoading) return null;
+  if (editor.isLoading) return <ConfigLoading />;
 
-  if (error) {
+  if (editor.error) {
     return (
-      <EmptyState
-        tone="warning"
+      <ConfigErrorState
         title="Couldn't load settings"
-        description={getErrorMessage(error)}
+        error={editor.error}
+        onRetry={editor.retry}
       />
     );
   }
@@ -180,14 +192,15 @@ export function SettingsPage() {
   if (!config) return null;
 
   const readOnly = config.is_read_only === true;
-  const isDirty = form.isDirty();
+  // The fields also lock while a save that names a version is on its way.
+  const fieldsLocked = readOnly || editor.locked;
   // Block Save while any field fails inline validation — otherwise the user
   // could submit a known-bad value (e.g. max_client_load=500000) and watch the
   // backend bounce it with a 400. Validating client-side first keeps the
   // error close to the offending input.
   const hasValidationErrors = Object.keys(form.errors).length > 0;
 
-  // Download current config as JSON via the existing GET /api/config/export
+  // Download the redacted config as JSON via the existing GET /api/config/export
   // endpoint. Kept outside the form (the button lives next to the page title,
   // not inside the <form> element) so the click does NOT trigger form submit.
   // Enabled regardless of readOnly mode — read-only blocks edits, not exports.
@@ -197,7 +210,7 @@ export function SettingsPage() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = "config.json";
+      a.download = "config.redacted.json";
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -206,10 +219,10 @@ export function SettingsPage() {
       // tolerate the immediate revoke, but the setTimeout(0) trick is the
       // standard defensive pattern.
       setTimeout(() => URL.revokeObjectURL(url), 0);
-    } catch (err) {
+    } catch {
       notifications.show({
         color: "red",
-        message: `Failed to download config: ${getErrorMessage(err)}`,
+        message: "Could not download the redacted configuration. Try again.",
       });
     }
   };
@@ -259,7 +272,7 @@ export function SettingsPage() {
     // the populate effect bails out when form.isDirty() is true (background
     // refetch guard), so the refetch alone can't be relied on to advance
     // the baseline after a save. Explicit reset closes that gap.
-    runWithToasts(save, next, "Settings saved", () => {
+    editor.submit(next, "Settings saved", () => {
       const current = form.getValues();
       form.setInitialValues(current);
       form.resetDirty(current);
@@ -273,20 +286,29 @@ export function SettingsPage() {
   };
 
   return (
-    <Stack gap="sm" pb={readOnly ? 0 : 80}>
-      <Group justify="space-between" align="center">
+    <Stack gap="sm" pb={readOnly ? 0 : { base: 120, sm: 80 }}>
+      <Group justify="space-between" align="flex-start">
         <Title order={2}>Settings</Title>
-        <Button
-          type="button"
-          variant="default"
-          leftSection={<Download size={14} />}
-          onClick={handleDownloadConfig}
-        >
-          Download config (JSON)
-        </Button>
+        <Stack gap={4}>
+          <Button
+            type="button"
+            variant="default"
+            leftSection={<Download size={14} />}
+            onClick={handleDownloadConfig}
+          >
+            Download redacted config
+          </Button>
+          <Text size="xs" c="dimmed">
+            Credentials are omitted. This download is not a complete backup.
+          </Text>
+        </Stack>
       </Group>
 
-      {readOnly && (
+      <ConfigNotices config={config} />
+      <StaleDraftAlert editor={editor} />
+      <ConfigConflictDialog editor={editor} />
+
+      {readOnly && !isManaged(config) && (
         <Alert color="yellow">
           These settings are mounted read-only (e.g. Kubernetes ConfigMap).
           Edits are disabled — modify the source ConfigMap to change them.
@@ -306,19 +328,20 @@ export function SettingsPage() {
           </Tabs.List>
 
           <Tabs.Panel value="general">
-            <SettingsGeneralTab form={form} readOnly={readOnly} />
+            <SettingsGeneralTab form={form} readOnly={fieldsLocked} />
           </Tabs.Panel>
 
           <Tabs.Panel value="security">
             <SettingsSecurityTab
               form={form}
-              readOnly={readOnly}
+              readOnly={fieldsLocked}
               runtime={config?.auth_runtime}
+              operatorHint={isVersioned(config) ? OPERATOR_HINT : undefined}
             />
           </Tabs.Panel>
 
           <Tabs.Panel value="mcp">
-            <SettingsMcpTab form={form} readOnly={readOnly} />
+            <SettingsMcpTab form={form} readOnly={fieldsLocked} />
           </Tabs.Panel>
         </Tabs>
 
@@ -326,7 +349,8 @@ export function SettingsPage() {
             content scroll. Hidden entirely in read-only mode (no edits
             possible, no Save needed). Pinned to the bottom edge of the
             main content area: `left` uses Mantine's
-            `--app-shell-navbar-width` CSS variable so the bar respects the
+            `--app-shell-navbar-offset` CSS variable (0 where the navbar is a
+            closed mobile menu) so the bar respects the
             sidebar width (260px expanded, 60px collapsed) and never slides
             under the navbar. */}
         {!readOnly && (
@@ -342,10 +366,11 @@ export function SettingsPage() {
             bg="var(--as3m-surface)"
             style={{
               position: "fixed",
-              left: "var(--app-shell-navbar-width, 0px)",
+              left: "var(--app-shell-navbar-offset, 0px)",
               right: 0,
               bottom: 0,
-              zIndex: 100,
+              // Below the navbar (100), which covers the page as a mobile menu.
+              zIndex: 99,
               borderLeft: 0,
               borderRight: 0,
               borderBottom: 0,
@@ -355,19 +380,21 @@ export function SettingsPage() {
             <Group justify="flex-end" gap="sm" px="md">
               {isDirty && (
                 <Text size="sm" c="dimmed" mr="auto">
-                  You have unsaved changes
+                  {editor.stale
+                    ? "Configuration changed"
+                    : "You have unsaved changes"}
                 </Text>
               )}
               <Button
                 variant="default"
                 onClick={handleReset}
-                disabled={!isDirty || save.isPending}
+                disabled={!isDirty || editor.saving}
               >
                 Discard
               </Button>
               <Button
                 type="submit"
-                loading={save.isPending}
+                loading={editor.saving}
                 // Belt-and-braces: Mantine's `loading` prop hides the label
                 // and shows a spinner, but in v8 it does not unconditionally
                 // block clicks (the underlying button stays enabled unless
@@ -375,7 +402,12 @@ export function SettingsPage() {
                 // double-click during the network round-trip fires two
                 // POST /api/config calls — same bug pattern flagged on the
                 // RoleDrawer Save button in PR #24.
-                disabled={!isDirty || save.isPending || hasValidationErrors}
+                disabled={
+                  !isDirty ||
+                  editor.saving ||
+                  editor.stale ||
+                  hasValidationErrors
+                }
               >
                 Save settings
               </Button>

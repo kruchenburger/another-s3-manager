@@ -20,8 +20,8 @@ turning on SSE-KMS or SSE-C.
 
 ## SSE-KMS key ID
 
-- The key ID stays in the configuration export. It never appears in
-  `GET /api/config`, the UI, logs or error messages.
+- The key ID never appears in `GET /api/config`, the UI, logs or error
+  messages. The downloaded configuration only says that one is set.
 - Saving the role with an empty key ID keeps the stored one. To go back to
   the bucket's default key, tick "Use the bucket's default key instead of the
   stored key ID".

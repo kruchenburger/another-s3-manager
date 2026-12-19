@@ -19,6 +19,7 @@ import { Info } from "lucide-react";
 import type { UseFormReturnType } from "@mantine/form";
 import { roleAllowsDelete, sseKeyEnvFor } from "@/features/admin/api/roleShape";
 import type { AppRole } from "@/types/api";
+import { BucketAccessField } from "./BucketAccessField";
 import { RoleTypePicker, OPTIONS as ROLE_TYPE_OPTIONS } from "./RoleTypePicker";
 
 const ENCRYPTION_OPTIONS = [
@@ -74,6 +75,12 @@ interface Props {
    * the delete switch stay editable. The server enforces the same rule.
    */
   connectionLocked?: boolean;
+  /** Why the operator's approval locks the connection; replaces the config.json text. */
+  lockReason?: string;
+  /** The configuration key is unusable: no new secret can be stored, for this reason. */
+  secretsLocked?: string;
+  /** Set for a versioned configuration: shows the three bucket choices. */
+  bucketAccess?: { onConfirming: (open: boolean) => void };
   invalidDeletePermission?: boolean;
   mode: "create" | "edit";
   /**
@@ -117,6 +124,9 @@ export function RoleFormFields({
   form,
   disabled,
   connectionLocked,
+  lockReason,
+  secretsLocked,
+  bucketAccess,
   invalidDeletePermission,
   mode,
   step,
@@ -172,7 +182,12 @@ export function RoleFormFields({
         <>
           {step === "credentials" && <RoleTypeSummary type={type} />}
 
-          {connectionLocked && (
+          {connectionLocked && lockReason && (
+            <Alert color="gray" variant="light">
+              {lockReason}
+            </Alert>
+          )}
+          {connectionLocked && !lockReason && (
             <Alert color="gray" variant="light" title="Key from environment">
               This role reads its SSE-C key from {keyVariable}, so its connection and encryption
               settings are managed in config.json: edit the file and restart ASM. Description,
@@ -213,7 +228,8 @@ export function RoleFormFields({
                 label="Secret access key"
                 placeholder={mode === "edit" ? "Leave empty to keep existing secret" : undefined}
                 required={mode === "create"}
-                disabled={locked}
+                description={secretsLocked}
+                disabled={locked || secretsLocked !== undefined}
                 {...form.getInputProps("secret_access_key")}
               />
               <Autocomplete
@@ -318,7 +334,12 @@ export function RoleFormFields({
                   ? "Leave empty to keep the current key ID"
                   : "Leave empty for the bucket's default key"
               }
-              disabled={locked || form.values.sse_kms_key_id_clear === true}
+              description={secretsLocked}
+              disabled={
+                locked ||
+                secretsLocked !== undefined ||
+                form.values.sse_kms_key_id_clear === true
+              }
               {...form.getInputProps("sse_kms_key_id")}
             />
           )}
@@ -355,12 +376,21 @@ export function RoleFormFields({
               This role's allow_delete value in config.json is not true/false; deleting is blocked until you save a choice.
             </Alert>
           )}
-          <TagsInput
-            label="Allowed buckets"
-            description="Empty = All buckets the credentials can list. Required for R2 and other scoped tokens that cannot list all buckets. Leave empty only if your credentials have permission to list every bucket in the account."
-            disabled={disabled}
-            {...form.getInputProps("allowed_buckets")}
-          />
+          {bucketAccess ? (
+            <BucketAccessField
+              form={form}
+              disabled={disabled}
+              confirmNone={mode === "edit"}
+              onConfirming={bucketAccess.onConfirming}
+            />
+          ) : (
+            <TagsInput
+              label="Allowed buckets"
+              description="Empty = All buckets the credentials can list. Required for R2 and other scoped tokens that cannot list all buckets. Leave empty only if your credentials have permission to list every bucket in the account."
+              disabled={disabled}
+              {...form.getInputProps("allowed_buckets")}
+            />
+          )}
         </>
       )}
     </Stack>

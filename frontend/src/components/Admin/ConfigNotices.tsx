@@ -1,0 +1,70 @@
+import { Alert, Button, Text } from "@mantine/core";
+import { EmptyState } from "@/components/EmptyState/EmptyState";
+import {
+  isManaged,
+  keyIsUnusable,
+  MANAGED_HINT,
+} from "@/features/admin/configState";
+import { getErrorCode, getErrorMessage } from "@/utils/apiError";
+import type { AppConfig } from "@/types/api";
+
+/** Where the settings live and what the operator has to look at. Empty for config.json. */
+export function ConfigNotices({ config }: { config: AppConfig }) {
+  const state = config.configuration;
+  if (!state) return null;
+  return (
+    <>
+      {isManaged(config) ? (
+        <Alert color="yellow">{MANAGED_HINT}</Alert>
+      ) : (
+        <Text size="sm" c="dimmed">
+          Settings are stored in the database.
+        </Text>
+      )}
+      {keyIsUnusable(config) && (
+        <Alert color="red">
+          Stored storage credentials can't be read: the configuration key is
+          missing or doesn't match. Ask the operator to restore or recover it.
+        </Alert>
+      )}
+      {state.warnings.includes("ENDPOINT_COMPATIBILITY") && (
+        <Alert color="yellow">
+          Private storage access was preserved during upgrade. Ask the operator
+          to review allowed storage origins.
+        </Alert>
+      )}
+    </>
+  );
+}
+
+export function ConfigLoading() {
+  return (
+    <Text c="dimmed" role="status">
+      Loading configuration…
+    </Text>
+  );
+}
+
+/** A configuration that can't be loaded: the server's reason, never a stale form. */
+export function ConfigErrorState({
+  title,
+  error,
+  onRetry,
+}: {
+  title: string;
+  error: unknown;
+  onRetry: () => void;
+}) {
+  return (
+    <EmptyState
+      tone="warning"
+      title={title}
+      description={getErrorMessage(error)}
+      cta={
+        getErrorCode(error)?.startsWith("CONFIG_") ? (
+          <Button onClick={onRetry}>Retry</Button>
+        ) : undefined
+      }
+    />
+  );
+}

@@ -1,4 +1,5 @@
 import {
+  Alert,
   Button,
   Drawer,
   Group,
@@ -7,7 +8,7 @@ import {
   Stepper,
   Title,
 } from "@mantine/core";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { useForm } from "@mantine/form";
 import { notifications } from "@mantine/notifications";
 import {
@@ -16,6 +17,14 @@ import {
   sseKeyEnvError,
   stripIrrelevantFields,
 } from "@/features/admin/api/roleShape";
+import {
+  bucketAccess,
+  connectionLock,
+  isVersioned,
+  KEY_HINT,
+  keyIsUnusable,
+  roleProblem,
+} from "@/features/admin/configState";
 import { RoleFormFields } from "@/components/Admin/RoleFormFields";
 import type { AppConfig, AppRole } from "@/types/api";
 
@@ -52,7 +61,18 @@ const EMPTY_ROLE = {
   sse_kms_key_id_set: false,
   sse_kms_key_id_clear: false,
   sse_key_from_env: false,
+  bucket_access: undefined,
 } as AppRole;
+
+/** A stored role that can't be used may hold a value of any type: the form takes none it can't show. */
+function isShowable(key: string, value: unknown): boolean {
+  if (key === "allowed_buckets") {
+    return Array.isArray(value) && value.every((v) => typeof v === "string");
+  }
+  if (key === "sse_type") return typeof value === "string";
+  const empty = (EMPTY_ROLE as unknown as Record<string, unknown>)[key];
+  return empty === undefined || typeof value === typeof empty;
+}
 
 interface RoleDrawerProps {
   opened: boolean;
@@ -61,11 +81,22 @@ interface RoleDrawerProps {
   config: AppConfig | undefined;
   readOnly: boolean;
   onClose: () => void;
-  onSubmit: (
-    role: AppRole,
-    opts: { mode: "create" | "edit"; previousName?: string },
-  ) => void;
+  onSubmit: (role: AppRole, opts: RoleSubmitOptions) => void;
   loading?: boolean;
+  /** Shown above the buttons of the open form (a draft that can't be saved any more). */
+  notice?: ReactNode;
+  saveBlocked?: boolean;
+  /** Moves when the admin drops the draft: the form starts again from `initialRole`. */
+  revision?: number;
+  /** A dialog of the page covers the drawer, so Escape is not for the drawer. */
+  covered?: boolean;
+}
+
+export interface RoleSubmitOptions {
+  mode: "create" | "edit";
+  previousName?: string;
+  /** The role is the received one plus the fields that stay editable on a locked connection. */
+  connectionLocked?: boolean;
 }
 
 /**
@@ -96,8 +127,20 @@ export function RoleDrawer({
   onClose,
   onSubmit,
   loading,
+  notice,
+  saveBlocked,
+  revision,
+  covered,
 }: RoleDrawerProps) {
   const [active, setActive] = useState(0);
+  const [confirming, setConfirming] = useState(false);
+  const versioned = isVersioned(config);
+  const lockReason =
+    (mode === "edit" && initialRole && connectionLock(initialRole, config)) ||
+    undefined;
+  const secretsLocked = keyIsUnusable(config) ? KEY_HINT : undefined;
+  const problem = mode === "edit" && initialRole ? roleProblem(initialRole, config) : null;
+  const bucketChoice = versioned ? { onConfirming: setConfirming } : undefined;
 
   const form = useForm<AppRole>({
     initialValues: { ...EMPTY_ROLE },
@@ -149,6 +192,10 @@ export function RoleDrawer({
         values.type === "s3_compatible" && (!v || v.trim().length === 0)
           ? "Required for s3_compatible type"
           : null,
+      allowed_buckets: (v, values) =>
+        values.bucket_access === "selected" && !v?.length
+          ? "Select at least one bucket, or choose No buckets."
+          : null,
       sse_type: (v, values) => {
         if (v !== "SSE-C") return null;
         if (values.type === "s3_compatible" && values.verify_ssl === false) {
@@ -189,7 +236,10 @@ export function RoleDrawer({
       // description=undefined".
       const cleanedInitial: Partial<AppRole> = Object.fromEntries(
         Object.entries(initialRole).filter(
-          ([, v]) => v !== undefined && v !== null,
+          ([key, v]) =>
+            v !== undefined &&
+            v !== null &&
+            (initialRole.available !== false || isShowable(key, v)),
         ),
       ) as Partial<AppRole>;
       const populated: AppRole = {
@@ -199,21 +249,25 @@ export function RoleDrawer({
         allow_delete: roleAllowsDelete(initialRole),
         secret_access_key: "",
         // Hidden by the API like the secret: blank keeps the stored key ID.
-        sse_type: initialRole.sse_type ?? null,
+        sse_type: cleanedInitial.sse_type ?? null,
         sse_kms_key_id: "",
         sse_kms_key_id_clear: false,
+        bucket_access: versioned ? bucketAccess(initialRole) : undefined,
       };
       form.setInitialValues(populated);
       form.setValues(populated);
     } else if (mode === "create") {
-      const fresh = { ...EMPTY_ROLE };
+      const fresh: AppRole = {
+        ...EMPTY_ROLE,
+        bucket_access: versioned ? "all" : undefined,
+      };
       form.setInitialValues(fresh);
       form.setValues(fresh);
       form.clearErrors();
       setActive(0);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [opened, mode, initialRole]);
+  }, [opened, mode, initialRole, revision]);
 
   const goNext = (): void => {
     // Step 1 → validate name only. Don't run full form.validate() here — that
@@ -252,12 +306,21 @@ export function RoleDrawer({
   const onEditFormSubmit = form.onSubmit((values) => {
     // A role whose SSE-C key is in the environment goes back as received, plus the three
     // editable fields; the parent's stripIrrelevantFields passes it through unchanged.
-    const role = initialRole?.sse_key_from_env
-      ? managedRoleEdit(initialRole, values)
-      : stripIrrelevantFields(values);
+    // The same goes for a connection the operator approved.
+    const connectionLocked = versioned
+      ? lockReason !== undefined
+      : initialRole?.sse_key_from_env === true;
+    const role =
+      initialRole && connectionLocked
+        ? managedRoleEdit(initialRole, values)
+        : // With versions only the approval locks a connection, not where its key is kept.
+          stripIrrelevantFields(
+            versioned ? { ...values, sse_key_from_env: false } : values,
+          );
     onSubmit(role, {
       mode: "edit",
       previousName: initialRole?.name,
+      ...(lockReason ? { connectionLocked: true } : {}),
     });
   });
 
@@ -278,6 +341,7 @@ export function RoleDrawer({
     <Drawer
       opened={opened}
       onClose={onClose}
+      closeOnEscape={!confirming && !covered}
       position="right"
       size="xl"
       title={
@@ -308,7 +372,7 @@ export function RoleDrawer({
               // Allow only stepping back — forward navigation goes through
               // goNext which validates.
               onStepClick={(s) => {
-                if (s < active) setActive(s);
+                if (s < active && !loading) setActive(s);
               }}
             >
               <Stepper.Step label="Choose type" description="Pick role kind">
@@ -325,6 +389,8 @@ export function RoleDrawer({
                     form={form}
                     mode="create"
                     step="credentials"
+                    secretsLocked={secretsLocked}
+                    bucketAccess={bucketChoice}
                   />
                 </Stack>
               </Stepper.Step>
@@ -344,6 +410,7 @@ export function RoleDrawer({
                 </Stack>
               </Stepper.Step>
             </Stepper>
+            {notice}
           </Stack>
           <div
             style={{
@@ -358,7 +425,7 @@ export function RoleDrawer({
               </Button>
               <Group>
                 {active > 0 && (
-                  <Button variant="subtle" onClick={goPrev}>
+                  <Button variant="subtle" onClick={goPrev} disabled={loading}>
                     Previous
                   </Button>
                 )}
@@ -367,7 +434,7 @@ export function RoleDrawer({
                   <Button
                     onClick={onCreate}
                     loading={loading}
-                    disabled={loading}
+                    disabled={loading || saveBlocked}
                   >
                     Save role
                   </Button>
@@ -390,11 +457,23 @@ export function RoleDrawer({
             gap="md"
             style={{ flex: 1, overflowY: "auto", paddingRight: 4 }}
           >
+            {problem && (
+              <Alert color="yellow" title={problem.label}>
+                {problem.hint}
+              </Alert>
+            )}
             <RoleFormFields
               form={form}
               disabled={readOnly}
               mode="edit"
-              connectionLocked={initialRole?.sse_key_from_env === true}
+              connectionLocked={
+                versioned
+                  ? lockReason !== undefined
+                  : initialRole?.sse_key_from_env === true
+              }
+              lockReason={lockReason}
+              secretsLocked={secretsLocked}
+              bucketAccess={bucketChoice}
               invalidDeletePermission={
                 initialRole !== undefined &&
                 Object.prototype.hasOwnProperty.call(initialRole, "allow_delete") &&
@@ -402,6 +481,7 @@ export function RoleDrawer({
               }
               step="all"
             />
+            {notice}
           </Stack>
           <div
             style={{
@@ -416,7 +496,7 @@ export function RoleDrawer({
               </Button>
               <Button
                 type="submit"
-                disabled={readOnly || loading}
+                disabled={readOnly || loading || saveBlocked}
                 loading={loading}
               >
                 Save changes

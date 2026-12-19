@@ -18,8 +18,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is waiting to be imported and cannot be read. It used to log a warning and start
   with a new default admin instead of your accounts.
 
+- **Settings → Download redacted config** replaces "Download config (JSON)". The
+  file `config.redacted.json` leaves out every credential: secret access keys are
+  omitted and a KMS key ID is only marked as set. It is not a backup: to back up
+  your settings, copy `config.json` itself.
+- The Roles table scrolls sideways on narrow screens.
+
 ### Fixed
 
+- The Save bar of the Settings page was mostly off the screen on phones.
 - Importing the old `users.json` and `bans.json` could lose bans: if ASM stopped
   after the users were saved, the next start skipped the bans file and the banned
   users could sign in again. Both files are now checked first and imported

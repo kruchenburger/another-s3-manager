@@ -168,16 +168,28 @@ export async function getConfig(): Promise<AppConfig> {
   return apiRequest<AppConfig>("/api/config");
 }
 
-export async function saveConfig(config: AppConfig): Promise<void> {
+/**
+ * Save the configuration. `generation` is the version the page was loaded with: the
+ * server answers 412 CONFIG_CONFLICT when another one is current. config.json has none.
+ */
+export async function saveConfig(
+  config: AppConfig,
+  generation?: string | null,
+): Promise<void> {
   await apiRequest<void>("/api/config", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      ...(generation != null
+        ? { "If-Match": `"asm-config-${generation}"` }
+        : {}),
+    },
     body: JSON.stringify(config),
   });
 }
 
 /**
- * Fetch the raw config export as a Blob for browser download.
+ * Fetch the redacted config export as a Blob for browser download.
  *
  * apiRequest() unconditionally parses JSON; for "save the response to disk"
  * we need the raw bytes so the saved file is the exact server JSON, not a
