@@ -2,6 +2,7 @@
 
 import pytest
 
+from tests.configuration.stored_config import rows
 from tests.settings_store import own_settings
 from tests.test_main import create_user, login
 
@@ -73,13 +74,11 @@ def test_bucket_role_validation_codes(app_client, mocker, role, actor, expected)
 
 
 def test_invalid_allowlist_rejected_before_save_or_grant_pruning(app_client, stored_settings, mocker):
-    from another_s3_manager import config
-
     _, headers = login(app_client)
     payload = own_settings()
-    before = config.CONFIG_FILE.read_bytes()
+    before = rows()
     payload["roles"].append({"name": "Reports", "type": "default", "allowed_buckets": "team-data"})
-    prune = mocker.patch("another_s3_manager.users.prune_role_grants")
+    prune = mocker.patch("another_s3_manager.access.prune_role_grants_in_transaction")
 
     response = app_client.post("/api/config", json=payload, headers=headers)
 
@@ -87,7 +86,7 @@ def test_invalid_allowlist_rejected_before_save_or_grant_pruning(app_client, sto
     detail = response.json()["detail"]
     assert "Reports" in detail and "allowed_buckets" in detail
     prune.assert_not_called()
-    assert config.CONFIG_FILE.read_bytes() == before
+    assert rows() == before
 
 
 def test_explicit_role_lists_configured_buckets(app_client, mocker):

@@ -291,7 +291,8 @@ def test_read_only_config_dir_falls_back_to_image_data_dir(monkeypatch, tmp_path
     constants = reload_constants()
     image_dir = tmp_path / "image-data"
     monkeypatch.setattr(constants, "IMAGE_DATA_DIR", image_dir)
-    real_usable = constants._usable_dir
-    monkeypatch.setattr(constants, "_usable_dir", lambda p: p != ro_dir and real_usable(p))
+    for check in ("_can_use_dir", "_usable_dir"):  # resolving creates nothing, using the result does
+        real = getattr(constants, check)
+        monkeypatch.setattr(constants, check, lambda p, real=real: p != ro_dir and real(p))
     monkeypatch.setattr("another_s3_manager.config.load_config", lambda force_reload=False: {})
     assert constants.get_data_dir() == image_dir

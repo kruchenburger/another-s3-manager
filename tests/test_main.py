@@ -14,7 +14,7 @@ from botocore.exceptions import ClientError
 from fastapi import HTTPException, status
 
 import another_s3_manager.constants as _constants_module
-from tests.settings_store import save_config
+from tests.settings_store import save_config, sent_back
 
 
 def reload_main():
@@ -1648,8 +1648,12 @@ def test_startup_endpoint_inventory(monkeypatch, mocker, setting, with_file_role
     main.run_startup_tasks()
     messages = [call.args[0] % call.args[1:] for call in warning.call_args_list]
     inventory = [line for line in messages if line.startswith("Storage endpoint policy:")]
-    assert len(inventory) == int(warns)
-    if warns:
+    if not warns:  # strict mode names only the roles it refuses, never as an inventory
+        refused = ["Storage endpoint policy: strict mode. Role 'legacy': endpoint_url must be"] * with_file_roles
+        assert [line[: len(refused[0])] for line in inventory] == (refused if setting else [])
+        assert "private-value" not in "".join(messages)
+    else:
+        assert len(inventory) == 1
         line = inventory[0]
         assert "compatible mode" in line and "http://minio:9000, https://objects.example.org" in line
         assert "ASM_ALLOWED_STORAGE_ORIGINS" in line and "=" not in line
@@ -2030,7 +2034,7 @@ def test_get_config_includes_mcp_fields(app_client):
 def test_post_config_persists_mcp_fields(app_client, stored_settings):
     """POST /api/config must accept and persist all 4 MCP fields."""
     _, headers = login(app_client)
-    initial = app_client.get("/api/config", headers=headers).json()
+    initial = sent_back(app_client.get("/api/config", headers=headers).json())
     initial["mcp_enabled"] = False
     initial["mcp_disable_writes"] = True
     initial["mcp_text_extensions"] = ["custom"]
@@ -2047,7 +2051,7 @@ def test_post_config_persists_mcp_fields(app_client, stored_settings):
 def test_post_config_validates_mcp_global_max_read_bytes_range(app_client, stored_settings):
     """POST /api/config must reject mcp_global_max_read_bytes > 10MB."""
     _, headers = login(app_client)
-    cfg = app_client.get("/api/config", headers=headers).json()
+    cfg = sent_back(app_client.get("/api/config", headers=headers).json())
     cfg["mcp_global_max_read_bytes"] = 999_999_999
     resp = app_client.post("/api/config", json=cfg, headers=headers)
     assert resp.status_code == 422
@@ -2056,7 +2060,7 @@ def test_post_config_validates_mcp_global_max_read_bytes_range(app_client, store
 def test_post_config_preserves_mcp_fields_when_omitted(app_client, stored_settings):
     """POST /api/config without MCP fields must preserve previously saved values."""
     _, headers = login(app_client)
-    cfg = app_client.get("/api/config", headers=headers).json()
+    cfg = sent_back(app_client.get("/api/config", headers=headers).json())
     cfg["mcp_enabled"] = False
     app_client.post("/api/config", json=cfg, headers=headers)
     # Submit same payload but without mcp_enabled key
@@ -2092,7 +2096,7 @@ def test_get_config_includes_big_bucket_mcp_fields(app_client):
 def test_post_config_persists_big_bucket_mcp_fields(app_client, stored_settings):
     """POST /api/config must accept and persist all four keys."""
     _, headers = login(app_client)
-    cfg = app_client.get("/api/config", headers=headers).json()
+    cfg = sent_back(app_client.get("/api/config", headers=headers).json())
     cfg["mcp_summary_max_keys"] = 20_000
     cfg["mcp_summary_prefix_scan_pages"] = 5
     cfg["mcp_list_page_size"] = 200
@@ -2109,7 +2113,7 @@ def test_post_config_persists_big_bucket_mcp_fields(app_client, stored_settings)
 def test_post_config_rejects_invalid_big_bucket_mcp_fields(app_client, stored_settings):
     """Non-int, boolean, zero and over-ceiling values are rejected with 422."""
     _, headers = login(app_client)
-    base = app_client.get("/api/config", headers=headers).json()
+    base = sent_back(app_client.get("/api/config", headers=headers).json())
 
     for key, bad in (
         ("mcp_summary_max_keys", "abc"),
@@ -2137,7 +2141,7 @@ def test_post_config_rejects_invalid_big_bucket_mcp_fields(app_client, stored_se
 def test_post_config_preserves_big_bucket_mcp_fields_when_omitted(app_client, stored_settings):
     """POST without the four keys must preserve previously saved values."""
     _, headers = login(app_client)
-    cfg = app_client.get("/api/config", headers=headers).json()
+    cfg = sent_back(app_client.get("/api/config", headers=headers).json())
     cfg["mcp_summary_max_keys"] = 30_000
     app_client.post("/api/config", json=cfg, headers=headers)
 
@@ -2406,7 +2410,7 @@ def test_get_config_returns_presigned_ttl_fields(app_client):
 def test_update_config_persists_presigned_ttls(app_client, stored_settings):
     """Admin can save valid default + max presigned TTL."""
     _, headers = login(app_client)
-    cfg = app_client.get("/api/config").json()
+    cfg = sent_back(app_client.get("/api/config").json())
     cfg["presigned_url_default_ttl"] = 900
     cfg["presigned_url_max_ttl"] = 86400
     save = app_client.post("/api/config", json=cfg, headers=headers)
@@ -2419,7 +2423,7 @@ def test_update_config_persists_presigned_ttls(app_client, stored_settings):
 def test_update_config_rejects_default_over_max(app_client, stored_settings):
     """default > max → 400."""
     _, headers = login(app_client)
-    cfg = app_client.get("/api/config").json()
+    cfg = sent_back(app_client.get("/api/config").json())
     cfg["presigned_url_default_ttl"] = 86400
     cfg["presigned_url_max_ttl"] = 3600
     save = app_client.post("/api/config", json=cfg, headers=headers)
@@ -2429,7 +2433,7 @@ def test_update_config_rejects_default_over_max(app_client, stored_settings):
 def test_update_config_rejects_max_over_ceiling(app_client, stored_settings):
     """max above the 7-day ceiling → 400."""
     _, headers = login(app_client)
-    cfg = app_client.get("/api/config").json()
+    cfg = sent_back(app_client.get("/api/config").json())
     cfg["presigned_url_max_ttl"] = 999_999_999
     save = app_client.post("/api/config", json=cfg, headers=headers)
     assert save.status_code == 400
@@ -2438,7 +2442,7 @@ def test_update_config_rejects_max_over_ceiling(app_client, stored_settings):
 def test_update_config_rejects_below_minimum_ttl(app_client, stored_settings):
     """default below the 60s floor → 400."""
     _, headers = login(app_client)
-    cfg = app_client.get("/api/config").json()
+    cfg = sent_back(app_client.get("/api/config").json())
     cfg["presigned_url_default_ttl"] = 10
     save = app_client.post("/api/config", json=cfg, headers=headers)
     assert save.status_code == 400
@@ -2464,14 +2468,14 @@ def test_presigned_endpoint_accepts_expires_in_exactly_max(app_client, mocker):
 def test_update_config_preserves_omitted_ttl_field(app_client, stored_settings):
     """Saving only max_ttl preserves the existing default_ttl (preserve-on-omit)."""
     _, headers = login(app_client)
-    cfg = app_client.get("/api/config").json()
+    cfg = sent_back(app_client.get("/api/config").json())
     # First set a known default so we can prove it survives a later partial save.
     cfg["presigned_url_default_ttl"] = 900
     cfg["presigned_url_max_ttl"] = 86400
     first = app_client.post("/api/config", json=cfg, headers=headers)
     assert first.status_code == 200, first.text
     # Now save a config payload that omits presigned_url_default_ttl entirely.
-    cfg2 = app_client.get("/api/config").json()
+    cfg2 = sent_back(app_client.get("/api/config").json())
     del cfg2["presigned_url_default_ttl"]
     cfg2["presigned_url_max_ttl"] = 172800
     second = app_client.post("/api/config", json=cfg2, headers=headers)

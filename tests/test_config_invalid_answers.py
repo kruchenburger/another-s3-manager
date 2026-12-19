@@ -61,7 +61,7 @@ def test_storage_routes_answer_503_with_the_reason(app_client, reader, method, u
     assert response.status_code == 503, response.text
     detail = response.json()["detail"]["message"]
     assert detail.startswith(REASON_PREFIX)
-    assert "line 1 column 2" in detail
+    assert "line 1, column 2" in detail
 
 
 def test_invalid_allowlist_blocks_listing_and_object_access(app_client, reader):
@@ -78,7 +78,7 @@ def test_invalid_allowlist_blocks_listing_and_object_access(app_client, reader):
 @pytest.mark.parametrize(
     "content,reason",
     [
-        ("{broken", "line 1 column 2"),
+        ("{broken", "line 1, column 2"),
         ('{"roles":[{"name":"Default","type":"default","allowed_buckets":"team-data"}]}', "allowed_buckets"),
     ],
 )

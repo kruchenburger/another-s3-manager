@@ -636,6 +636,8 @@ def test_nul_stdin_on_windows_never_prompts(monkeypatch, capsys):
     from another_s3_manager import reset_admin_password
 
     _seed_admin("OldPassword1")
+    # It builds paths, which a pretended platform can't.
+    monkeypatch.setattr(reset_admin_password, "_follow_server", lambda: None)
     monkeypatch.setattr(reset_admin_password, "_windows_console", lambda stream: False)
     monkeypatch.setattr(sys, "stdin", _FakeTtyStdin())
     monkeypatch.setattr(reset_admin_password.os, "name", "nt")

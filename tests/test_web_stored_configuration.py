@@ -8,6 +8,7 @@ from another_s3_manager import access, config, configuration
 from another_s3_manager.access import users
 from tests.configuration.stored_config import DatabaseStore, FileStore, rows, write_rows
 from tests.configuration.test_configuration_protection import KEY_1, KEY_2, PINNED, VAULT
+from tests.settings_store import sent_back
 from tests.test_web_user_lifecycle import authenticate
 
 DEFAULT = {"name": "Default", "type": "default"}
@@ -15,8 +16,6 @@ CLOSED = {"name": "Closed", "type": "default", "allowed_buckets": []}
 # Stored without its secret: it can't be used, and it must survive every unrelated save.
 KEYED = {"name": "Keyed", "type": "credentials", "access_key_id": "AKIA" + "A" * 16}
 SECRET = "example-only-secret"
-VERSION_FIELDS = {"schema_version", "generation", "configuration"}
-ROLE_MARKERS = {"available", "unavailable_code", "unavailable_reason", "sse_approved"}
 
 
 @pytest.fixture
@@ -24,26 +23,20 @@ def api(app_client, monkeypatch):
     """Build the stored configuration and answer the client and an administrator's headers."""
     for name in ("ASM_CONFIG_KEY_FILE", "ASM_CONFIG_KEY", "ASM_ALLOWED_STORAGE_ORIGINS"):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("ASM_SSE_KEY_VAULT", "k" * 32)
 
     def build(*roles, key=None, pinned=False, store=DatabaseStore):
         if key is not None:
             monkeypatch.setenv("ASM_CONFIG_KEY", key)
         opened = store(monkeypatch, {"roles": list(roles) or [DEFAULT]})
+        if store is DatabaseStore:
+            config.CONFIG_FILE.unlink()  # an import would have renamed it
         if pinned:
             write_rows(json.dumps(PINNED), generation=2)
         boss = users.create_user("boss", "hash", is_admin=True, must_change_password=False)
         return app_client, authenticate(app_client, boss), opened
 
     return build
-
-
-def sent_back(body):
-    """What the settings page sends for an unchanged page: no computed field and no marker."""
-    computed = VERSION_FIELDS | {"auth_runtime", "current_role", "data_dir", "is_read_only"}
-    roles = [
-        {k: v for k, v in role.items() if k not in ROLE_MARKERS | {"sse_kms_key_id_set"}} for role in body["roles"]
-    ]
-    return {**{key: value for key, value in body.items() if key not in computed}, "schema_version": 2, "roles": roles}
 
 
 def role_of(body, name):
@@ -65,7 +58,7 @@ def test_an_administrator_reads_the_version_and_the_state(api):
     assert (body["schema_version"], body["generation"], body["is_read_only"]) == (2, "1", False)
     assert body["configuration"] == {
         "mode": "database",
-        "endpoint_policy": "compatible",
+        "endpoint_policy": "strict",
         "key_state": "not-needed",
         "warnings": [],
     }
@@ -146,7 +139,8 @@ def test_protection_is_reported_without_its_values(api, key, state, vault):
     [
         (KEY_1, None, ("compatible", ["ENDPOINT_COMPATIBILITY"])),
         (KEY_1, "none", ("strict", [])),
-        (KEY_2, None, ("compatible", [])),
+        # Without the key the kept access can't be proved, so it ends.
+        (KEY_2, None, ("strict", [])),
     ],
 )
 def test_the_kept_private_access_is_a_warning_while_it_matters(api, monkeypatch, key, origins, expected):

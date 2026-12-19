@@ -12,6 +12,9 @@ from another_s3_manager.configuration import document, protection, service
 from another_s3_manager.database import get_engine, session_scope
 from another_s3_manager.schema import insert_control
 
+VERSION_FIELDS = {"schema_version", "generation", "configuration"}
+ROLE_MARKERS = {"available", "unavailable_code", "unavailable_reason", "sse_approved"}
+
 
 def record_origin(origin=control_record.LEGACY_DATABASE):
     """The control row of a schema that the models created; the real upgrade writes one too."""
@@ -66,3 +69,12 @@ def merge_update(new, old):
 def prepare_update(new, old, *, compatible=True):
     """`document.prepare_update` with the environment of this process."""
     return document.prepare_update(new, old, config, compatible=compatible)
+
+
+def sent_back(body):
+    """What the settings page sends for an unchanged page: no computed field and no marker."""
+    computed = VERSION_FIELDS | {"auth_runtime", "current_role", "data_dir", "is_read_only"}
+    roles = [
+        {k: v for k, v in role.items() if k not in ROLE_MARKERS | {"sse_kms_key_id_set"}} for role in body["roles"]
+    ]
+    return {**{key: value for key, value in body.items() if key not in computed}, "schema_version": 2, "roles": roles}

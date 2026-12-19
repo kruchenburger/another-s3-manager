@@ -181,6 +181,9 @@ def test_a_role_created_on_the_web_never_gets_the_key_of_the_environment(
         {"verify_ssl": "off"},
         {"use_ssl": "0"},
         {"path_style": "true"},
+        # The approval covers the stored definition, so even a default spelled out is a change.
+        {"verify_ssl": True},
+        {"addressing_style": "auto"},
     ],
 )
 def test_web_cannot_change_connection_of_an_approved_role(app_client, config, monkeypatch, change):
@@ -195,24 +198,16 @@ def test_web_cannot_change_connection_of_an_approved_role(app_client, config, mo
     assert rows() == before
 
 
-@pytest.mark.parametrize(
-    "spelled", [{}, {"verify_ssl": "TRUE", "use_ssl": "yes", "path_style": False}], ids=["plain", "flags"]
-)
-def test_web_can_edit_description_buckets_and_delete_of_an_approved_role(app_client, config, monkeypatch, spelled):
+def test_web_can_edit_description_buckets_and_delete_of_an_approved_role(app_client, config, monkeypatch):
     monkeypatch.setenv("ASM_SSE_KEY_MINIO", KEY)
     store(config, monkeypatch, compat_role(**MANAGED))
-    # As the SPA sends it: secret blank (kept), defaults spelled out.
+    # As the SPA sends it: the connection as GET returned it, the secret blank (kept).
     edited = {
         **compat_role(**MANAGED),
         "secret_access_key": "",
-        "use_ssl": True,
-        "verify_ssl": True,
-        "addressing_style": "auto",
         "description": "new",
         "allowed_buckets": ["reports"],
         "allow_delete": False,
-        "sse_key_from_env": True,
-        **spelled,
     }
     response = _post_roles(app_client, config, [edited])
     assert response.status_code == 200, response.text
@@ -220,7 +215,6 @@ def test_web_can_edit_description_buckets_and_delete_of_an_approved_role(app_cli
     assert saved["description"] == "new" and saved["allow_delete"] is False
     assert saved["allowed_buckets"] == ["reports"]
     assert saved["secret_access_key"] == SECRET
-    assert "sse_key_from_env" not in saved and "verify_ssl" not in saved
     assert config.load_config().unavailable_roles == {}
 
 

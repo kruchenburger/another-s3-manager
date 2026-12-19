@@ -384,7 +384,7 @@ def test_sign_in_answers_503_with_the_reason_while_the_config_file_is_invalid(ap
     assert response.status_code == 503
     detail = response.json()["detail"]["message"]
     assert detail.startswith("Configuration is invalid and was not applied: ")
-    assert "line 1 column 2" in detail
+    assert "line 1, column 2" in detail
 
 
 def mapping_config(*claims, groups_claim=None):

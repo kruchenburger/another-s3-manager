@@ -117,7 +117,9 @@ async def test_get_config_non_admin_filters_roles(monkeypatch, reload_main):
 
     result = await main.get_config(False, {"username": "demo", "is_admin": False})
 
-    assert result["roles"] == [{"name": "RoleB", "type": "credentials", "access_key_id": "AKIA1098765432ZYXW10"}]
+    assert result["roles"] == [
+        {"name": "RoleB", "type": "credentials", "access_key_id": "AKIA1098765432ZYXW10", "available": True}
+    ]
     assert result["current_role"] == "RoleB"
     assert result["max_file_size"] == 1234
 

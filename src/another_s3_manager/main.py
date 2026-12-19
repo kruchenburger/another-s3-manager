@@ -2243,7 +2243,7 @@ def _config_view(config: Dict[str, Any], current_user: Dict[str, Any]) -> Dict[s
         if stored is not None:
             if unavailable is not None:
                 sanitized["unavailable_code"] = unavailable[0]
-            if is_admin:
+            if is_admin and role.get("name") not in env_role_names:
                 sanitized["sse_approved"] = role.get("name") in stored.approved_roles
                 if unavailable is not None:
                     sanitized["unavailable_reason"] = unavailable[1]

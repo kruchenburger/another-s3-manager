@@ -15,8 +15,12 @@ def test_round_trip():
         assert control_record.parse(record.dump()) == record
     assert json.loads(control_record.new("fresh").dump()) == VALID
     for target in ("c180a001", "c131a001"):
-        managed = control_record.ControlRecord("managed", "fresh", {"path": "x"}, target)
-        assert control_record.parse(managed.dump()) == managed
+        for mode, source in (
+            ("managed", None),
+            ("database", {"kind": "legacy-file", "sha256": "0a" * 32, "retirement": "pending"}),
+        ):
+            record = control_record.ControlRecord(mode, "legacy-database", source, target)
+            assert control_record.parse(record.dump()) == record
 
 
 @pytest.mark.parametrize(

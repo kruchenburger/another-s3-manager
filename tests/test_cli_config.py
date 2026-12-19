@@ -213,7 +213,7 @@ def test_nothing_changes_before_a_start_recorded_the_authority(run, write, tmp_p
 def test_looking_works_before_a_start_recorded_the_authority(run, tmp_path):
     status = json.loads(run("config", "status", "--json").out)
     assert (status["mode"], status["generation"]) == ("uninitialized", 0)
-    assert status["endpoint_policy"]["effective"] == "compatible"
+    assert status["endpoint_policy"]["effective"] == "strict"  # this schema was created new
     output = tmp_path / "export.json"
     run("config", "export", "--output", output)
     assert document.parse_interchange(output.read_bytes()).config["roles"][0]["name"] == "Default"

@@ -475,9 +475,11 @@ source_modules = [
     "another_s3_manager.web_base",
 ]
 forbidden_modules = [
+    "another_s3_manager.configuration.bootstrap",
     "another_s3_manager.configuration.document",
     "another_s3_manager.configuration.protection",
     "another_s3_manager.configuration.service",
+    "another_s3_manager.configuration.source_file",
 ]
 # Reaching the internals through the package root is the point of the public API.
 allow_indirect_imports = true
@@ -520,8 +522,10 @@ name = "Configuration document rules reach no ORM, file access, stateful module 
 type = "forbidden"
 source_modules = ["another_s3_manager.configuration.document"]
 forbidden_modules = [
+    "another_s3_manager.configuration.bootstrap",
     "another_s3_manager.configuration.protection",
     "another_s3_manager.configuration.service",
+    "another_s3_manager.configuration.source_file",
     "another_s3_manager.config",
     "another_s3_manager.constants",
     "another_s3_manager.access",
@@ -563,7 +567,9 @@ name = "Configuration protection reaches no adapter, ORM, S3 client, stateful mo
 type = "forbidden"
 source_modules = ["another_s3_manager.configuration.protection"]
 forbidden_modules = [
+    "another_s3_manager.configuration.bootstrap",
     "another_s3_manager.configuration.service",
+    "another_s3_manager.configuration.source_file",
     "another_s3_manager.config",
     "another_s3_manager.constants",
     "another_s3_manager.access",

@@ -121,9 +121,9 @@ def test_an_edit_keeps_the_grants_and_a_returning_name_revives_them():
     write({"roles": [ROLE, {**ROLE, "name": "Other"}]})
     user = users.create_user("ann", "x", allowed_roles=["Files"])
     write({"roles": [{**ROLE, "name": "Other"}]})
-    assert access.granted_roles(user, config.load_config()) == []
+    assert access.allowed_roles(user, config.load_config()) == []
     write({"roles": [ROLE]})
-    assert access.granted_roles(users.get_user_by_username("ann"), config.load_config()) == ["Files"]
+    assert access.allowed_roles(users.get_user_by_username("ann"), config.load_config()) == ["Files"]
 
 
 def test_references_are_resolved_in_memory_only(monkeypatch):

@@ -173,7 +173,8 @@ def test_serve_refuses_an_http_sse_c_endpoint_with_exit_1(tmp_path):
     )
     output = result.stdout + result.stderr
     assert result.returncode == 1, output
-    assert "config.json: role 'ssec': endpoint: SSE-C sends the key with every request; use an HTTPS endpoint" in output
+    reason = "role 'ssec': endpoint: SSE-C sends the key with every request; use an HTTPS endpoint"
+    assert f"The managed configuration file: {reason}" in output
     assert "CRITICAL" in output
     assert "Traceback" not in output and "file-secret-9c1e" not in output
 

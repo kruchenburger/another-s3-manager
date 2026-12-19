@@ -110,7 +110,7 @@ def test_a_save_stores_no_env_role(config, env, caplog, monkeypatch):
     import_settings(monkeypatch)
     actor = users.create_user("boss", "hash", is_admin=True, must_change_password=False)
     with caplog.at_level(logging.INFO):
-        config.publish_web_update({**config.load_config(), "max_client_load": 7}, actor=actor, expected_generation=None)
+        config.publish_web_update({**as_shown(config), "max_client_load": 7}, actor=actor, expected_generation=None)
     saved = rows()[2]
     assert names(json.loads(saved)["config"]) == ["Files"] and json.loads(saved)["config"]["max_client_load"] == 7
     assert SECRET not in saved and "smokeadmin" not in saved
@@ -209,6 +209,13 @@ def test_env_change_takes_effect_on_next_read_without_cache_reset(config, env, m
     assert names(config.load_config()) == ["Files"]
 
 
+def as_shown(config):
+    """The settings as GET shows them: environment roles included, every secret left out."""
+    settings = dict(config.load_config(force_reload=True))
+    hidden = config.ROLE_SECRET_FIELDS
+    return {**settings, "roles": [{k: v for k, v in role.items() if k not in hidden} for role in settings["roles"]]}
+
+
 UNNUMBERED = {"ACCESS_KEY_ID": "AK", "SECRET_ACCESS_KEY": "unnumbered-secret-value"}
 
 
@@ -218,7 +225,7 @@ def test_save_keeps_untouched_placeholder_hidden_by_env_default(config, monkeypa
     actor = users.create_user("boss", "hash", is_admin=True, must_change_password=False)
     for key, value in UNNUMBERED.items():
         monkeypatch.setenv(key, value)
-    loaded = config.load_config(force_reload=True)
+    loaded = as_shown(config)
     assert loaded["roles"][0]["description"] == "Set by environment variables (unnumbered)"
     # The SPA sends file roles only; a load -> save round trip carries the env role.
     for payload_roles in ([FILE_ROLE, {"name": "New", "type": "default"}], loaded["roles"]):
@@ -234,6 +241,6 @@ def test_save_without_placeholder_does_not_invent_one(config, monkeypatch):
     actor = users.create_user("boss", "hash", is_admin=True, must_change_password=False)
     for key, value in UNNUMBERED.items():
         monkeypatch.setenv(key, value)
-    changed = {**config.load_config(force_reload=True), "max_client_load": 7}
+    changed = {**as_shown(config), "max_client_load": 7}
     config.publish_web_update(changed, actor=actor, expected_generation=None)
     assert names(json.loads(rows()[2])["config"]) == ["Files"]
