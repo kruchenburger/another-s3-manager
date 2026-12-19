@@ -99,18 +99,52 @@ def retire(path: Path, sha256: str) -> Literal["retired", "retained"]:
     except (OSError, document.OperatorRefusal):
         return "retained"
     try:
+        # Before the rename: the backup holds plaintext credentials from its first moment.
+        path.chmod(0o600)
+    except OSError as error:
+        logger.warning("The permissions of %s could not be restricted (%s)", path, os_problem(error))
+    try:
         os.replace(path, backup)
     except OSError as error:
         # For example a file that is mounted on its own.
-        backup.unlink(missing_ok=True)
         logger.warning("%s could not be renamed (%s)", path, os_problem(error))
+        _remove_placeholder(backup)
         return "retained"
-    try:
-        backup.chmod(0o600)
-    except OSError as error:
-        logger.warning("The permissions of %s could not be restricted (%s)", backup, os_problem(error))
+    if not _has_digest(backup, sha256):
+        _put_back(path, backup)
+        return "retained"
     logger.info("The imported configuration file %s is now %s", path.name, backup.name)
     return "retired"
+
+
+def _remove_placeholder(backup: Path) -> None:
+    try:
+        backup.unlink(missing_ok=True)
+    except OSError as error:
+        logger.warning("The empty file %s could not be removed (%s)", backup, os_problem(error))
+
+
+def _has_digest(path: Path, sha256: str) -> bool:
+    try:
+        return digest(read_operator_file(path)) == sha256
+    except (OSError, document.OperatorRefusal):
+        return False
+
+
+def _put_back(path: Path, backup: Path) -> None:
+    """The file was replaced just before the rename, so somebody else's file was moved."""
+    try:
+        os.link(backup, path)  # unlike a rename it never replaces what is there by now
+        backup.unlink()
+    except OSError as error:
+        logger.warning(
+            "%s was replaced while it was being retired. The replacement is now %s and could not be moved back (%s)",
+            path,
+            backup,
+            os_problem(error),
+        )
+    else:
+        logger.warning("%s was replaced while it was being retired. The replacement was left in place", path)
 
 
 def _reserve_backup(path: Path) -> Path:

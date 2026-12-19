@@ -52,7 +52,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 
 import another_s3_manager.config as config_module
-from another_s3_manager import move_jobs, schema, storage, web_base
+from another_s3_manager import control_record, move_jobs, schema, storage, web_base
 from another_s3_manager import users as users_module
 from another_s3_manager.auth import (
     apply_oidc_cookie_operations,
@@ -289,8 +289,6 @@ def run_startup_tasks() -> None:
     #    `uvicorn.access` logger by the time we attach the filter.
     install_access_log_filter()
 
-    _warn_legacy_config_location()
-
     # s3manager-compatible environment (ASM-62): refusals stop startup before anything is
     # served; names, booleans and enumerated settings only are logged, never a secret.
     refuse_invalid_s3manager_env()  # already passed at import; repeated for a changed environment
@@ -309,19 +307,23 @@ def run_startup_tasks() -> None:
         install_access_log_filter(base_path)  # replaces the step-0 filter: /teamx/health is noise too
     _refuse_public_url_outside_base(base_path)
 
-    # 1. Location, source and schema. A source that can't be imported is refused before the schema
-    #    changes, so the previous release can still start.
+    # 1. Location, source, key and schema. A source or a key that can't be used is refused before the
+    #    schema changes, so the previous release can still start.
     try:
         resolve_data_dir()
         schema.check_startup_database()
         access_service.check_startup_names(role["name"] for role in compat.roles)
-        if (recorded := _recorded_mode()) is not None:
-            config_module.check_startup(recorded)
     except (LocationError, schema.DatabaseStartupError, config_module.StoredNameInvalid) as error:
         logger.critical("%s", str(error))
         raise SystemExit(1) from None
-    except config_module.DocumentError as error:
-        _refuse_configuration(error)
+    try:
+        found = schema.startup_control()
+    except schema.DatabaseStartupError:
+        found = None  # the schema step explains the problem
+    else:
+        _check_configuration(found)
+    if config_module.CONFIG_FILE == config_module.LEGACY_CONFIG_FILE:
+        _warn_legacy_config_location()
     if compat.active:
         for line in compat.warnings:
             logger.warning("s3manager environment: %s", line)
@@ -338,24 +340,31 @@ def run_startup_tasks() -> None:
     except Exception:
         logger.critical("alembic upgrade failed", exc_info=True)
         raise
+    if found is None:
+        # The database could not be inspected a moment ago. No start skips the check.
+        try:
+            found = schema.startup_control()
+        except schema.DatabaseStartupError as error:
+            logger.critical("%s", str(error))
+            raise SystemExit(1) from None
+        _check_configuration(found)
+    # Of an installation older than 2.0: its previous release may be wanted back.
+    old_installation = found.control.origin != control_record.FRESH
 
     # 2. The configuration authority: follow the recorded one, or record it and import the 1.x file.
     try:
         config_module.activate(clear_s3_clients_cache)
     except config_module.DocumentError as error:
-        _refuse_configuration(error)
+        _refuse_start(error.reason, old_installation)
     except config_module.ConfigInvalid as error:
-        logger.critical("The stored configuration can't be used: %s", str(error))
-        raise SystemExit(1) from None
+        _refuse_start(f"The stored configuration can't be used: {error}", old_installation)
     try:
         access_service.startup_roles()
     except config_module.StoredNameInvalid as error:
-        logger.critical("%s", str(error))
-        raise SystemExit(1) from None
+        _refuse_start(str(error), old_installation)
     except config_module.ConfigInvalid:
         pass  # Other invalid content keeps answering with the reason until it is fixed.
     _check_and_log_role_settings()
-    refuse_invalid_role_encryption()
 
     # 3. Legacy JSON → SQLite migration (idempotent)
     try:
@@ -363,19 +372,19 @@ def run_startup_tasks() -> None:
 
         migrate_json_if_needed()
     except ValueError as error:
-        logger.critical(
-            "Legacy users.json or bans.json cannot be imported: %s. Fix or delete the file manually, then restart.",
-            error,
+        _refuse_start(
+            f"Legacy users.json or bans.json cannot be imported: {error}. Fix or delete the file manually, then "
+            "restart.",
+            old_installation,
         )
-        sys.exit(1)
     except Exception as error:
         # Serving now would offer a seeded default admin instead of the accounts still in the files.
         # The type alone: a database error's text can quote password hashes.
-        logger.critical(
-            "Importing users.json and bans.json failed (%s). Nothing was imported; fix the cause, then restart.",
-            type(error).__name__,
+        _refuse_start(
+            f"Importing users.json and bans.json failed ({type(error).__name__}). Nothing was imported; fix the "
+            "cause, then restart.",
+            old_installation,
         )
-        sys.exit(1)
 
     _report_dangling_role_grants()
     _warn_default_placeholder_yielded()
@@ -410,8 +419,7 @@ def run_startup_tasks() -> None:
 
     # s3manager had no sign-in, so a swapped deployment must not open with a public default.
     if compat.active and access_service.admin_password_is_default():
-        logger.critical(_compat_default_admin_refusal())
-        sys.exit(1)
+        _refuse_start(_compat_default_admin_refusal(), old_installation)
 
     if os.getenv("ADMIN_PASSWORD", DEFAULT_ADMIN_PASSWORD) == DEFAULT_ADMIN_PASSWORD:
         logger.warning(
@@ -421,17 +429,25 @@ def run_startup_tasks() -> None:
         )
 
 
-def _recorded_mode() -> str | None:
-    """The configuration mode this database records; None when the schema step has to explain a problem."""
+def _check_configuration(found: schema.StartupControl) -> None:
+    """Refuse a configuration source or a key that the next steps could not use."""
     try:
-        recorded = schema.database_status().configuration
-    except schema.DatabaseStartupError:
-        return None
-    return "uninitialized" if recorded is None else recorded.mode
+        config_module.check_startup(found.control)
+    except config_module.DocumentError as error:
+        # A first 2.0 start that stopped after the schema step, not an ASM that runs 2.0 already.
+        unfinished = found.upgraded and found.control.mode == "uninitialized"
+        _refuse_start(error.reason, unfinished and found.control.origin != control_record.FRESH)
 
 
-def _refuse_configuration(error: "config_module.DocumentError") -> NoReturn:
-    logger.critical("%s", error.reason)
+_BACK_TO_PREVIOUS_RELEASE = (
+    "The database schema is already upgraded, so ASM 1.8 does not start on it. To go back instead, stop ASM and "
+    f"run: asm db downgrade --to {control_record.DOWNGRADE_TARGETS[0]} --yes"
+)
+
+
+def _refuse_start(message: str, upgraded: bool) -> NoReturn:
+    """`upgraded`: the schema of an older installation was changed, so the message names the way back."""
+    logger.critical("%s", f"{message}\n{_BACK_TO_PREVIOUS_RELEASE}" if upgraded else message)
     raise SystemExit(1) from None
 
 
@@ -441,7 +457,11 @@ def _check_and_log_role_settings() -> None:
         config = load_config(force_reload=True)
         policy = config_module.storage_endpoint_policy()
     except config_module.ConfigInvalid as error:
-        logger.error("The configuration can't be used, so ASM answers with errors until it is fixed: %s", error)
+        logger.error(
+            "The %s can't be used, so ASM answers with errors until it is fixed: %s",
+            config_module.authority_name(),
+            error,
+        )
         return
     roles = config.get("roles", [])
     unavailable = getattr(config, "unavailable_roles", {})
@@ -476,22 +496,6 @@ def _check_and_log_role_settings() -> None:
             name,
             variable,
         )
-
-
-def refuse_invalid_role_encryption() -> None:
-    """Stop with one CRITICAL line when the encryption of a role in a managed file is unsafe or malformed.
-
-    A missing key is only a warning (`_check_and_log_role_settings`); that role refuses its requests.
-
-    Runs in startup, before uvicorn, so the refusal is a plain exit 1 (no lifespan traceback).
-    The text names the role and the variable or field, never a key or key ID; it is logged as
-    a string so the log redaction filter sees the final text.
-    """
-    try:
-        config_module.check_managed_roles_encryption()
-    except ValueError as error:
-        logger.critical("The managed configuration file: %s", str(error))
-        sys.exit(1)
 
 
 def _compat_default_admin_refusal() -> str:

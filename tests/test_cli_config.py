@@ -781,6 +781,18 @@ def test_switching_to_managed_and_back(run, write, monkeypatch):
     assert (user["allowed_roles"], user["default_role"]) == (["Plain", "Returning", "Vault"], "Returning")
 
 
+def test_a_switch_after_an_import_leaves_a_record_that_still_starts(run):
+    """Where the first configuration came from belongs to database mode; a managed record with it is refused."""
+    imported = {"kind": "legacy-file", "sha256": "0a" * 32, "retirement": "retired"}
+    record = control_record.ControlRecord("database", control_record.LEGACY_DATABASE, imported)
+    write_rows(document.StoredDocument({"roles": [TEAM]}), control=record.dump())
+    config.CONFIG_FILE.write_text(json.dumps(settings(TEAM)), encoding="utf-8")
+    run("config", "switch-mode", "managed", "--from", config.CONFIG_FILE, "--yes")
+    (control,) = table()
+    assert control_record.parse(control[2]) == control_record.ControlRecord("managed", control_record.LEGACY_DATABASE)
+    assert json.loads(run("config", "status", "--json").out)["mode"] == "managed"
+
+
 @pytest.mark.parametrize("change", ["replaced", "removed"])
 @pytest.mark.parametrize("mode", ["managed", "database"])
 def test_a_managed_file_changed_during_the_confirmation_stops_the_switch(run, write, mode, change):
@@ -818,6 +830,21 @@ def test_a_managed_switch_is_refused_when_a_role_could_not_be_used(run):
     config.CONFIG_FILE.write_text(json.dumps(settings({**KEYED, "secret_access_key": "${ASM_NOT_SET}"})))
     refused = run("config", "switch-mode", "managed", "--from", config.CONFIG_FILE, "--yes", code=1)
     assert "ASM_NOT_SET is not set in the environment" in refused.err and table() == before
+
+
+def test_a_broken_customer_key_costs_only_its_role(run, tmp_path, monkeypatch):
+    """An unrelated change is applied; the role keeps what is stored."""
+    monkeypatch.setenv("ASM_SSE_KEY_VAULT", "k" * 31)
+    store_pinned(monkeypatch)
+    before = stored_roles()
+    path = tmp_path / "edited.json"
+    run("config", "export", "--output", path)
+    edited = {**json.loads(path.read_text(encoding="utf-8")), "max_client_load": 77}
+    path.write_text(json.dumps(edited), encoding="utf-8")
+    run("config", "apply", "--from", path, "--force", "--yes")
+    assert stored_document()["config"]["max_client_load"] == 77 and stored_roles() == before
+    (broken,) = json.loads(run("config", "status", "--json").out)["unavailable_roles"]
+    assert broken["role"] == "Vault" and "exactly 32 bytes" in broken["reason"]
 
 
 # --- rekey and recover ---
@@ -906,6 +933,27 @@ def test_rollback_export_is_a_complete_1_8_file(run, tmp_path, monkeypatch):
     assert vault == {**VAULT, "secret_access_key": SECRET}
     assert plain["allowed_buckets"] is None
     assert run(*command, "--yes", code=1).err.rstrip() == "The output file already exists. Choose a new file."
+
+
+def rollback_warning(origins):
+    return (
+        "Warning: ASM 1.8 allows storage on private addresses unless its environment forbids it. To keep them "
+        f"refused, start it with ASM_ALLOWED_STORAGE_ORIGINS={origins}\n"
+    )
+
+
+@pytest.mark.parametrize("value", [None, "none", "http://10.0.0.5:9000"])
+@pytest.mark.parametrize("mode", ["database", "managed"])
+def test_rollback_says_how_1_8_stays_strict(run, tmp_path, monkeypatch, mode, value):
+    if mode == "database":
+        store(TEAM)
+    else:
+        write_rows(None, control=MANAGED)
+        config.CONFIG_FILE.write_text(json.dumps(settings(TEAM)), encoding="utf-8")
+    if value is not None:
+        monkeypatch.setenv("ASM_ALLOWED_STORAGE_ORIGINS", value)
+    result = run("config", "prepare-rollback", "--to", "1.8", "--output", tmp_path / "rollback.json", "--yes")
+    assert result.err.startswith(rollback_warning(value or "none") + "Source generation: ")
 
 
 def test_rollback_refuses_what_1_8_would_read_differently(run, tmp_path, monkeypatch):

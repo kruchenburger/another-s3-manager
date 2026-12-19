@@ -44,7 +44,6 @@ VAULT = {
 }
 FRESH, UPGRADED = control_record.FRESH, control_record.LEGACY_DATABASE
 BOTH = pytest.mark.parametrize("origin", [FRESH, UPGRADED])
-SWITCH = "The requested mode differs from the recorded mode. Stop ASM and run asm config switch-mode."
 needs_permissions = pytest.mark.skipif(
     sys.platform == "win32" or getattr(os, "geteuid", lambda: 1)() == 0, reason="needs file permissions that apply"
 )
@@ -68,6 +67,30 @@ def installed(origin):
 def write(*roles, **settings):
     config.CONFIG_FILE.write_text(json.dumps({"roles": list(roles), **settings}), encoding="utf-8")
     return config.CONFIG_FILE.read_bytes()
+
+
+def packaged(monkeypatch, tmp_path, *roles):
+    """S3_FILE_MANAGER_CONFIG names a path without a file, so 1.x reads the one inside the package."""
+    mounted, package = tmp_path / "mount" / "config.json", tmp_path / "package" / "config.json"
+    for path in (mounted, package):
+        path.parent.mkdir()
+    monkeypatch.setenv("S3_FILE_MANAGER_CONFIG", str(mounted))
+    for module in (constants, config):
+        monkeypatch.setattr(module, "LEGACY_CONFIG_FILE", package)
+    put(package, *roles)
+    return mounted, package
+
+
+def put(path, *roles):
+    path.write_text(json.dumps({"roles": list(roles)}), encoding="utf-8")
+
+
+def restart(monkeypatch, mode=None):
+    """`start` in a process that also decides again which file there is."""
+    chosen = constants._resolve_config_file()
+    for module in (constants, config):
+        monkeypatch.setattr(module, "CONFIG_FILE", chosen)
+    start(monkeypatch, mode)
 
 
 def start(monkeypatch, mode=None, *, retire=True):
@@ -205,17 +228,24 @@ def test_managed_mode_can_be_chosen_for_a_writable_file(monkeypatch):
 
 @needs_permissions
 @BOTH
-def test_database_mode_imports_a_read_only_file_and_leaves_it(monkeypatch, caplog, origin):
+def test_database_mode_imports_a_read_only_file_and_never_touches_it(monkeypatch, caplog, origin):
     installed(origin)
     content = write(TEAM)
     read_only()
     start(monkeypatch, "database")
-    assert control().mode == "database" and control().source["retirement"] == "retained"
+    assert control().mode == "database" and control().source["retirement"] == "kept"
     assert config.CONFIG_FILE.read_bytes() == content and backups() == []
     assert stat.S_IMODE(config.CONFIG_FILE.stat().st_mode) == stat.S_IREAD
+    assert "is read-only, so it stays where it is" in caplog.text and "could not be retired" not in caplog.text
     stored = rows()
     start(monkeypatch)  # the variable is still set
     assert rows() == stored and role("Team")
+    # Writable later, for example as another kind of mount: it is still the operator's file.
+    config.CONFIG_FILE.chmod(0o644)
+    start(monkeypatch, "auto")
+    assert rows() == stored and control().source["retirement"] == "kept"
+    assert config.CONFIG_FILE.read_bytes() == content and backups() == []
+    assert stat.S_IMODE(config.CONFIG_FILE.stat().st_mode) == 0o644
 
 
 @BOTH
@@ -307,20 +337,60 @@ def test_a_stored_configuration_and_a_read_only_file_are_ambiguous(monkeypatch):
     start(monkeypatch)
     write(KEYED)
     read_only()
-    message = refusal(monkeypatch)
-    assert "ASM_CONFIG_MODE=database" in message and "switch to managed mode" in message
+    assert refusal(monkeypatch) == (
+        "The configuration file is read-only, but this database uses database mode. Set ASM_CONFIG_MODE=database to "
+        "ignore it, or stop ASM and switch to managed mode: asm config switch-mode managed --from "
+        f"{config.CONFIG_FILE}"
+    )
     start(monkeypatch, "database")
     assert role("Team")
 
 
-@needs_permissions
-def test_the_file_inside_the_package_is_nobodys_choice(monkeypatch):
-    write(TEAM)
-    start(monkeypatch)
-    write(KEYED)
-    read_only()
-    monkeypatch.setattr(config, "legacy_config_in_use", lambda: True)
-    start(monkeypatch)
+def test_the_file_inside_the_package_is_imported_once(monkeypatch, tmp_path):
+    mounted, package = packaged(monkeypatch, tmp_path, TEAM, KEYED)
+    restart(monkeypatch)
+    assert control().source["kind"] == "package-file" and control().source["retirement"] == "retired"
+    assert not package.exists() and role("Keyed")["secret_access_key"] == SECRET
+    # The plaintext that stays is the backup beside the package file.
+    assert config.source_warnings() == ["PLAINTEXT_BACKUP"]
+    stored = rows()
+    # A new image brings its own file. Nobody selected it, so it is neither ignored nor ambiguous.
+    put(package, {**TEAM, "name": "Other"})
+    package.chmod(stat.S_IREAD)
+    restart(monkeypatch)
+    assert rows() == stored and config.CONFIG_FILE == mounted
+    assert role("Team") and "SOURCE_IGNORED" not in config.source_warnings()
+
+
+def test_an_installation_managed_by_the_package_file_keeps_it(monkeypatch, tmp_path):
+    mounted, package = packaged(monkeypatch, tmp_path, TEAM)
+    restart(monkeypatch, "managed")
+    assert control() == control_record.ControlRecord("managed", FRESH, {"kind": "package-file"})
+    restart(monkeypatch)
+    assert config.CONFIG_FILE == package and role("Team")
+    # As the startup warning asks: the operator moves the file to the configured path.
+    put(mounted, KEYED)
+    restart(monkeypatch)
+    assert config.CONFIG_FILE == mounted and role("Keyed")
+    assert control() == control_record.ControlRecord("managed", FRESH)
+    # From then on the old file never comes back.
+    mounted.unlink()
+    restart(monkeypatch)
+    with pytest.raises(configuration.ConfigInvalid):
+        config.load_config()
+
+
+def test_a_lost_managed_file_is_never_replaced_by_the_package_file(monkeypatch, tmp_path):
+    mounted, package = packaged(monkeypatch, tmp_path, KEYED)
+    put(mounted, TEAM)
+    restart(monkeypatch, "managed")
+    assert control() == control_record.ControlRecord("managed", FRESH) and role("Team")
+    mounted.unlink()
+    restart(monkeypatch)
+    assert config.CONFIG_FILE == mounted
+    with pytest.raises(configuration.ConfigInvalid):
+        config.load_config()
+    put(mounted, TEAM)
     assert role("Team")
 
 
@@ -334,7 +404,11 @@ def test_another_mode_than_the_recorded_one_needs_the_console(monkeypatch, recor
         config.CONFIG_FILE.unlink(missing_ok=True)
     else:
         write(KEYED)
-    assert refusal(monkeypatch, requested) == f"{SWITCH}\nRecorded mode: {recorded}"
+    assert refusal(monkeypatch, requested) == (
+        f"ASM_CONFIG_MODE={requested} differs from the recorded mode, {recorded}. Set ASM_CONFIG_MODE={recorded}. "
+        f"To really change the mode, stop ASM and run: asm config switch-mode {requested} --from "
+        f"{config.CONFIG_FILE if requested == 'managed' else 'FILE'}"
+    )
     assert (control(), generation(), has_document()) == before
 
 
@@ -349,8 +423,9 @@ def test_managed_mode_never_falls_back(monkeypatch, mode, content):
     else:
         config.CONFIG_FILE.write_text(content, encoding="utf-8")
     start(monkeypatch, mode)
-    with pytest.raises(configuration.ConfigInvalid):
+    with pytest.raises(configuration.ConfigInvalid) as error:
         config.load_config()
+    assert str(config.CONFIG_FILE) not in error.value.public_message()  # the web and MCP answer
     assert control().mode == "managed" and not has_document()
     assert config.CONFIG_FILE.exists() is (content is not None)
     write(KEYED)
@@ -637,6 +712,60 @@ def test_a_file_that_can_not_be_renamed_is_reported_and_tried_again(monkeypatch,
     assert control().source["retirement"] == "retired" and not config.CONFIG_FILE.exists()
 
 
+def test_a_placeholder_that_can_not_be_removed_does_not_stop_the_start(monkeypatch, caplog):
+    write(TEAM)
+
+    def refuse(*_args, **_kwargs):
+        raise OSError(16, "Device or resource busy")
+
+    start(monkeypatch, retire=False)
+    with monkeypatch.context() as patch:
+        patch.setattr(source_file.os, "replace", refuse)
+        patch.setattr(source_file.Path, "unlink", refuse)
+        config.retire_imported_source()
+    assert control().source["retirement"] == "retained" and config.CONFIG_FILE.exists()
+    assert "could not be removed" in caplog.text
+
+
+@contextmanager
+def replaced_before_the_rename(monkeypatch, *, occupied=False):
+    """Somebody puts another file there after ASM compared it, and with `occupied` one more after the move."""
+    rename = os.replace
+
+    def race(path, backup):
+        put(path, KEYED)
+        rename(path, backup)
+        if occupied:
+            put(path, {**TEAM, "name": "Newest"})
+
+    with monkeypatch.context() as patch:
+        patch.setattr(source_file.os, "replace", race)
+        yield
+
+
+def test_a_replacement_that_was_moved_by_mistake_goes_back(monkeypatch, caplog):
+    write(TEAM)
+    start(monkeypatch, retire=False)
+    with replaced_before_the_rename(monkeypatch):
+        config.retire_imported_source()
+    assert json.loads(config.CONFIG_FILE.read_bytes())["roles"] == [KEYED] and backups() == []
+    assert "was replaced while it was being retired. The replacement was left in place" in caplog.text
+    start(monkeypatch)
+    assert config.CONFIG_FILE.exists() and role("Team") and control().source["retirement"] == "retired"
+
+
+def test_a_moved_replacement_never_overwrites_a_newer_file(monkeypatch, caplog):
+    write(TEAM)
+    start(monkeypatch, retire=False)
+    with replaced_before_the_rename(monkeypatch, occupied=True):
+        config.retire_imported_source()
+    assert json.loads(config.CONFIG_FILE.read_bytes())["roles"][0]["name"] == "Newest"
+    (moved,) = backups()
+    backup = config.CONFIG_FILE.with_name(moved)
+    assert json.loads(backup.read_bytes())["roles"] == [KEYED]
+    assert f"The replacement is now {backup} and could not be moved back" in caplog.text
+
+
 def test_no_older_backup_is_replaced(monkeypatch):
     older = config.CONFIG_FILE.with_name("config.json.migrated.bak")
     older.write_text("older")
@@ -647,14 +776,39 @@ def test_no_older_backup_is_replaced(monkeypatch):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="needs POSIX permissions")
-def test_the_backup_is_private(monkeypatch):
+def test_the_backup_is_private_from_its_first_moment(monkeypatch):
     write(KEYED)
-    start(monkeypatch)
+    config.CONFIG_FILE.chmod(0o644)
+    start(monkeypatch, retire=False)
+    moved, rename = [], os.replace
+
+    def record(path, backup):
+        moved.append(stat.S_IMODE(path.stat().st_mode))
+        rename(path, backup)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(source_file.os, "replace", record)
+        config.retire_imported_source()
+    assert moved == [0o600]
     backup = config.CONFIG_FILE.with_name("config.json.migrated.bak")
     assert stat.S_IMODE(backup.stat().st_mode) == 0o600
     assert config.source_warnings() == ["PLAINTEXT_BACKUP"]
     backup.unlink()
     assert config.source_warnings() == []
+
+
+def test_permissions_that_can_not_be_restricted_do_not_keep_the_file(monkeypatch, caplog):
+    write(KEYED)
+    start(monkeypatch, retire=False)
+
+    def refuse(*_args, **_kwargs):
+        raise PermissionError(1, "Operation not permitted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(source_file.Path, "chmod", refuse)
+        config.retire_imported_source()
+    assert control().source["retirement"] == "retired" and not config.CONFIG_FILE.exists()
+    assert "could not be restricted" in caplog.text
 
 
 def test_a_process_that_was_slower_follows_the_recorded_authority(monkeypatch):
