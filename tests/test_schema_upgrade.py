@@ -11,7 +11,7 @@ from alembic.config import Config
 from sqlalchemy import event, inspect, select, text
 from sqlalchemy.exc import DBAPIError
 
-from another_s3_manager import cli, constants, control_record, database, schema
+from another_s3_manager import cli, config, constants, control_record, database, schema
 from another_s3_manager.models import AppConfig, Base
 
 PREVIOUS = "c131a001"
@@ -739,7 +739,8 @@ def test_downgrade_refuses_stored_configuration(empty_database, capsys, case, ta
     control = control_record.ControlRecord("managed" if case == "mode" else "uninitialized", control_record.FRESH)
     write_control(empty_database, control, document=case == "document")
     assert run(capsys, "downgrade", "--to", target, "--yes", code=1) == (
-        "The database holds configuration, which this ASM version cannot downgrade."
+        "The database holds configuration, which the older release cannot read. Export it with asm config "
+        "prepare-rollback, then run the downgrade again with --config-file."
     )
     assert revision_of(empty_database) == HEAD
     assert control_of(empty_database) == control
@@ -754,3 +755,149 @@ def test_downgrade_refuses_an_unfinished_upgrade(empty_database, capsys):
     run(capsys, "migrate")
     run(capsys, "downgrade", "--to", BEFORE_CONFIG, "--yes")
     assert not has_app_config(empty_database)
+
+
+UNFINISHED_CONFIGURATION = (
+    "Configuration downgrade is incomplete. Keep ASM stopped and rerun the downgrade command with the same "
+    "configuration file."
+)
+MISMATCH = "The selected file does not match the current ASM 1.8 configuration export. Export again before downgrade."
+SETTINGS = {"roles": [{"name": "Default", "type": "default"}], "max_file_size": 2048}
+
+
+def store_configuration(engine, settings=SETTINGS, *, generation=3):
+    """Database mode as a running 2.0 leaves it."""
+    stored = {
+        "schema_version": 2,
+        "config": settings,
+        "protection": {"format": 1, "key_check": None, "endpoint_exception_tag": None, "sse_roles": {}},
+    }
+    control = control_record.ControlRecord("database", control_record.LEGACY_DATABASE)
+    table = AppConfig.__table__
+    with engine.begin() as conn:
+        conn.execute(table.delete())
+        conn.execute(table.insert().values(id=0, generation=generation, control=control.dump(), updated_by="console"))
+        conn.execute(
+            table.insert().values(
+                id=1, generation=generation, schema_version=2, document=json.dumps(stored), updated_by="console"
+            )
+        )
+
+
+def configured_release(engine, path, capsys):
+    """An installation with accounts, an OAuth grant, stored configuration and its 1.8 export at `path`."""
+    previous_release_schema(engine, BEFORE_CONFIG)
+    insert_grant(engine)
+    schema.ensure_schema()
+    store_configuration(engine)
+    assert cli.main(["config", "prepare-rollback", "--to", "1.8", "--output", str(path), "--yes"]) == 0
+    capsys.readouterr()
+
+
+CONFIGURED_INTERRUPTIONS = {
+    f"{name}-{target}": (*case, target)
+    for name, case in {
+        "mark-before": ("before", "UPDATE app_config", 1),
+        "mark-after": ("after", "UPDATE app_config", 1),
+        "revision-before": ("before", "UPDATE alembic_version", 1),
+        "revision-after": ("after", "UPDATE alembic_version", 1),
+        "grants-after": ("after", "DROP TABLE oauth_grants", 1),
+        "second-revision-after": ("after", "UPDATE alembic_version", 2),
+        "drop-before": ("before", "DROP TABLE app_config", 1),
+        "drop-after": ("after", "DROP TABLE app_config", 1),
+    }.items()
+    for target in (BEFORE_CONFIG, PREVIOUS)
+    # Only the way to 1.7.x passes a second revision and drops the grants.
+    if target == PREVIOUS or name not in ("grants-after", "second-revision-after")
+}
+
+
+@pytest.mark.parametrize(
+    "moment,statement,occurrence,target", CONFIGURED_INTERRUPTIONS.values(), ids=CONFIGURED_INTERRUPTIONS
+)
+def test_interrupted_downgrade_keeps_the_configuration(
+    empty_database, tmp_path, capsys, moment, statement, occurrence, target
+):
+    """Every step of the protocol: the stored configuration outlives it until the last one."""
+    engine = empty_database
+    path = tmp_path / "config-1.8.json"
+    configured_release(engine, path, capsys)
+
+    def check(query):
+        config.console().require_rollback_export(query, path)
+
+    with interrupted(moment, statement, occurrence):
+        schema.downgrade_schema(target, check_export=check)
+    command = ("downgrade", "--to", target, "--yes")
+    control = control_of(engine)
+    if control is not None:
+        started = statement != "UPDATE app_config"
+        assert control.mode == "database"
+        assert control.downgrade_target == (target if started else None)
+        assert count(engine, "app_config") == 2
+        if started:
+            for action in ("status", "migrate"):
+                assert run(capsys, action, code=1) == UNFINISHED_CONFIGURATION
+            assert refusal(schema.ensure_schema) == UNFINISHED_CONFIGURATION
+            assert run(capsys, *command, code=1) == UNFINISHED_CONFIGURATION
+        # A resumed run proves the export again before it goes on.
+        other = tmp_path / "other.json"
+        other.write_text(path.read_text(encoding="utf-8").replace("2048", "2049"), encoding="utf-8")
+        assert run(capsys, *command, "--config-file", str(other), code=1) == MISMATCH
+        assert control_of(engine) == control and count(engine, "app_config") == 2
+    run(capsys, *command, "--config-file", str(path), "--if-generation", "3")
+    assert revision_of(engine) == target and tables_of(engine) == schema._tables_at(target)
+    assert count(engine, "users") == 1
+    if target == BEFORE_CONFIG:
+        assert count(engine, "oauth_grants") == 1
+
+
+def test_downgrade_needs_the_current_export(empty_database, tmp_path, capsys):
+    engine = empty_database
+    path = tmp_path / "config-1.8.json"
+    configured_release(engine, path, capsys)
+    command = ("downgrade", "--to", BEFORE_CONFIG, "--yes", "--config-file")
+    assert run(capsys, *command, str(path), "--if-generation", "2", code=1) == (
+        "The stored configuration is at generation 3, not at the one this command expects. Inspect it and run the "
+        "command again. Nothing was changed."
+    )
+    repeated = tmp_path / "repeated.json"
+    repeated.write_text('{"roles": [], "roles": []}', encoding="utf-8")
+    assert run(capsys, *command, str(repeated), code=1) == "Configuration refused: an object repeats a key."
+    assert run(capsys, *command, str(tmp_path / "missing.json"), code=1).startswith("Cannot read ")
+    # Saved after the export: that change would be lost.
+    store_configuration(engine, {**SETTINGS, "max_file_size": 4096}, generation=4)
+    assert run(capsys, *command, str(path), code=1) == MISMATCH
+    assert revision_of(engine) == HEAD and control_of(engine).downgrade_target is None
+    # Only the content counts, not how the file is written.
+    exported = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps({**exported, "max_file_size": 4096}, sort_keys=True), encoding="utf-8")
+    assert run(capsys, *command, str(path)) == (
+        f"Schema downgraded from {HEAD} to {BEFORE_CONFIG}.\nDropped: app_config."
+    )
+
+
+def test_downgrade_from_managed_mode(empty_database, tmp_path, capsys, monkeypatch):
+    """The managed file is not what 1.8 reads, so the export is needed here too."""
+    engine = empty_database
+    schema.ensure_schema()
+    write_control(engine, control_record.ControlRecord("managed", control_record.FRESH))
+    managed = {"schema_version": 2, "roles": [{"name": "Team", "type": "profile", "profile_name": "team"}]}
+    config.CONFIG_FILE.write_text(json.dumps(managed), encoding="utf-8")
+    command = ("downgrade", "--to", BEFORE_CONFIG, "--yes", "--config-file")
+    assert run(capsys, *command, str(config.CONFIG_FILE), code=1) == MISMATCH
+    path = tmp_path / "config-1.8.json"
+    assert cli.main(["config", "prepare-rollback", "--to", "1.8", "--output", str(path), "--yes"]) == 0
+    run(capsys, *command, str(path))
+    assert json.loads(path.read_text(encoding="utf-8"))["roles"] == [{**managed["roles"][0], "allowed_buckets": None}]
+
+
+def test_downgrade_without_stored_configuration_takes_no_file(empty_database, tmp_path, capsys):
+    schema.ensure_schema()
+    path = tmp_path / "config-1.8.json"
+    path.write_text("{}", encoding="utf-8")
+    assert run(capsys, "downgrade", "--to", BEFORE_CONFIG, "--yes", "--config-file", str(path), code=1) == (
+        "The database holds no configuration, so there is no export to compare. Run the downgrade without "
+        "--config-file."
+    )
+    assert revision_of(empty_database) == HEAD and control_of(empty_database).downgrade_target is None

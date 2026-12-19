@@ -1,5 +1,6 @@
 """Copy a single read-only SQLite snapshot to a stopped ASM server database."""
 
+import os
 import re
 import sqlite3
 from collections.abc import Callable, Iterator, Mapping
@@ -13,7 +14,7 @@ from sqlalchemy import BigInteger, Boolean, Column, DateTime, Integer, String, T
 from sqlalchemy.dialects import mysql
 from sqlalchemy.orm import Session
 
-from another_s3_manager import constants, database, schema
+from another_s3_manager import configuration, constants, database, schema
 from another_s3_manager.models import Base
 
 _TABLES = tuple(
@@ -23,8 +24,8 @@ _TABLES = tuple(
 # Never copied: live refresh-token hashes must not move between databases. A replaced
 # target loses its rows with the users they belong to; users connect their apps again.
 _NOT_COPIED = (Base.metadata.tables["oauth_grants"],)
-# The schema's own bookkeeping travels with the accounts but is not data to count or
-# confirm: every target already has a control row of its own.
+# Travels with the accounts, byte for byte. Never counted: every target already has a control
+# row of its own, and stored configuration is named by its mode and generation.
 _CONFIG = Base.metadata.tables["app_config"]
 _BATCH = 500
 # Bytes each unbounded MySQL text type holds; PostgreSQL text has no practical bound.
@@ -116,7 +117,36 @@ def _rows(
         yield row
 
 
-def _preflight(cursor: sqlite3.Cursor, cutoff: datetime, text_bytes: Mapping[str, int] | None = None) -> dict[str, int]:
+def _check_source_config(cursor: sqlite3.Cursor, warn: Callable[[str], None] | None) -> None:
+    def query(sql):
+        return cursor.execute(sql).fetchall()
+
+    state = schema.app_config_state(query)
+    if state.downgrading:
+        raise CopyError("A schema downgrade of the source database did not finish. Finish it before copying.")
+    schema.require_control(state)
+    if state.dormant:
+        return
+    # The key this deployment uses: the one the copy must open with as well.
+    key_source = configuration.select_key_source(os.environ, constants.peek_db_path().parent)
+    try:
+        warnings = configuration.check_copyable(query, key_source)
+    except configuration.OperatorRefusal as error:
+        raise CopyError(error.reason) from None
+    except configuration.ConfigUnavailable as error:
+        raise CopyError(
+            f"The source database holds configuration that cannot be copied: {error}. Nothing was changed."
+        ) from None
+    for warning in warnings if warn else ():
+        warn(warning)
+
+
+def _preflight(
+    cursor: sqlite3.Cursor,
+    cutoff: datetime,
+    text_bytes: Mapping[str, int] | None = None,
+    warn: Callable[[str], None] | None = None,
+) -> dict[str, int]:
     if not cursor.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='alembic_version'").fetchone():
         raise CopyError("The source must be a SQLite database file.")
     revisions = cursor.execute("SELECT version_num FROM alembic_version").fetchmany(2)
@@ -128,10 +158,7 @@ def _preflight(cursor: sqlite3.Cursor, cutoff: datetime, text_bytes: Mapping[str
             f"The source database is at revision {revision}; this ASM version needs {database.SCHEMA_HEAD}. "
             "Start this ASM version once on the SQLite database, then run the copy again."
         )
-    state = schema.app_config_state(lambda sql: cursor.execute(sql).fetchall())
-    if state.downgrading:
-        raise CopyError("A schema downgrade of the source database did not finish. Finish it before copying.")
-    schema.require_dormant(state, "copy")
+    _check_source_config(cursor, warn)
     issues = []
     total = 0
 
@@ -231,20 +258,36 @@ def _verify(session: Session, cursor: sqlite3.Cursor, cutoff: datetime):
         _verify_table(session, cursor, cutoff, table)
 
 
-def _check_target_config(session: Session, replace: bool):
+def _check_target_config(session: Session, replace: bool, confirmed: schema.StoredConfiguration | None):
     """Only the bookkeeping row of an unused schema counts as empty. Read inside the copy transaction."""
-    state = schema.app_config_state(lambda sql: session.connection().exec_driver_sql(sql).all())
+
+    def query(sql):
+        return session.connection().exec_driver_sql(sql).all()
+
+    state = schema.app_config_state(query)
     if state.downgrading:
         raise CopyError("A schema downgrade of the target database did not finish. Finish it before copying.")
     if not replace and not state.dormant:
         raise CopyError("The target database already holds configuration. Pass --replace to delete it first.")
+    if replace and schema.stored_configuration(query, state) != confirmed:
+        raise CopyError(
+            "The configuration in the target database changed since you confirmed. Nothing was changed. "
+            "Run the copy again."
+        )
 
 
-def _transfer(session: Session, cursor: sqlite3.Cursor, cutoff: datetime, replace: bool, confirmed: dict[str, int]):
+def _transfer(
+    session: Session,
+    cursor: sqlite3.Cursor,
+    cutoff: datetime,
+    replace: bool,
+    confirmed: dict[str, int],
+    confirmed_config: schema.StoredConfiguration | None,
+):
     database.begin_write(session)
     counts = {table.name: session.scalar(select(func.count()).select_from(table)) for table in _TABLES}
     _check_counts(counts, replace, confirmed)
-    _check_target_config(session, replace)
+    _check_target_config(session, replace, confirmed_config)
     if replace:
         for table in (*_NOT_COPIED, *reversed(_TABLES)):
             with _writing(table, *_bounds(session, table)):
@@ -278,9 +321,15 @@ def copy_database(
     source: str | None,
     target: str | None,
     replace: bool,
-    confirm: Callable[[Path, str, dict[str, int], dict[str, int] | None], bool] | None,
+    confirm: Callable[[Path, str, dict[str, int], dict[str, int] | None, schema.StoredConfiguration | None], bool]
+    | None,
+    warn: Callable[[str], None] | None = None,
 ) -> dict[str, int]:
-    """Keep the source snapshot open through preflight, confirmation and verification."""
+    """Keep the source snapshot open through preflight, confirmation and verification.
+
+    `confirm` gets what a replacement deletes (the counts, and the stored configuration if there
+    is one); `warn` hears about roles that are copied although nobody can use them now.
+    """
     cutoff = datetime.now(UTC)
     url = database.resolve_database_url(override=target, require_target=True)
     if url.get_backend_name() == "sqlite":
@@ -298,7 +347,7 @@ def copy_database(
             if snapshot is None:
                 raise CopyError(f"No SQLite database at {path}.")
             cursor = snapshot.cursor
-            counts = _preflight(cursor, cutoff, _TEXT_BYTES.get(url.get_backend_name()))
+            counts = _preflight(cursor, cutoff, _TEXT_BYTES.get(url.get_backend_name()), warn)
             opened = True
             status = schema.database_status(url=url)
             if status.revision not in (None, database.SCHEMA_HEAD):
@@ -311,11 +360,12 @@ def copy_database(
             previous = dict(status.counts)
             confirmed = {table.name: previous.get(table.name, 0) for table in _TABLES}
             _check_counts(confirmed, replace)
-            if confirm and not confirm(path, database.database_target(url), counts, confirmed if replace else None):
+            deleted = (confirmed, status.configuration) if replace else (None, None)
+            if confirm and not confirm(path, database.database_target(url), counts, *deleted):
                 raise CopyError("Copy cancelled.")
             created = schema.ensure_schema(explicit=True, url=url) is None
             with database.migration_connection(url=url) as connection, Session(connection) as session, session.begin():
-                _transfer(session, cursor, cutoff, replace, confirmed)
+                _transfer(session, cursor, cutoff, replace, confirmed, status.configuration)
                 # A running ASM may have committed after the snapshot; those writes would be lost.
                 if snapshot.changed():
                     raise CopyError(_SOURCE_CHANGED)

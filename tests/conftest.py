@@ -60,6 +60,7 @@ DB_ENGINE_FILES = {
     "tests/access/test_access_configuration_races.py",
     "tests/configuration/test_configuration_publisher.py",
     "tests/configuration/test_configuration_snapshot.py",
+    "tests/test_cli_config.py",
 }
 DB_ENGINE_REQUIRED = {
     "tests/test_cli_db_copy.py::test_copy_and_authentication",
@@ -128,6 +129,21 @@ DB_ENGINE_REQUIRED = {
     "tests/test_cli_db_copy.py::test_control_row_travels[new]",
     "tests/test_cli_db_copy.py::test_control_row_travels[prepared]",
     "tests/test_cli_db_copy.py::test_initialized_target_needs_replace",
+    "tests/test_cli_db_copy.py::test_stored_configuration_travels_unchanged",
+    "tests/test_cli_db_copy.py::test_replacing_names_the_configuration_it_deletes[changed]",
+    "tests/test_cli_config.py::test_nothing_changes_while_config_json_is_the_authority",
+    "tests/test_cli_config.py::test_switching_to_managed_and_back",
+    "tests/test_schema_upgrade.py::test_downgrade_needs_the_current_export",
+    "tests/test_schema_upgrade.py::test_downgrade_from_managed_mode",
+    *{
+        f"tests/test_schema_upgrade.py::test_interrupted_downgrade_keeps_the_configuration[{case}-{target}]"
+        for case in ("mark-before", "mark-after", "revision-before", "revision-after", "drop-before", "drop-after")
+        for target in ("c180a001", "c131a001")
+    },
+    *{
+        f"tests/test_schema_upgrade.py::test_interrupted_downgrade_keeps_the_configuration[{case}-c131a001]"
+        for case in ("grants-after", "second-revision-after")
+    },
     "tests/test_cli_db.py::test_server_rejects_sqlite_history",
     *{
         f"tests/test_cli_db.py::test_broken_schema[{case}]"
