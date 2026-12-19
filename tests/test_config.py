@@ -553,12 +553,13 @@ def test_save_serializes_with_reload(monkeypatch, tmp_path):
     read_old = threading.Event()
     release = threading.Event()
     save_attempted = threading.Event()
-    original_load = json.load
+    original_loads = json.loads
 
-    def paused_load(file):
-        result = original_load(file)
-        read_old.set()
-        assert release.wait(5)
+    def paused_first_loads(text):
+        result = original_loads(text)
+        if not read_old.is_set():
+            read_old.set()
+            assert release.wait(5)
         return result
 
     class ObservedLock:
@@ -572,7 +573,7 @@ def test_save_serializes_with_reload(monkeypatch, tmp_path):
 
     original_lock = module.access.role_grants_lock
     monkeypatch.setattr(module.access, "role_grants_lock", ObservedLock())
-    monkeypatch.setattr(module.json, "load", paused_load)
+    monkeypatch.setattr(module.json, "loads", paused_first_loads)
 
     def save():
         try:
