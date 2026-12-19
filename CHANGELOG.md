@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-20
+
 ### Breaking changes
 
 - **Settings move from `config.json` into the database.** The first start imports a
@@ -131,7 +133,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Any change of the settings, such as a new secret key for a role, reconnects the
   roles on their next use. After an edit by hand of the secret key alone, ASM could
   keep using the old key until a restart.
-
 - **Settings → Download redacted config** replaces "Download config (JSON)". The
   file `config.redacted.json` leaves out every credential: secret access keys are
   omitted and a KMS key ID is only marked as set. It is not a backup.
@@ -1576,7 +1577,8 @@ in _s3_clients_cache` before indexing into it — two separate,
 - CSRF protection
 - Login attempt rate limiting
 
-[Unreleased]: https://github.com/kruchenburger/another-s3-manager/compare/v1.8.0...HEAD
+[Unreleased]: https://github.com/kruchenburger/another-s3-manager/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/kruchenburger/another-s3-manager/compare/v1.8.0...v2.0.0
 [1.8.0]: https://github.com/kruchenburger/another-s3-manager/compare/v1.7.1...v1.8.0
 [1.7.1]: https://github.com/kruchenburger/another-s3-manager/compare/v1.7.0...v1.7.1
 [1.7.0]: https://github.com/kruchenburger/another-s3-manager/compare/v1.6.0...v1.7.0
