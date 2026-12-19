@@ -10,53 +10,34 @@ container. Choose a server database if you already manage backups and access
 there. The same ASM image includes both server drivers.
 
 Run **one ASM instance** per database. [Move jobs](folders-and-move.md) live in
-memory. Keep `DATA_DIR` on a persistent volume for `config.json` and the
-generated `jwt_secret` even with a server database. Objects stay in S3.
+memory. Keep `DATA_DIR` on a persistent volume even with a server database: it
+holds the [configuration key](configuration.md#the-configuration-key), without which
+the stored credentials can't be read, and the generated `jwt_secret`. Objects
+stay in S3.
 
 ## Upgrade from 1.8.x
 
-The upgrade adds one internal table (schema `c200a001`) on every engine.
-Your settings stay in `config.json`, and accounts, tokens and connected MCP
-apps are untouched.
+Follow [Upgrade from 1.x](configuration.md#upgrade-from-1x): 2.0 moves the settings
+from `config.json` into this database. The schema gets one internal table
+(`c200a001`) on every engine. Accounts, tokens and connected MCP apps are
+untouched.
 
-- **Default.** Change the image tag and restart. ASM upgrades the schema on
-  start.
-- **`ASM_DB_MIGRATE_ON_START=false`.** Stop ASM, run `asm db migrate` with the
-  new image, then start it.
-
-Back up the database first. 1.8.x refuses to start on the new schema: to
-return to it, see [Going back](#going-back).
+Back up first. 1.8.x refuses to start on the new schema: to return to it, see
+[Going back](#going-back).
 
 ## Upgrade from 1.7.x
 
-1.8.0 adds one table, `oauth_grants` (schema `c180a001`), for MCP apps that
-users connect with SSO. It is the first upgrade that runs on PostgreSQL and
-MySQL as well as SQLite.
+The same steps. The upgrade also adds the table `oauth_grants`, for MCP apps that
+users connect by signing in.
 
-- **Default.** Change the image tag and restart. On start ASM upgrades the
-  schema under its migration lock and logs
-  `Schema upgraded from c131a001 to c180a001.` Nothing else changes.
-- **`ASM_DB_MIGRATE_ON_START=false`.** Startup refuses with
-  `The database schema is not up to date ...`. Stop ASM, run
-  `asm db migrate` with the 1.8.0 image, then start it.
+Before 1.7 the steps are the same too. `users.json` and `bans.json` of a pre-1.0
+installation are imported only on SQLite, both or not at all. If a file can't be
+read, ASM names it and does not start: fix or delete that file. A server
+installation warns and leaves the files alone, so start ASM once on SQLite with
+both URL variables unset, then [copy](#move-from-sqlite).
 
-To go back to 1.7.x, see [Going back](#going-back).
-
-## Upgrade from 1.4.2
-
-- **Keep SQLite.** Keep the same volume and change the published image tag to
-  `1.5.0`. Run `docker compose pull && docker compose up -d` or update the
-  Kubernetes image. The SQLite schema stays at `c131a001`. Read-only config
-  mounts and s3manager environment roles still work. Review the
-  [storage endpoint changes](endpoint-policy.md#upgrade-to-150).
-- **Move an existing installation.** [Copy the data](#move-from-sqlite)
-  before starting ASM on the server. Setting the URL alone selects a different
-  database. It leaves the old SQLite file in place.
-- **Legacy JSON files.** Only SQLite imports `users.json` and `bans.json`.
-  Start ASM once on SQLite with both URL variables unset, then copy. A server
-  installation warns and leaves the files alone. Accounts and bans are
-  imported together or not at all. If a file cannot be read, ASM names it and
-  does not start. Fix or delete that file and start again.
+Setting a database URL on an existing installation selects a different, empty
+database. [Copy the data](#move-from-sqlite) first.
 
 ## Choose a database
 
@@ -139,17 +120,20 @@ secret blocks in the self-hosting template and put the full URL in
 
 ## Move from SQLite
 
-Wait for moves to finish and [back up ASM](#backups). Keep `DATA_DIR`,
-`JWT_SECRET_KEY` (or `<DATA_DIR>/jwt_secret`), `COOKIE_SECURE` and the base
-path unchanged so web sessions and MCP tokens keep working. Keep the same
-`config.json` for role definitions.
+**Upgrade first.** The SQLite installation must already run the version you copy
+with. Coming from 1.x, start the new version once on SQLite and check it, then
+move.
 
-Prepare the [Compose secrets](#set-up-compose). Use the same 1.5.0 image
-for the copy and the subsequent start. The examples assume the published
-image pinned to `1.5.0` in `docker-compose.yml`. With the repository's
-source-based Compose file, check out the release and **replace `$C pull app`
-with `$C build app`**. A local build may report `asm dev`. Check that the
-copy command exists before stopping the old app.
+Wait for moves to finish and [back up ASM](#backups). Keep the same `DATA_DIR`
+volume: the copied credentials can only be read with the same
+[configuration key](configuration.md#the-configuration-key). Also keep
+`JWT_SECRET_KEY` (or `<DATA_DIR>/jwt_secret`), `COOKIE_SECURE` and the base path
+unchanged so web sessions and MCP tokens keep working.
+
+Prepare the [Compose secrets](#set-up-compose). Pin the image in
+`docker-compose.yml` to the version that runs now, and use it for the copy and the
+start. With the repository's source-based Compose file, check out the release and
+**replace `$C pull app` with `$C build app`**. A local build may report `asm dev`.
 
 Run the block for your engine in Bash. Check the target and counts before
 answering `y`. The last step runs only after a successful copy.
@@ -186,8 +170,8 @@ stays unchanged.
 If you started ASM on the server first, it may already contain an admin.
 Stop ASM, inspect the target and back it up. Only if you intend to delete
 all existing target data, repeat the copy step with
-`$C run --rm app asm db copy --replace`. Check the six counts in the prompt
-before confirming. Run `$C up -d` only after the copy succeeds.
+`$C run --rm app asm db copy --replace`. Check the counts and the stored
+configuration named in the prompt before confirming. Run `$C up -d` only after the copy succeeds.
 
 ### Copy options and refusals
 
@@ -196,7 +180,9 @@ asm db copy [--from <sqlite path>] [--to <URL>] [--replace] [--yes]
 ```
 
 Run with ASM stopped. The command copies users, grants, bans, tokens, SSO
-identities and unexpired login-ledger rows from SQLite into a server database.
+identities, unexpired login-ledger rows and the stored configuration from SQLite
+into a server database. In [managed mode](configuration.md#managed-file) the
+settings stay in your file.
 **Connected MCP apps are not copied**: users connect them again after the
 move. `--replace` also deletes the target's connected apps.
 
@@ -207,8 +193,8 @@ move. `--replace` also deletes the target's connected apps.
   copy (ASM still running), the copy is rolled back.
 - `--to` defaults to `DATABASE_URL_FILE` or `DATABASE_URL`. The Compose
   examples pass the URL through the mounted secret.
-- **`--replace` deletes existing data in all six target tables.** The prompt
-  shows the counts to be deleted. ASM rechecks them under the writer lock.
+- **`--replace` deletes the existing data and configuration in the target.** The
+  prompt shows what will be deleted. ASM rechecks them under the writer lock.
 - `--yes` skips confirmation. Without a TTY and without `--yes`, the command
   exits with code 2.
 
@@ -236,6 +222,9 @@ The following refusals exit with code 1 and leave target data unchanged.
 | Source is not a SQLite file           | `The source must be a SQLite database file.`                                                                                                              |
 | Source file missing                   | `No SQLite database at <path>.`                                                                                                                           |
 | Source not at this version's revision | `The source database is at revision <rev>; this ASM version needs c200a001. Start this ASM version once on the SQLite database, then run the copy again.` |
+| Source never started on 2.0           | `The source database has no recorded configuration mode yet. Start this ASM version once on the SQLite database, then run the copy again.` |
+| Key missing or wrong                  | `The configuration key is missing or does not match the source database, …` [Restore the key](configuration.md#if-the-key-is-lost) |
+| Target has configuration              | `The target database already holds configuration. Pass --replace to delete it first.` |
 | Preflight failed                      | `Cannot copy:` followed by the preflight lines                                                                                                            |
 | Target has rows and no `--replace`    | `The target database already has data (users <n>, api_tokens <m>). Pass --replace to delete it first.`                                                    |
 | Verification failed                   | `Copy verification failed for <table> (row <primary key>, column <name>). Nothing was changed.`                                                           |
@@ -264,8 +253,13 @@ Exit codes are 0 for success, 1 for refusal or failure and 2 for usage errors.
 ### Downgrade the schema
 
 ```text
-asm db downgrade --to <revision> [--yes]
+asm db downgrade --to <revision> [--config-file <file>] [--if-generation <n>] [--yes]
 ```
+
+**To return to an older release, follow [Going back](#going-back)**: this command is
+one of its steps. Once 2.0 has started on the database, it needs `--config-file`
+with the file that `asm config prepare-rollback` wrote. It compares the file with
+the current settings and refuses when they differ.
 
 Run with ASM **stopped**: the migration lock stops a concurrent startup
 migration, not a running server. `--to` accepts only older revisions that this
@@ -273,7 +267,7 @@ image knows; anything else is a usage error:
 
 | Revision   | For releases   | What is dropped                                                                     |
 | ---------- | -------------- | ----------------------------------------------------------------------------------- |
-| `c180a001` | 1.8.x          | The internal table `app_config`. No accounts, tokens or connected apps are lost     |
+| `c180a001` | 1.8.x          | The table `app_config` with the stored settings. No accounts, tokens or connected apps are lost |
 | `c131a001` | 1.3.1 to 1.7.x | Also `oauth_grants`: every connected MCP app is lost and its user connects it again |
 
 Accounts, personal MCP tokens, grants and SSO identities stay in both cases.
@@ -320,9 +314,11 @@ complete backup or select an empty database.
 ## Kubernetes
 
 Mount a Secret named `asm-db` with a `url` key containing the connection
-URL. Keep the existing `DATA_DIR` volume. Use one replica and a `Recreate`
-deployment strategy to avoid overlapping instances. Merge this fragment into
-the pod spec.
+URL. Keep the `DATA_DIR` volume: it holds the
+[configuration key](configuration.md#the-configuration-key). Use one replica and a
+`Recreate` deployment strategy to avoid overlapping instances. Merge this fragment
+into the pod spec. For the settings, see
+[Configuration on Kubernetes](configuration.md#kubernetes).
 
 ```yaml
 containers:
@@ -342,56 +338,95 @@ volumes:
 
 ## Backups
 
-Wait for moves to finish and stop ASM for a consistent backup. Save
-`DATA_DIR`, any separate `S3_FILE_MANAGER_CONFIG`, and the signing key
-securely. Include a dump of the server database with `pg_dump` or
-`mysqldump`. For live SQLite backups use `sqlite3 .backup`. Copying a
-running database file alone can miss committed WAL changes. Protect the
-backup like a credential and back up objects separately at the provider.
+Wait for moves to finish and stop ASM for a consistent backup. Save together:
+
+- **`DATA_DIR`**: the SQLite database, `config.key` and `jwt_secret`.
+- **With PostgreSQL or MySQL**: a dump with `pg_dump` or `mysqldump`, **and
+  `config.key`** from `DATA_DIR`. The dump alone has no usable storage credentials.
+- **Keys you pass yourself**: the content of `ASM_CONFIG_KEY_FILE` or
+  `ASM_CONFIG_KEY`, `JWT_SECRET_KEY` and the `ASM_SSE_KEY_…` variables.
+- **In [managed mode](configuration.md#managed-file)**: your configuration file.
+
+For live SQLite backups use `sqlite3 .backup`. Copying a running database file alone
+can miss committed WAL changes. A backup with its key is a credential: keep it as
+safe as one. Back up objects separately at the provider.
 
 ## Going back
 
-1. **To 1.8.x, any engine.** 1.8.x refuses to start on the newer schema. Stop
-   ASM, downgrade with the image you are leaving, then start 1.8.x on the same
-   data:
+Run the commands with the image you are leaving, with ASM **stopped**, and with the
+same volume and environment. The examples use the Compose service name `app`; with
+an overlay, pass the same `-f` files. On Kubernetes, use the pod
+[with ASM stopped](configuration.md#run-commands-with-asm-stopped).
 
-   ```bash
-   docker run --rm -v <data volume>:/app/data --entrypoint asm \
-     ghcr.io/kruchenburger/another-s3-manager:<newer version> db downgrade --to c180a001 --yes
-   ```
+### To 1.8.x
 
-   With a server database, pass the same `DATABASE_URL_FILE` or
-   `DATABASE_URL` as the app. Accounts, tokens and connected MCP apps stay.
+1.8.x refuses to start on the newer schema and reads its settings from
+`config.json`. [Back up](#backups) first. Then write that file and downgrade:
 
-2. **To 1.7.x, any engine.** 1.7.x refuses to start on a newer
-   schema. Stop ASM, downgrade with the image you are leaving, then start
-   1.7.x on the same data:
+```bash
+docker compose stop app
+docker compose run --rm --no-deps app asm config status
+docker compose run --rm --no-deps app asm config prepare-rollback \
+  --to 1.8 --output /app/data/config.json
+docker compose run --rm --no-deps app asm db downgrade \
+  --to c180a001 --config-file /app/data/config.json
+```
 
-   ```bash
-   docker run --rm -v <data volume>:/app/data --entrypoint asm \
-     ghcr.io/kruchenburger/another-s3-manager:<newer version> db downgrade --to c131a001 --yes
-   ```
+Before you start 1.8.x:
 
-   With a server database, pass the same `DATABASE_URL_FILE` or
-   `DATABASE_URL` as the app. `config.json` needs no change: 1.7.x keeps
-   `mcp_oauth` unread. **Rolling back re-enables every personal token**,
-   because 1.7.x does not enforce `mcp_oauth.personal_tokens`. The downgrade
-   drops every connected MCP app; after upgrading again, people connect them
-   again.
+1. **Keep private addresses closed.** If `status` showed `endpoint policy: strict`
+   and `ASM_ALLOWED_STORAGE_ORIGINS` is not set, set it to `none`. For 1.8.x an
+   unset variable means that private addresses are allowed.
+2. Change the image tag to the 1.8 release. `S3_FILE_MANAGER_CONFIG` must name the
+   file you wrote; the path above is the default of the image.
+3. Run `docker compose up -d` and open a bucket of every role.
 
-3. **1.5.0 to 1.4.2 on the same SQLite database.** Change the image tag
-   back to `1.4.2` and recreate the app with the same volume. The schema is
-   unchanged and no data is lost.
-4. **Before serving users on the server database.** Stop ASM, remove the
-   overlay and unset both `DATABASE_URL_FILE` and `DATABASE_URL`. Start with
-   the original SQLite file. It still holds exactly what you copied.
-5. **After serving users on the server database.** Treat this as restoring
-   an old backup. You lose **every change** made on the server. Stop ASM,
-   remove the overlay and both URL settings, and start with the old file
-   **closed to users**. Remove the published port or bind it to loopback
-   only and stop the reverse proxy. Old passwords, revoked MCP tokens,
-   enabled accounts and previous grants can work immediately. Revoke tokens,
-   reset passwords, disable users and correct grants before reopening access.
+Accounts, tokens and connected MCP apps stay. The file holds all credentials in
+plain text, as 1.8 needs it. The settings are no longer in the database, so don't
+delete the file. Upgrading again imports it like the first time.
 
-ASM 1.5.0 has no server-to-SQLite copy. A fresh server installation has no
-previous SQLite file to restore.
+- `The output file already exists.` In [managed mode](configuration.md#managed-file),
+  or when an old `config.json` is mounted, write another file, for example
+  `/app/data/config-1.8.json`, pass it to the downgrade, and set
+  `S3_FILE_MANAGER_CONFIG` to it for 1.8. In managed mode 1.8 can also go on with
+  your own file if it has no `schema_version` and no `${NAME}`.
+- `ASM 1.8 cannot represent No buckets.` For 1.8 an empty list means every bucket.
+  Remove the listed roles or give them buckets, then run the command again.
+- `Rollback requires every SSE-C role to have a valid approval.`
+  [Approve](encryption.md#approve-an-sse-c-role) or remove the listed roles.
+- `These roles can't be used.` Repair or remove them. If the key is lost,
+  [recover](configuration.md#if-the-key-is-lost) first.
+- `The selected file does not match the current ASM 1.8 configuration export.` The
+  settings changed after you wrote the file. Write a new one.
+- `Configuration downgrade is incomplete.` Keep ASM stopped and run the same
+  downgrade command with the same file again.
+
+If 2.0 never got as far as starting, there are no settings in the database and the
+original `config.json` is still in place. Then run only
+`asm db downgrade --to c180a001`, without `--config-file`. If the schema was not
+upgraded either, it says `Schema is already at c180a001.`
+
+### To 1.7.x
+
+The same steps with `--to c131a001` in the downgrade, then start 1.7.x.
+
+**Rolling back re-enables every personal token**, because 1.7.x does not enforce
+`mcp_oauth.personal_tokens`. The downgrade drops every connected MCP app; after
+upgrading again, people connect them again. For 1.6, also
+[change the file](sso.md#rolling-back-to-16).
+
+### From a server database to SQLite
+
+There is no copy from PostgreSQL or MySQL to SQLite. A fresh server installation
+has no SQLite file to return to.
+
+- **Before serving users on the server database.** Stop ASM, remove the overlay and
+  unset both `DATABASE_URL_FILE` and `DATABASE_URL`. Start with the original SQLite
+  file and the same `DATA_DIR`. It still holds exactly what you copied.
+- **After serving users on the server database.** Treat this as restoring an old
+  backup. You lose **every change** made on the server, settings included. Stop
+  ASM, remove the overlay and both URL settings, and start with the old file
+  **closed to users**. Remove the published port or bind it to loopback only and
+  stop the reverse proxy. Old passwords, revoked MCP tokens, enabled accounts,
+  previous grants and removed roles can work immediately. Revoke tokens, reset
+  passwords, disable users and correct grants before reopening access.
