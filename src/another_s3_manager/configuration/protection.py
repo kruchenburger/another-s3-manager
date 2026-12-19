@@ -159,6 +159,12 @@ def ring_for_new_values(document: StoredDocument, ring: KeyRing | None, source: 
     return _require_ring(document, ring)
 
 
+def trial_ring() -> KeyRing:
+    """A key nobody keeps: it shows what a change would store while nothing may be written yet."""
+    key = Fernet.generate_key()
+    return KeyRing(MultiFernet([Fernet(key)]), (_mac_key(base64.urlsafe_b64decode(key)),))
+
+
 def default_key_matches(document: StoredDocument, source: KeySource) -> bool:
     """Whether a configured key hides the default file that actually fits (a precedence mistake)."""
     if source.is_default:
@@ -480,11 +486,6 @@ def _same_connection(new: list[dict], old: list[dict]) -> bool:
 # --- Operator approval -----------------------------------------------------------------------
 
 
-def approval_endpoint(role: dict) -> str:
-    """How the operator names where a role's customer key goes: its exact endpoint URL, or `aws`."""
-    return role.get("endpoint_url") or "aws"
-
-
 def approve_sse_role(document: StoredDocument, name: str, ring: KeyRing | None, *, endpoint: str) -> StoredDocument:
     """Approve the stored connection of one SSE-C role; `endpoint` must name where its key goes.
 
@@ -505,10 +506,13 @@ def approve_sse_role(document: StoredDocument, name: str, ring: KeyRing | None, 
         role, unreadable = _open_role(role, ring)
         if unreadable:
             raise DocumentError("ROLE_CREDENTIAL_UNAVAILABLE", f"{', '.join(unreadable)} could not be read")
-        problem = documents.role_settings_problem(role)
+        if documents.shown_endpoint(role) != documents.role_endpoint(role):
+            problem = documents.UNUSABLE_ENDPOINT
+        else:
+            problem = documents.role_settings_problem(role)
     if problem is None and role.get("sse_type") != "SSE-C":
         problem = "the role does not use SSE-C"
-    if problem is None and endpoint != approval_endpoint(role):
+    if problem is None and endpoint != documents.role_endpoint(role):
         problem = "the endpoint differs from the stored one"
     if problem is not None:
         raise DocumentError("ROLE_CONFIGURATION_INVALID", problem)
@@ -544,7 +548,7 @@ class KeyMaintenance:
     endpoint_exception: bool
 
 
-def _open_for_maintenance(document: StoredDocument, ring: KeyRing) -> list[tuple[str, dict, tuple[str, ...]]]:
+def _open_for_maintenance(document: StoredDocument, ring: KeyRing | None) -> list[tuple[str, dict, tuple[str, ...]]]:
     """(label, role opened as far as it goes, fields that stayed closed) per stored role."""
     opened = []
     for index, role in enumerate(document.config["roles"]):
@@ -558,6 +562,13 @@ def _open_for_maintenance(document: StoredDocument, ring: KeyRing) -> list[tuple
 
 def _unreadable(opened: list[tuple[str, dict, tuple[str, ...]]]) -> tuple[tuple[str, str], ...]:
     return tuple((label, name) for label, _, closed in opened for name in closed)
+
+
+def open_settings(document: StoredDocument, ring: KeyRing | None) -> tuple[dict, tuple[tuple[str, str], ...]]:
+    """The settings with every readable secret opened, and the (role, field) of the others."""
+    opened = _open_for_maintenance(document, ring if key_state(document, ring) == "available" else None)
+    roles = [role for stored, (_, role, _) in zip(document.config["roles"], opened) if isinstance(stored, dict)]
+    return {**deepcopy(document.config), "roles": roles}, _unreadable(opened)
 
 
 def rekey(document: StoredDocument, ring: KeyRing | None) -> KeyMaintenance:
@@ -604,13 +615,13 @@ def recover(document: StoredDocument, ring: KeyRing | None) -> KeyMaintenance:
     byte: it keeps its role unavailable, while a removed `sse_kms_key_id` would silently mean
     the bucket's default key. Every approval and the endpoint exception are removed.
     """
-    if ring is None:
-        raise DocumentError("CONFIG_KEY_UNAVAILABLE", "recovery needs a new configuration key")
     state = key_state(document, ring)
     if state == "available":
         raise DocumentError("CONFIG_INVALID", "the configuration key opens this configuration; nothing to recover")
     if state == "not-needed":
         raise DocumentError("CONFIG_INVALID", "this configuration has no protected values; nothing to recover")
+    if ring is None:
+        raise DocumentError("CONFIG_KEY_UNAVAILABLE", "recovery needs a new configuration key")
     return KeyMaintenance(
         _settled(document.config, Protection(key_check=_new_key_check(ring))),
         _unreadable(_open_for_maintenance(document, ring)),

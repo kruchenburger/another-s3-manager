@@ -1,5 +1,6 @@
 """SQLite snapshot and CLI checks, plus transfers to isolated server databases."""
 
+import json
 import sqlite3
 import sys
 from contextlib import closing
@@ -12,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from another_s3_manager import access, api_tokens, cli, config, control_record, database, database_copy, schema, users
 from another_s3_manager.models import ApiToken, AppConfig, Ban, Base, User, UserIdentity, UserRole
+from tests.configuration.test_configuration_protection import KEY_1, KEY_2, PINNED
 
 TARGET = "postgresql://db/asm"
 
@@ -770,8 +772,18 @@ def test_initialized_target_needs_replace(disposable_database, source, capsys):
 @pytest.mark.parametrize(
     "control,document,expected",
     [
-        (CONFIGURED, None, "The database holds configuration, which this ASM version cannot copy."),
-        (CONFIGURED, "{}", "The database holds configuration, which this ASM version cannot copy."),
+        (
+            CONFIGURED,
+            None,
+            "The source database holds configuration that cannot be copied: no configuration is stored. "
+            "Nothing was changed.",
+        ),
+        (
+            CONFIGURED,
+            "{}",
+            "The source database holds configuration that cannot be copied: stored document: schema_version must "
+            "be 2. Nothing was changed.",
+        ),
         (
             control_record.ControlRecord(
                 "uninitialized", control_record.FRESH, downgrade_target=control_record.DOWNGRADE_TARGETS[0]
@@ -802,3 +814,110 @@ def test_limits_follow_the_column_type():
         database_copy._convert(columns.document, "x" * 16777216, limits)
     with pytest.raises(ValueError, match=r"65535 bytes \(MySQL TEXT limit\)"):
         database_copy._convert(columns.control, "x" * 65536, limits)
+
+
+def configure_source(source, monkeypatch, key=KEY_1, **protection):
+    """Stored configuration with encrypted secrets and an SSE-C approval, as 2.0.0 wrote it."""
+    stored = {**PINNED, "protection": {**PINNED["protection"], **protection}}
+    set_source_control(source, CONFIGURED, json.dumps(stored))
+    with closing(sqlite3.connect(source)) as db:
+        db.execute("UPDATE app_config SET generation=5")
+        db.commit()
+    monkeypatch.delenv("ASM_CONFIG_KEY_FILE", raising=False)
+    monkeypatch.setenv("ASM_CONFIG_KEY", key)
+    return json.dumps(stored)
+
+
+def configure_target(engine, generation=7):
+    with engine.begin() as conn:
+        conn.execute(AppConfig.__table__.delete())
+        conn.execute(
+            AppConfig.__table__.insert().values(
+                id=0, generation=generation, control=CONFIGURED.dump(), updated_by="console"
+            )
+        )
+        conn.execute(
+            AppConfig.__table__.insert().values(
+                id=1, generation=generation, schema_version=2, document="{}", updated_by="console"
+            )
+        )
+
+
+def test_stored_configuration_travels_unchanged(disposable_database, source, capsys, monkeypatch):
+    seed(source, 1)
+    stored = configure_source(source, monkeypatch)
+    run(capsys, "--from", str(source), "--yes")
+    with disposable_database.connect() as conn:
+        rows = conn.execute(select(AppConfig.generation, AppConfig.document).order_by(AppConfig.id)).all()
+    assert rows == [(5, None), (5, stored)]
+    assert stored_control(disposable_database) == CONFIGURED
+    # The same key opens the copy: nothing has to be entered or approved again.
+    assert cli.main(["config", "status", "--json"]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert (status["generation"], status["key"]["state"], status["unavailable_roles"]) == (5, "available", [])
+    assert status["sse_roles"][0]["approved"] is True
+
+
+@pytest.mark.sqlite_only
+def test_configuration_is_not_copied_without_its_key(source, capsys, monkeypatch):
+    configure_source(source, monkeypatch, KEY_2)
+    monkeypatch.setattr(database, "server_reader", lambda *_: pytest.fail("contacted server before preflight"))
+    args = ("--from", str(source), "--yes", "--to", TARGET)
+    refused = run(capsys, *args, code=1)
+    assert refused == (
+        "The configuration key is missing or does not match the source database, so its credentials could not be "
+        "read after the copy. Restore the matching key. If it is lost, run asm config recover first. Nothing was "
+        "changed."
+    )
+    monkeypatch.setenv("ASM_CONFIG_KEY", "MARK_KEY")
+    refused = run(capsys, *args, code=1)
+    assert "ASM_CONFIG_KEY: key 1 is not a valid Fernet key" in refused and "MARK_KEY" not in refused
+
+
+def test_a_role_nobody_can_use_is_copied_with_a_warning(disposable_database, source, capsys, monkeypatch):
+    configure_source(source, monkeypatch, sse_roles={})
+    assert cli.main(["db", "copy", "--from", str(source), "--yes"]) == 0
+    warning = "Warning: role 'Vault' can't be used: the SSE-C connection is not approved\n"
+    assert capsys.readouterr().err == warning
+
+
+def test_a_key_changed_during_the_confirmation_stops_the_copy(disposable_database, source, capsys, monkeypatch):
+    schema.ensure_schema(explicit=True)
+    configure_target(disposable_database)
+    configure_source(source, monkeypatch)
+
+    def confirm(_question):
+        monkeypatch.setenv("ASM_CONFIG_KEY", KEY_2)
+        return "yes"
+
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", confirm)
+    assert cli.main(["db", "copy", "--from", str(source), "--replace"]) == 1
+    assert "The configuration key is missing or does not match the source database" in capsys.readouterr().err
+    with disposable_database.connect() as conn:
+        assert conn.execute(select(AppConfig.generation).order_by(AppConfig.id)).scalars().all() == [7, 7]
+
+
+@pytest.mark.parametrize("changed", [False, True], ids=["same", "changed"])
+def test_replacing_names_the_configuration_it_deletes(disposable_database, source, capsys, monkeypatch, changed):
+    schema.ensure_schema(explicit=True)
+    configure_target(disposable_database)
+
+    def confirm(_question):
+        if changed:
+            configure_target(disposable_database, generation=8)
+        return "yes"
+
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", confirm)
+    assert cli.main(["db", "copy", "--from", str(source), "--replace"]) == int(changed)
+    out, err = capsys.readouterr()
+    assert "The stored configuration of the target is deleted too: database mode, generation 7.\n" in out
+    if changed:
+        assert err.rstrip() == (
+            "The configuration in the target database changed since you confirmed. Nothing was changed. "
+            "Run the copy again."
+        )
+        assert stored_control(disposable_database) == CONFIGURED
+    else:
+        assert stored_control(disposable_database) == control_record.new(control_record.FRESH)

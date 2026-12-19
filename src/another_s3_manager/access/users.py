@@ -532,6 +532,23 @@ def count_grants_by_role() -> dict[str, int]:
         return dict(session.execute(select(UserRole.role_name, func.count()).group_by(UserRole.role_name)).all())
 
 
+def count_role_assignments(role_names: Collection[str]) -> dict[str, tuple[int, int]]:
+    """(users with a grant, users with it as their explicit default) per name; names nobody uses are left out.
+
+    What `prune_role_grants_in_transaction` would remove now, for a confirmation.
+    """
+    names = set(role_names)
+    if not names:
+        return {}
+    with session_scope() as session:
+
+        def count(column) -> dict[str, int]:
+            return dict(session.execute(select(column, func.count()).where(column.in_(names)).group_by(column)).all())
+
+        grants, defaults = count(UserRole.role_name), count(User.default_role)
+    return {name: (grants.get(name, 0), defaults.get(name, 0)) for name in sorted(grants.keys() | defaults.keys())}
+
+
 def prune_role_grants_in_transaction(session: Session, role_names: Collection[str]) -> dict[str, int]:
     """Remove named grants and explicit defaults in the caller's transaction; return users per role.
 

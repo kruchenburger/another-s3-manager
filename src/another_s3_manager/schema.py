@@ -4,7 +4,7 @@ import logging
 import os
 import re
 import time
-from collections.abc import Collection, Iterator
+from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -44,6 +44,14 @@ _STORED_CONFIGURATION = (
     "The database holds configuration that this ASM version would ignore. Run the ASM version that wrote it, "
     "or restore a backup from before it."
 )
+_CONFIGURATION_NOT_EXPORTED = (
+    "The database holds configuration, which the older release cannot read. Export it with asm config "
+    "prepare-rollback, then run the downgrade again with --config-file."
+)
+_UNFINISHED_CONFIGURATION = (
+    "Configuration downgrade is incomplete. Keep ASM stopped and rerun the downgrade command with the same "
+    "configuration file."
+)
 _UNFINISHED_UPGRADE = (
     "A schema upgrade was started and did not finish. Finish it with asm db migrate, then run the downgrade again."
 )
@@ -54,10 +62,22 @@ _FOREIGN_APP_CONFIG = (
 
 
 @dataclass(frozen=True)
+class StoredConfiguration:
+    """Which configuration a database holds, for a person to recognize it."""
+
+    mode: str
+    generation: int
+
+    def __str__(self) -> str:
+        return f"{self.mode} mode, generation {self.generation}"
+
+
+@dataclass(frozen=True)
 class DatabaseStatus:
     target: str
     revision: str | None
     counts: tuple[tuple[str, int], ...] = ()
+    configuration: StoredConfiguration | None = None
 
 
 @dataclass(frozen=True)
@@ -80,6 +100,11 @@ def _unfinished_downgrade(target: str) -> str:
         f"A schema downgrade to {target} was started and did not finish. Keep every ASM version stopped "
         f"and finish it with: asm db downgrade --to {target} --yes"
     )
+
+
+def _unfinished(state: control_record.AppConfigState) -> str:
+    """How to finish the marked downgrade; stored configuration needs its exported file again."""
+    return _unfinished_downgrade(state.control.downgrade_target) if state.dormant else _UNFINISHED_CONFIGURATION
 
 
 def _migrate_on_start() -> bool:
@@ -251,12 +276,16 @@ def app_config_state(query) -> control_record.AppConfigState:
         raise DatabaseStartupError(_FOREIGN_APP_CONFIG) from None
 
 
-def require_dormant(state: control_record.AppConfigState, action: str) -> None:
-    """Refuse an operation that only handles a database without stored configuration."""
+def require_control(state: control_record.AppConfigState) -> None:
     if state.control is None:
         raise DatabaseStartupError(_NO_CONTROL)
-    if not state.dormant:
-        raise DatabaseStartupError(f"The database holds configuration, which this ASM version cannot {action}.")
+
+
+def stored_configuration(query, state: control_record.AppConfigState) -> StoredConfiguration | None:
+    """What a confirmation names before it deletes the configuration; None when there is none."""
+    if state.control is None or state.dormant:
+        return None
+    return StoredConfiguration(state.control.mode, query("SELECT generation FROM app_config WHERE id = 0")[0][0])
 
 
 def _check_app_config(query, revision: str, *, serving: bool = False) -> control_record.AppConfigState:
@@ -269,10 +298,9 @@ def _check_app_config(query, revision: str, *, serving: bool = False) -> control
     """
     state = app_config_state(query)
     if state.downgrading:
-        raise DatabaseStartupError(_unfinished_downgrade(state.control.downgrade_target))
+        raise DatabaseStartupError(_unfinished(state))
     if revision == database.SCHEMA_HEAD:
-        if state.control is None:
-            raise DatabaseStartupError(_NO_CONTROL)
+        require_control(state)
         if serving and not state.dormant:
             raise DatabaseStartupError(_STORED_CONFIGURATION)
     elif state.control is not None and not state.dormant:
@@ -344,10 +372,12 @@ def _read_status(
     revision = _classify(backend, names, query)
     if revision is not None and _APP_CONFIG.name in names and not allow_unfinished:
         _check_app_config(query, revision, serving=serving)
-    counts = ()
+    counts, configuration = (), None
     if count and revision == database.SCHEMA_HEAD:
         counts = tuple((table, query(f"SELECT COUNT(*) FROM {table}")[0][0]) for table in _COUNT_ORDER)
-    return DatabaseStatus(target, revision, counts)
+        if not allow_unfinished:
+            configuration = stored_configuration(query, app_config_state(query))
+    return DatabaseStatus(target, revision, counts, configuration)
 
 
 def _sqlite_status(path: str, **options: bool) -> DatabaseStatus:
@@ -685,13 +715,19 @@ def ensure_schema(*, lock_timeout: int = 60, explicit: bool = False, url: URL | 
 _NOTHING_TO_DOWNGRADE = "The database is not initialised; there is nothing to downgrade."
 
 
-def downgrade_schema(target: str, *, lock_timeout: int = 60) -> Downgrade | None:
+def downgrade_schema(
+    target: str, *, lock_timeout: int = 60, check_export: Callable[[Callable[[str], list]], None] | None = None
+) -> Downgrade | None:
     """Downgrade a stopped ASM's schema to an older published revision.
 
     Returns None when the database is already at the target. Refuses a fresh
     database and a database older than the target. The lock excludes a concurrent
     startup migration, not a running server: ASM must be stopped (docs/database.md).
     Every step commits on its own and running the command again resumes it.
+
+    `check_export` proves, reading through the connection it gets, that the operator holds the
+    stored configuration in the form the older release reads. Stored configuration is dropped
+    only after it returned in this very run; a database without one takes none.
     """
     if target not in downgrade_targets():
         raise DatabaseStartupError(f"Cannot downgrade to {target}: choose one of {', '.join(downgrade_targets())}.")
@@ -712,11 +748,11 @@ def downgrade_schema(target: str, *, lock_timeout: int = 60) -> Downgrade | None
         cfg.attributes["connection"] = connection
         try:
             if connection.dialect.name == "sqlite":
-                result = _downgrade(connection, cfg, target)
+                result = _downgrade(connection, cfg, target, check_export)
             else:
                 _migration_lock(connection, lock_timeout)
                 cfg.attributes["server_upgrade"] = True
-                result = _downgrade(connection, cfg, target)
+                result = _downgrade(connection, cfg, target, check_export)
         except DatabaseStartupError:
             raise
         except Exception as error:
@@ -750,14 +786,14 @@ def _move_revision(connection: Connection, cfg: Config, action, target: str) -> 
             action(cfg, target)
 
 
-def _downgrade(connection: Connection, cfg: Config, target: str) -> Downgrade | None:
+def _downgrade(connection: Connection, cfg: Config, target: str, check_export=None) -> Downgrade | None:
     revision = schema_state(connection)
     if revision is None:
         raise DatabaseStartupError(_NOTHING_TO_DOWNGRADE)
     if _has_app_config(connection):
         # An unfinished downgrade started at the revision that added app_config, whatever the stamp says now.
         previous = _APP_CONFIG_REVISION
-        _leave_app_config(connection, cfg, revision, target)
+        _leave_app_config(connection, cfg, revision, target, check_export)
     elif revision == target:
         return None
     elif target not in {script.revision for script in _scripts().iterate_revisions(revision, "base")}:
@@ -777,29 +813,52 @@ def _mark_downgrade(connection: Connection, control: control_record.ControlRecor
         return
     order = control_record.DOWNGRADE_TARGETS
     if recorded is not None and order.index(target) < order.index(recorded):
-        raise DatabaseStartupError(_unfinished_downgrade(recorded))
-    marked = replace(control, downgrade_target=target)
-    with _transaction(connection):
-        connection.execute(
-            _APP_CONFIG.update()
-            .where(_APP_CONFIG.c.id == 0)
-            .values(control=marked.dump(), updated_at=datetime.now(UTC), updated_by="schema")
+        raise DatabaseStartupError(
+            f"A schema downgrade to {recorded} was started and did not finish. Finish it with: "
+            f"asm db downgrade --to {recorded}, with the same --config-file"
+            if control.mode != "uninitialized"
+            else _unfinished_downgrade(recorded)
         )
+    marked = replace(control, downgrade_target=target)
+    connection.execute(
+        _APP_CONFIG.update()
+        .where(_APP_CONFIG.c.id == 0)
+        .values(control=marked.dump(), updated_at=datetime.now(UTC), updated_by="schema")
+    )
 
 
-def _leave_app_config(connection: Connection, cfg: Config, revision: str, target: str) -> None:
-    """Go from c200a001 to `target`: mark, move revision by revision, check the result, drop app_config last.
+def _require_export(connection: Connection, state: control_record.AppConfigState, check_export) -> None:
+    """Nothing is marked or dropped, on the first run or a later one, before the export is proved current."""
+    require_control(state)
+    if state.dormant:
+        if check_export is not None:
+            raise DatabaseStartupError(
+                "The database holds no configuration, so there is no export to compare. Run the downgrade without "
+                "--config-file."
+            )
+    elif check_export is None:
+        raise DatabaseStartupError(_UNFINISHED_CONFIGURATION if state.downgrading else _CONFIGURATION_NOT_EXPORTED)
+    else:
+        check_export(_query(connection))
+
+
+def _leave_app_config(connection: Connection, cfg: Config, revision: str, target: str, check_export=None) -> None:
+    """Go from c200a001 to `target`: check and mark, move revision by revision, check the result, drop app_config last.
 
     MySQL commits every DDL statement on its own, so the table outlives every other change and
     its mark tells an interrupted downgrade from anything else. No server starts on a marked
     table (`_check_app_config`), and running the same command again resumes at any point.
     """
     at_head = revision == _APP_CONFIG_REVISION
-    state = app_config_state(_query(connection)) if at_head else _leftover_state(connection)
-    if not at_head and not state.downgrading:
-        raise DatabaseStartupError(_UNFINISHED_UPGRADE)
-    require_dormant(state, "downgrade")
-    _mark_downgrade(connection, state.control, target)
+    with _transaction(connection):
+        if at_head:
+            # A publication is either in the state compared below, or it waits and then refuses the mark.
+            database.begin_write(connection)
+        state = app_config_state(_query(connection)) if at_head else _leftover_state(connection)
+        if not at_head and not state.downgrading:
+            raise DatabaseStartupError(_UNFINISHED_UPGRADE)
+        _require_export(connection, state, check_export)
+        _mark_downgrade(connection, state.control, target)
     if at_head:
         cfg.attributes["app_config_downgrade"] = True
         _move_revision(connection, cfg, command.downgrade, _GRANTS_REVISION)

@@ -217,7 +217,8 @@ call it and translate its error.
   public API. Adapters map `AccessDenied.code` to their own answer in one table each.
   A bucket list means one thing in `policies.py`: missing or `null` is every bucket, a list is its members, `[]` is
   none (`allows_no_bucket`). `config.json` keeps its 1.x meaning because the snapshot turns its `[]` into `null`.
-  `list_buckets_for_role` answers `[]` for a No buckets role without calling S3.
+  `list_buckets_for_role` answers `[]` for a No buckets role without calling S3. Only a role that
+  `allows_every_bucket` may ask S3 for all names; `Attempt.check` repeats that (`every_bucket`) before each request.
 - `storage/` — path and prefix rules (`paths.py`: object key, folder prefix, delete
   target, search prefix, exact move/folder keys) and limit checks (`limits.py`: upload
   size, presigned TTL grant and its 60 s floor). Pure: imports no config, Access, S3
@@ -289,7 +290,8 @@ call it and translate its error.
   active for the block. A `before-sign.s3` handler on every client runs `Attempt.check` before each
   signed HTTP attempt (pages, parts, SDK and credential retries, aborts, probes, presign): account by id
   and generation, role, buckets, role availability, target, all against `config.current_config()`,
-  never the operation's pinned snapshot. A different connection is `ROLE_CHANGED`.
+  never the operation's pinned snapshot. A different connection is `ROLE_CHANGED`,
+  and so is a bucket listing whose role no longer allows every bucket.
   An adapter that calls several operations for one request wraps them in `storage_service.one_action()`
   (`read_file`); a nested one joins the outer. `move_object_for_role` is one action; a move job pins the
   target for the whole job and the secret per unit. Requests of a destructive
@@ -325,8 +327,8 @@ call it and translate its error.
   `users.get_user_by_id` (one statement) it is the whole cost of a check;
   `tests/test_storage_attempts.py` counts the statements, loads and copies. `config.json` is never
   pinned: an edit is visible on the next load, also inside an operation.
-- `configuration/` also holds the building blocks of the 2.0.0 database configuration. Nothing
-  selects them at runtime yet: `config._database_configuration` is None, `config.json` is the only
+- `configuration/` also holds the building blocks of the 2.0.0 database configuration. The server
+  does not select them yet: `config._database_configuration` is None, `config.json` is the only
   authority and 1.x behaviour is unchanged. `service.DatabaseConfiguration` reads, caches and
   publishes the rows of `app_config`; `publish` is the only writer. Under role_grants_lock → config
   lock → writer: generation, actor, document, grant pruning, both rows, one commit. It derives added and
@@ -345,6 +347,19 @@ call it and translate its error.
   the key check goes with the last protected value; web saves treat `web_locked_roles` as approved; only `approve_sse_role` turns an unapproved role into an approved one; no key, secret or envelope
   reaches a repr, log or error. The stored formats are pinned by literal vectors in
   `tests/configuration/test_configuration_protection.py`: never regenerate them.
+- `asm config` is a thin adapter: `cli.py` parses, asks and prints, `configuration.Console`
+  (`config.console()`) holds every rule and returns names, never secrets. A change is a `Proposal`:
+  it is computed once for the confirmation (with a throwaway key if one would be generated) and again
+  inside `publish`, which refuses when the confirmed generation is gone. What a confirmation relied on (generation,
+  managed file, key, rollback export, copy target) is checked again inside the transaction that deletes
+  or replaces something, after `begin_write`. `switch-mode database` adopts names with the grants they
+  have; only names the new file drops are pruned. Endpoints are printed through
+  `document.shown_endpoint`, never raw. Codes are in `DocumentError`;
+  an `OperatorRefusal` carries its whole console message. A file replaces the configuration as a whole,
+  but a secret it omits, blanks or redacts is kept for the role of the same name; `set` takes only
+  `settable_paths()`. `${NAME}` is allowed in the credential fields of a managed file only. Until
+  adoption every change is refused on an `uninitialized` control row. Output files are new, 0600 and
+  fsynced.
 - Boundaries are enforced by import-linter (`[tool.importlinter]` in `pyproject.toml`,
   `uv run lint-imports`, also in CI): adapters (`main`, `mcp_server`,
   `reset_admin_password`, `cli`) do not import each other, `access` imports no adapter, no
@@ -400,7 +415,7 @@ call it and translate its error.
   s3manager env rules once in `tests/accounts/test_accounts_s3manager_env_*`, publication in
   `tests/test_config_env_roles.py`, adapters in `tests/test_web_env_roles_adapters.py` and
   `tests/test_mcp_env_roles.py`; Configuration boundaries, formats, protection, publisher and snapshots in
-  `tests/configuration/`; what a lost race with a publication does to each Access write in
+  `tests/configuration/`, the `asm config` commands in `tests/test_cli_config.py`; what a lost race with a publication does to each Access write in
   `tests/access/test_access_configuration_races.py` (both authorities, `stored_config.before_write`);
   changes during an S3 operation in `tests/test_storage_attempts.py` (scripted transport, no network);
   `tests/conftest.py` clears every s3manager variable.
@@ -428,7 +443,8 @@ call it and translate its error.
   test compares the models with the revision chain. PR CI checks rollback
   on the same volume to the newest published non-prerelease `vX.Y.Z`
   release (`scripts/ci/previous_release.py`, override `ROLLBACK_BASE`),
-  seeded by `scripts/ci/rollback-fixture.py` and the documented config
+  seeded by `scripts/ci/rollback-fixture.py`, with configuration stored and changed in the
+  database (`scripts/ci/rollback-stored-config.py`, `asm config`), and the documented config
   transform `scripts/ci/rollback_config_transform.py`.
 - Access returns stored grants in Unicode code-point order. With no valid
   explicit default the first available grant wins. Admins keep config order.
@@ -453,7 +469,7 @@ call it and translate its error.
 - Identity links have unique issuer/subject and user/issuer constraints with user-delete cascade. The login ledger stores only SHA-256 hashes of consumed states and timestamps. Under the writer lock, consumption rechecks expiry, purges at most 100 expired hashes, and accepts a state once by updating an unconsumed legacy row or inserting an absent hash. Starts write no row.
 - Access uses `write_scope()` for dependent writes, including token creation, edits and revocation, grant pruning and the lazy admin seed (hash first, recheck emptiness under lock). `touch_last_used` remains a single conditional update. The login window lock covers only in-memory changes. `ban_user` checks the current account and admin exemption under the writer lock. It and `unban_user` remove expired rows. `load_bans` and `check_ban` only read active bans. Bulk `save_bans` is for compatibility callers.
 - Migration `c200a001` follows `c180a001` and adds `app_config` with its control row (`control_record.py` owns the format: mode, upgrade origin, downgrade mark). The origin (`fresh`, `legacy-database`, `legacy-sqlite-files`) is classified by `schema.py` before migrating, passed as the Alembic attribute `app_config_origin`, committed before the revision row moves and never overwritten. Without the attribute the revision refuses a database with accounts or a leftover table and records `fresh` otherwise. A leftover `app_config` (MySQL commits each DDL) is reused only with the exact shape and no document, else refused and never dropped.
-- Leaving `c200a001` is a protocol in `schema._leave_app_config`, each step its own commit: mark the control row with the target, move revision by revision (`app_config` kept), check the catalog, drop `app_config` last. Every start, `asm db status` and `asm db migrate` refuse a marked table; rerunning the downgrade resumes it. A missing `oauth_grants` at `c180a001` is recoverable only with the mark `c131a001`; otherwise it is damage. A new downgrade target belongs in `control_record.DOWNGRADE_TARGETS`. It refuses any mode other than `uninitialized` and any stored document. So does startup (settings still come from `config.json`), while `asm db status`, `asm db migrate` and `asm db copy --replace` keep working.
+- Leaving `c200a001` is a protocol in `schema._leave_app_config`, each step its own commit: check the export and mark the control row with the target under the common writer lock, move revision by revision (`app_config` kept), check the catalog, drop `app_config` last. Every start, `asm db status` and `asm db migrate` refuse a marked table; rerunning the downgrade resumes it. A missing `oauth_grants` at `c180a001` is recoverable only with the mark `c131a001`; otherwise it is damage. A new downgrade target belongs in `control_record.DOWNGRADE_TARGETS`. With stored configuration (or managed mode) every run, a resumed one too, first needs `--config-file`: `Console.require_rollback_export` compares it as JSON with the 1.8 form of what the database holds, read through the downgrade's own connection. Startup refuses stored configuration (settings still come from `config.json`), while `asm db status`, `asm db migrate` and `asm db copy` work.
 - Migration `c180a001` follows `c131a001` and only adds `oauth_grants`; its downgrade drops that table and nothing else (`asm db downgrade --to c131a001`, required before starting 1.7.x on the same data).
 - Migration `c131a001` follows `35173f08b83b`. Downgrade is test/dev-only and loses the new security fields, identities and ledger. Both 1.5.0 and 1.4.2 use `c131a001` on SQLite. Rolling back between these images needs no schema downgrade. After serving users on a server database, restoring old SQLite can restore revoked access. Keep ASM closed to users until access is reviewed.
 - Module: `database.py` (engine + `session_scope()`), `models.py` (ORM)
@@ -473,7 +489,7 @@ this variable. Exit codes are 0 for success, 1 for refusal or failure and
 asm --version
 asm db status
 asm db migrate
-asm db downgrade --to <revision> [--yes]
+asm db downgrade --to <revision> [--config-file <file> [--if-generation N]] [--yes]
 asm db copy [--from <sqlite path>] [--to <URL>] [--replace] [--yes]
 ```
 
@@ -493,13 +509,32 @@ out of shell history. The source must be at this version's revision.
 Confirm the destination and counts interactively or pass `--yes` (required
 without a TTY). A nonempty target requires `--replace`, which deletes the
 six data tables' rows in the same transaction as the verified copy. The
-`app_config` control row travels with the data: a target holding only its own
-dormant control row counts as empty. Schema
+`app_config` rows travel with the data, byte for byte: a target holding only its own
+dormant control row counts as empty. Stored configuration is copied only with a key that
+opens it (it may hold roles nobody can use: warnings), and a replaced one is named by mode
+and generation in the confirmation. Schema
 creation is separate, so a failed copy can leave an empty schema.
 Start ASM with the target database selected. Keep the JWT secret, `DATA_DIR`,
 `COOKIE_SECURE` and base path unchanged to retain existing sessions and tokens.
 See [database setup](docs/database.md) for the `docker/docker-compose.postgres.yml`
 and `docker/docker-compose.mysql.yml` overlays, secret files and recovery steps.
+
+Configuration commands (2.0.0). They work on an initialized database; before that only `status`,
+`validate` and `export` do anything. Same exit codes; 2 also for a missing `--yes` without a TTY.
+The first six are safe while ASM runs, the others need it stopped.
+
+```bash
+asm config status [--json]
+asm config validate --from FILE [--legacy] [--managed]
+asm config export --output FILE [--include-secrets] [--resolve-references] [--yes]
+asm config apply --from FILE [--legacy] (--if-generation N | --force) [--endpoint-default strict] [--yes]
+asm config set PATH --value-json FILE|- [--if-generation N] [--yes]
+asm config approve-sse ROLE --endpoint URL|aws [--if-generation N] [--yes]
+asm config switch-mode database|managed --from FILE [--yes]
+asm config rekey [--yes]
+asm config recover [--yes]
+asm config prepare-rollback --to 1.8 --output FILE [--yes]
+```
 
 SQLite development commands:
 
@@ -811,7 +846,7 @@ The React SPA consumes existing backend endpoints plus a small set added for SPA
 - `GET /api/admin/bans` — list active bans (returns `{bans}`)
 - `DELETE /api/admin/bans/{u}` — unban user
 - `GET /api/config` — read whole config including derived `data_dir` / `current_role` / `is_read_only` and per-role `managed_by_env` (response-only; the SPA's `toWritableConfig` drops those roles from saves). A role without a bucket restriction shows `allowed_buckets: null`, also when the file says `[]`
-- `GET /api/config/export` — `config.redacted.json` in the schema-2 form with `"redacted": true`: no credentials, a stored `sse_kms_key_id` becomes a marker, roles set by environment variables are left out. Not a backup
+- `GET /api/config/export` — `config.redacted.json` in the schema-2 form with `"redacted": true`: no credentials, `sse_kms_key_id_set` marks a left-out KMS key ID, roles set by environment variables are left out. Not a backup
 - `GET /api/app-info` — public; includes `cookie_secure` so the sign-in page can explain a dropped cookie over plain HTTP
 - `POST /api/config` — write config; React strips derived fields via `toWritableConfig()` to avoid persisting runtime values. New role names must be unique, without commas or surrounding whitespace. Grants (`user_roles`, `default_role`) for added names are pruned before saving and for removed names after saving, so a re-created name never inherits old grants. Everywhere else a non-admin's grants are filtered by the current config (`users.effective_allowed_roles`); startup only logs dangling grants
 - With a stored configuration (dormant, tests only) both `/api/config` routes are versioned. GET adds `schema_version: 2`, `generation` (a string), `ETag: "asm-config-<generation>"`, per-role `available` / `unavailable_code`, and for admins `unavailable_reason`, `sse_approved` and `configuration` (`mode`, `endpoint_policy`, `key_state`, `warnings`); an unusable role is shown to admins as stored and goes back unchanged. POST takes an optional `If-Match`: another current version is 412 `CONFIG_CONFLICT` with `current_generation`; without the header the save applies over whatever is stored. It answers with the new `generation`, the ETag and `config`: the GET answer (`main._config_view`) for the snapshot it has just published (`Publication.snapshot`), not a second read. Errors are `{code, message}` with fixed texts, statuses in `main._CONFIG_ERROR_STATUS`. A POST without `schema_version` that would leave a No buckets role unrestricted (`allowed_buckets` omitted, `null` or `[]`) is `CONFIG_VERSION_REQUIRED`, while an explicit list of buckets is accepted; with `config.json` any `schema_version` is refused (`CONFIG_VERSION_UNSUPPORTED`)

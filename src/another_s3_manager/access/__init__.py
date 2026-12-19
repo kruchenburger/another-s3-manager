@@ -32,6 +32,7 @@ from another_s3_manager.access.passwords import (
 from another_s3_manager.access.policies import (
     DEFAULT_TOKEN_READ_BYTES,
     MAX_READ_BYTES_CEILING,
+    allows_every_bucket,
     allows_no_bucket,
     deletion_allowed,
     deletion_disabled,
@@ -71,6 +72,7 @@ from another_s3_manager.access.service import (
     managed_by_sso,
     mcp_access_summary,
     mcp_oauth_root_paths,
+    mcp_oauth_setting_names,
     mcp_oauth_settings,
     mcp_resource_metadata_url,
     oauth_metadata,
@@ -122,6 +124,7 @@ from another_s3_manager.access.users import (
     admin_password_set_via,
     adopt_legacy_accounts,
     ban_user,
+    count_role_assignments,
     prune_role_grants,
     prune_role_grants_in_transaction,
     reset_admin_password,
@@ -160,6 +163,7 @@ __all__ = [
     "validate_lifetime_minutes",
     "AccessDenied",
     "allowed_roles",
+    "allows_every_bucket",
     "allows_no_bucket",
     "deletion_allowed",
     "deletion_disabled",
@@ -202,7 +206,7 @@ __all__ += ["CURRENT_ACCOUNT_DENIALS"]
 __all__ += ["reset_admin_password"]
 
 
-__all__ += ["oidc_settings", "role_grants_lock"]
+__all__ += ["count_role_assignments", "mcp_oauth_setting_names", "oidc_settings", "role_grants_lock"]
 
 
 __all__ += [

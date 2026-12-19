@@ -283,12 +283,14 @@ SETTINGS = {
 
 def test_redacted_export_has_no_secret_and_can_be_read_back():
     text = document.dump_interchange(SETTINGS, redacted=True)
-    assert SECRET not in text and "secret_access_key" not in text
+    assert SECRET not in text and "secret_access_key" not in text and '"sse_kms_key_id":' not in text
     assert "Архив" in text and "example-id" in text
     parsed = document.parse_interchange(text)
     assert parsed.redacted and parsed.config["roles"][0]["allowed_buckets"] == []
-    # Without it the reader would take the role for one that uses the bucket's default key.
-    assert parsed.config["roles"][0]["sse_kms_key_id"] == "***REDACTED***"
+    # The file says that a key ID was left out, or the role would read as one that uses the bucket's
+    # default key; the settings read back do not hold that note.
+    assert json.loads(text)["roles"][0]["sse_kms_key_id_set"] is True
+    assert parsed.hidden_kms_roles == ("Архив",) and "sse_kms_key_id_set" not in parsed.config["roles"][0]
     document.preserve_role_secrets(parsed.config["roles"], SETTINGS["roles"])
     assert parsed.config["roles"] == SETTINGS["roles"]
 
@@ -298,7 +300,7 @@ def test_redacted_export_marks_a_key_id_that_is_set_whatever_is_stored(stored, m
     sealed = {"roles": [{"name": "a", "secret_access_key": ENVELOPE, "sse_kms_key_id": stored}]}
     text = document.dump_interchange(sealed, redacted=True)
     assert "token" not in text and "damaged" not in text
-    assert json.loads(text)["roles"] == [{"name": "a", **({"sse_kms_key_id": "***REDACTED***"} if marked else {})}]
+    assert json.loads(text)["roles"] == [{"name": "a", **({"sse_kms_key_id_set": True} if marked else {})}]
 
 
 def test_full_export_round_trips_and_never_contains_ciphertext():
@@ -308,6 +310,17 @@ def test_full_export_round_trips_and_never_contains_ciphertext():
     assert refused(document.dump_interchange, sealed, redacted=False).code == "CONFIG_RUNTIME_FIELD"
     moved = {"roles": [{"name": "a", "description": ENVELOPE}]}
     assert refused(document.dump_interchange, moved, redacted=True).code == "CONFIG_RUNTIME_FIELD"
+
+
+def test_a_file_may_not_use_the_nesting_level_the_stored_form_needs():
+    """What can be read can also be stored: the stored form keeps the settings one level deeper."""
+
+    def text(levels):
+        return '{"schema_version": 2, "roles": [], "x": ' + "[" * levels + "]" * levels + "}"
+
+    settings = document.parse_interchange(text(30)).config
+    document.dump_stored(document.StoredDocument(settings))
+    assert refused(document.parse_interchange, text(31)).reason == "nested deeper than 31 levels"
 
 
 def test_a_lone_surrogate_is_exported_as_an_escape():
@@ -374,3 +387,63 @@ def test_settings_problems_name_the_field():
     assert document.role_settings_problem({**role, "secret_access_key": ""}) == (
         "access_key_id and secret_access_key are required for s3_compatible type"
     )
+
+
+# --- Environment references ---
+
+REFERENCES = {
+    "roles": [
+        {"name": "a", "type": "credentials", "access_key_id": "${KEY_ID}", "secret_access_key": "${KEY}"},
+        {"name": "b", "type": "default", "sse_type": "SSE-KMS", "sse_kms_key_id": "${KMS}"},
+    ]
+}
+
+
+def test_references_are_resolved_only_as_whole_credential_values():
+    config, resolved = document.resolve_references(REFERENCES, {"KEY_ID": "id", "KEY": "secret", "KMS": "kms"})
+    first, second = config["roles"]
+    assert (first["access_key_id"], first["secret_access_key"], second["sse_kms_key_id"]) == ("id", "secret", "kms")
+    assert resolved == (("a", "access_key_id"), ("a", "secret_access_key"), ("b", "sse_kms_key_id"))
+    assert REFERENCES["roles"][0]["access_key_id"] == "${KEY_ID}"
+    # Anything around the name is an ordinary value, as in 1.x.
+    for value in ("x${KEY}", "${KEY}x", "$KEY", "${1KEY}", "${KEY:-x}"):
+        plain = {"roles": [{"name": "a", "secret_access_key": value}]}
+        assert document.resolve_references(plain, {"KEY": "secret"}) == (plain, ())
+        document.refuse_references(plain)
+
+
+@pytest.mark.parametrize("environ", [{}, {"KEY": ""}], ids=["missing", "empty"])
+def test_a_reference_without_a_value_is_refused(environ):
+    config = {"roles": [{"name": "a", "secret_access_key": "${KEY}"}]}
+    error = refused(document.resolve_references, config, environ)
+    assert error.reason == "roles[0].secret_access_key: KEY is not set in the environment"
+
+
+@pytest.mark.parametrize(
+    "config,path",
+    [
+        ({"roles": [{"name": "a", "endpoint_url": "${URL}"}]}, "roles[0].endpoint_url"),
+        ({"roles": [], "mcp_oauth": {"trusted_client_hosts": ["${HOST}"]}}, "mcp_oauth.trusted_client_hosts[0]"),
+    ],
+    ids=["role", "setting"],
+)
+def test_a_reference_anywhere_else_is_refused(config, path):
+    error = refused(document.resolve_references, config, {"URL": "https://s3.example.com", "HOST": "a.example"})
+    assert (error.code, error.reason) == (
+        "CONFIG_INTERPOLATION_FORBIDDEN",
+        f"{path} can't hold an environment reference",
+    )
+    assert refused(document.refuse_references, config).code == "CONFIG_INTERPOLATION_FORBIDDEN"
+
+
+# --- The 1.8 form ---
+
+
+def test_the_1_8_form_never_turns_no_buckets_into_all_buckets():
+    roles = [{"name": "all", "type": "default"}, {"name": "some", "type": "default", "allowed_buckets": ["one"]}]
+    exported = json.loads(document.dump_rollback(document.rollback_document({"roles": roles, "max_file_size": 1})))
+    assert exported == {"roles": [{**roles[0], "allowed_buckets": None}, roles[1]], "max_file_size": 1}
+    closed = {"roles": [*roles, {"name": "none", "type": "default", "allowed_buckets": []}]}
+    assert refused(document.rollback_document, closed).reason.endswith("\nRoles: none")
+    sealed = {"roles": [{"name": "a", "secret_access_key": ENVELOPE}]}
+    assert refused(document.rollback_document, sealed).code == "CONFIG_RUNTIME_FIELD"

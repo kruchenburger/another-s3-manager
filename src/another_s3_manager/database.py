@@ -495,9 +495,9 @@ def sqlite_reader(path: Path):
             raise DatabaseError("The SQLite database changed during inspection. Run asm db status again.")
 
 
-def begin_write(session: Session) -> None:
+def begin_write(session: Session | Connection) -> None:
     """Serialize writers across connections until commit or rollback."""
-    dialect = session.get_bind().dialect.name
+    dialect = (session if isinstance(session, Connection) else session.get_bind()).dialect.name
     if dialect == "sqlite":
         session.execute(text("BEGIN IMMEDIATE"))
         return
@@ -508,11 +508,15 @@ def begin_write(session: Session) -> None:
         raise DatabaseError("Cannot acquire the writer lock: expected exactly one schema version at head.")
 
 
-def get_engine(*, for_startup: bool = False) -> Engine:
-    """Lazy-initialize the module-level engine. Thread-safe via double-checked locking."""
+def get_engine(*, for_startup: bool = False, existing: bool = False) -> Engine:
+    """Lazy-initialize the module-level engine. Thread-safe via double-checked locking.
+
+    `existing`: the caller has seen that the database exists, so locating it must not create a
+    directory or load (and migrate) config.json.
+    """
     global _engine, _SessionLocal
     # Initialize with the exact URL checked before Access runs, without reopening the secret file.
-    checked = startup_url() if for_startup else None
+    checked = startup_url(read_only=existing) if for_startup or existing else None
     if _engine is None:
         with _init_lock:
             if _engine is None:  # double-checked locking — re-check after acquiring lock

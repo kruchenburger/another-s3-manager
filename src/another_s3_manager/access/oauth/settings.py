@@ -14,7 +14,7 @@ from . import redirects
 SCOPES = ("mcp:read", "mcp:write")
 CLIENTS_ALLOWED = ("known", "any", "configured")
 DEFAULT_TRUSTED_CLIENT_HOSTS = ("claude.ai", "vscode.dev", "chatgpt.com")
-_KEYS = frozenset(
+SETTING_NAMES = frozenset(
     {
         "enabled",
         "clients_allowed",
@@ -135,7 +135,7 @@ def mcp_oauth_settings(config: dict) -> OAuthSettings:
     section = config.get("mcp_oauth", {})
     if type(section) is not dict:
         raise ValueError("mcp_oauth must be an object")
-    unknown = set(section) - _KEYS
+    unknown = set(section) - SETTING_NAMES
     if unknown:
         raise ValueError(f"Unsupported mcp_oauth setting: {sorted(unknown)[0]}")
     personal_tokens_policy(config)

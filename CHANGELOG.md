@@ -26,7 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A role whose storage settings change stops the operations that use it.** They
   answer 409 `ROLE_CHANGED` ("This role changed during the operation. Start the
   operation again.") instead of continuing against the new storage or with the old
-  secret key. Before, only
+  secret key. A bucket list that is being read answers the same when the role stops
+  allowing every bucket. Before, only
   moves, deletes and copies did. The message for moves changed too.
 - When an upload in parts is stopped this way, ASM may not remove the parts it
   already sent. The error then says that an unfinished multipart upload was left

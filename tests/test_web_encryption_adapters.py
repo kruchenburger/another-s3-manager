@@ -85,7 +85,8 @@ def test_export_only_marks_a_kms_key_id_and_has_no_customer_key(app_client, monk
     response = app_client.get("/api/config/export", headers=headers)
     assert response.status_code == 200
     roles = {role["name"]: role for role in response.json()["roles"]}
-    assert roles["kms"]["sse_kms_key_id"] == "***REDACTED***" and KMS_ID not in response.text
+    assert roles["kms"]["sse_kms_key_id_set"] is True and "sse_kms_key_id" not in roles["kms"]
+    assert KMS_ID not in response.text
     assert roles["Default"]["sse_customer_key_env"] == "ASM_SSE_KEY_DEFAULT"
     assert KEY not in response.text
 

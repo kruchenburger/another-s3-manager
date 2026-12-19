@@ -476,7 +476,8 @@ def test_the_export_of_the_stored_settings_has_no_secret_and_no_protection_data(
         assert hidden not in text
     assert [role["name"] for role in body["roles"]] == ["Vault", "Keys", "Plain"]
     assert "secret_access_key" not in role_of(body, "Vault")
-    assert role_of(body, "Keys")["sse_kms_key_id"] == "***REDACTED***"
+    keys = role_of(body, "Keys")
+    assert keys["sse_kms_key_id_set"] is True and "sse_kms_key_id" not in keys
 
 
 def test_one_damaged_role_does_not_block_the_export(api):

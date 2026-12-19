@@ -19,6 +19,25 @@ def test_origin(url, expected):
 
 
 @pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("https://store.example:9443/path", "https://store.example:9443/path"),
+        ("https://user:MARK@store.example:9443/path", "https://store.example:9443"),
+        ("https://store.example/path?token=MARK", "https://store.example"),
+        ("https://store.example#MARK", "https://store.example"),
+        # An unescaped character in the password: what looks like the host isn't one.
+        ("https://user:12#MARK@store.example", "<redacted>"),
+        ("https://user:MARK/x@store.example", "<redacted>"),
+        ("user:MARK@store.example", "<redacted>"),
+        ("https://[MARK", "<redacted>"),
+        (5, "<redacted>"),
+    ],
+)
+def test_displayed_endpoint_holds_no_credential(url, expected):
+    assert accounts.displayed_endpoint(url) == expected
+
+
+@pytest.mark.parametrize(
     "url",
     [
         "ftp://store",
