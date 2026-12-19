@@ -631,6 +631,17 @@ def _storage_call(
         raise mapped
 
 
+@contextmanager
+def _later_read(tool: str, role: str, user: dict, bucket: str) -> Iterator[None]:
+    """Access lost after a tool's first S3 request: the same refusal as on the first one."""
+    try:
+        yield
+    except AccessDenied as error:
+        raise map_storage_error(
+            error, tool=tool, role=role, allowed_roles=user["allowed_roles"], bucket=bucket
+        ) from None
+
+
 # ------------------------------------------------------------------
 # list_roles — returns the intersection of user's allowed_roles and
 # role names defined in config (only what actually exists).
@@ -1141,7 +1152,8 @@ async def read_file(
     detection and decode with errors='replace' (undecodable bytes become the
     UTF-8 replacement character).
     """
-    with _tool_call("read_file"):
+    # HEAD, the sample and the read answer one request: they must see one storage.
+    with _tool_call("read_file"), _storage_service.one_action():
         token, user = await authenticate_mcp_request(_get_current_request())
         config = _config_module.load_config(force_reload=False)
         effective_max = access_service.effective_read_cap(
@@ -1181,9 +1193,10 @@ async def read_file(
             elif kind == "text:extensionless":
                 decision = "extensionless"
             else:  # sniff
-                sample = await run_in_threadpool(
-                    _storage_service.read_object_range_for_role, role, bucket, path, 0, 8191, user
-                )
+                with _later_read("read_file", role, user, bucket):
+                    sample = await run_in_threadpool(
+                        _storage_service.read_object_range_for_role, role, bucket, path, 0, 8191, user
+                    )
                 if _is_likely_text_sample(sample):
                     decision = "sniffed"
                 else:
@@ -1201,9 +1214,10 @@ async def read_file(
                     )
 
         try:
-            raw = await run_in_threadpool(
-                _storage_service.read_object_for_role, role, bucket, path, user, max_bytes=effective_max
-            )
+            with _later_read("read_file", role, user, bucket):
+                raw = await run_in_threadpool(
+                    _storage_service.read_object_for_role, role, bucket, path, user, max_bytes=effective_max
+                )
         except _storage.ReadTooLarge as error:
             # The object grew (or was replaced) between the HEAD and the GET.
             raise _file_too_large(error) from None

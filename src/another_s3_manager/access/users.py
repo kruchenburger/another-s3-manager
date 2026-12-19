@@ -734,11 +734,18 @@ def get_user_by_username(username: str) -> Optional[Dict[str, Any]]:
 
 
 def get_user_by_id(user_id: int) -> Optional[Dict[str, Any]]:
-    """Look up a job owner by immutable database identity."""
+    """Look up the account behind a running operation by immutable database identity.
+
+    Runs before every S3 request, so it takes the writer lock only to give a legacy row its
+    generation.
+    """
+    by_id = select(User).options(selectinload(User.roles)).where(User.id == user_id)
+    with session_scope() as session:
+        user = session.execute(by_id).scalar_one_or_none()
+        if user is None or user.auth_generation is not None:
+            return _user_to_dict(user) if user else None
     with write_scope() as session:
-        user = session.execute(
-            select(User).options(selectinload(User.roles)).where(User.id == user_id)
-        ).scalar_one_or_none()
+        user = session.execute(by_id).scalar_one_or_none()
         return _user_to_dict(materialize_generation(session, user)) if user else None
 
 

@@ -99,6 +99,25 @@ class S3EndpointNotAllowedError(S3OperationError):
         super().__init__("ENDPOINT_NOT_ALLOWED", message)
 
 
+# Why a stored role can't be used, in words for any caller; the exact reason stays with administrators.
+ROLE_UNAVAILABLE_MESSAGES = {
+    "ROLE_CREDENTIAL_UNAVAILABLE": "This role's stored credentials could not be read.",
+    "ROLE_OPERATOR_APPROVAL_REQUIRED": ("This role requires operator approval before its customer key can be used."),
+    "ROLE_CONFIGURATION_INVALID": "This role's configuration is invalid. Ask an administrator to repair it.",
+}
+
+
+class RoleUnavailableError(S3OperationError):
+    """The role is stored but can't be used. Other roles are not affected."""
+
+    default_http_status: ClassVar[int] = 503
+
+    def __init__(self, code: str):
+        if code not in ROLE_UNAVAILABLE_MESSAGES:
+            code = "ROLE_CONFIGURATION_INVALID"
+        super().__init__(code, ROLE_UNAVAILABLE_MESSAGES[code])
+
+
 class MoveError(S3OperationError):
     """Safe boundary error: no storage messages or untrusted identifiers."""
 
@@ -121,8 +140,9 @@ class MoveError(S3OperationError):
             "KEY_TOO_LONG": "The object key exceeds 1024 UTF-8 bytes.",
             "INVALID_REQUEST": "The request is invalid.",
             "ROLE_REQUIRED": "A storage role is required.",
-            "ROLE_CHANGED": "The role's storage settings changed while this move was running. Nothing more was copied or deleted.",
+            "ROLE_CHANGED": "This role changed during the operation. Start the operation again.",
             "ROLE_NOT_FOUND": "The storage role does not exist.",
+            **ROLE_UNAVAILABLE_MESSAGES,
             "ACCESS_DENIED": "Access to this storage location is not allowed.",
             "DELETION_DISABLED": "Deletion is disabled by the administrator.",
             "ALREADY_EXISTS": "A file or folder already exists with this name.",

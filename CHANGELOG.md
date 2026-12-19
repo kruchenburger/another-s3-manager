@@ -17,6 +17,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - ASM no longer starts when `users.json` or `bans.json` of a pre-1.0 installation
   is waiting to be imported and cannot be read. It used to log a warning and start
   with a new default admin instead of your accounts.
+- **Withdrawn access stops an operation that is already running.** ASM now checks
+  the account, the role, the bucket and the role's storage settings before every
+  request it sends to S3, not only when the operation starts. A long listing, an
+  upload in parts, a retry or the start of a download ends at the next request
+  after you disable the account, remove the grant or narrow the role's buckets.
+  A download whose data is already flowing finishes.
+- **A role whose storage settings change stops the operations that use it.** They
+  answer 409 `ROLE_CHANGED` ("This role changed during the operation. Start the
+  operation again.") instead of continuing against the new storage or with the old
+  secret key. Before, only
+  moves, deletes and copies did. The message for moves changed too.
+- When an upload in parts is stopped this way, ASM may not remove the parts it
+  already sent. The error then says that an unfinished multipart upload was left
+  in the bucket.
+- A move that loses access right after copying an object can't confirm the copy.
+  Cleaning up then reports that copy and leaves it in place.
+- Every MCP tool reports `ROLE_CHANGED` and `ACCESS_DENIED` by name, and
+  `read_file` reports access lost between its requests as `ROLE_NOT_ALLOWED` or
+  `BUCKET_NOT_ALLOWED` instead of `INTERNAL_ERROR`.
+- Any edit of `config.json`, such as a new secret key for a role, reconnects the
+  roles on their next use. After an edit by hand of the secret key alone, ASM could
+  keep using the old key until a restart.
 
 - **Settings → Download redacted config** replaces "Download config (JSON)". The
   file `config.redacted.json` leaves out every credential: secret access keys are
@@ -27,6 +49,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - The Save bar of the Settings page was mostly off the screen on phones.
+- A slow or unreachable storage endpoint no longer holds up requests to other
+  roles while ASM connects to it.
 - Importing the old `users.json` and `bans.json` could lose bans: if ASM stopped
   after the users were saved, the next start skipped the bans file and the banned
   users could sign in again. Both files are now checked first and imported

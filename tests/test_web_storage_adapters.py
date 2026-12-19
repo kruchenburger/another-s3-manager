@@ -309,3 +309,29 @@ def test_web_endpoint_refusal_is_structured_403(app_client, monkeypatch):
     assert response.json() == {
         "detail": {"code": "ENDPOINT_NOT_ALLOWED", "message": "Storage endpoint refused by policy."}
     }
+
+
+def test_web_reports_a_role_that_changed_or_can_not_be_used(app_client, monkeypatch):
+    from another_s3_manager.errors import MoveError, RoleUnavailableError
+
+    _, headers = login(app_client)
+    for failure, status, detail in (
+        (
+            MoveError("ROLE_CHANGED", 409),
+            409,
+            {"code": "ROLE_CHANGED", "message": "This role changed during the operation. Start the operation again."},
+        ),
+        (
+            RoleUnavailableError("ROLE_CREDENTIAL_UNAVAILABLE"),
+            503,
+            {
+                "code": "ROLE_CREDENTIAL_UNAVAILABLE",
+                "message": "This role's stored credentials could not be read.",
+            },
+        ),
+    ):
+        monkeypatch.setattr("another_s3_manager.s3_client.list_buckets_for_role", Mock(side_effect=failure))
+        response = app_client.get("/api/buckets", params={"role": "Default"}, headers=headers)
+        assert response.status_code == status
+        answer = response.json()["detail"]
+        assert {name: answer[name] for name in detail} == detail
