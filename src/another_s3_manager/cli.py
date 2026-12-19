@@ -243,9 +243,11 @@ def _config_status(args, parser) -> int:
 
 def _validate(args, parser) -> int:
     ready = schema.database_status().revision == database.SCHEMA_HEAD
-    review = config.console().validate(args.source, legacy=args.legacy, managed=args.managed, compare=ready)
-    if review is not None:
-        _print_review(review)
+    console = config.console()
+    if args.managed:
+        _warn(console.validate_managed(args.source, legacy=args.legacy))
+    else:
+        _print_review(console.validate(args.source, legacy=args.legacy, compare=ready))
     print("The configuration file is valid.")
     return 0
 

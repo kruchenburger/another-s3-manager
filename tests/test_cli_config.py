@@ -3,6 +3,7 @@
 import builtins
 import io
 import json
+import logging
 import os
 import shlex
 import sys
@@ -29,6 +30,7 @@ from tests.configuration.test_configuration_protection import (
     VAULT,
     envelope,
 )
+from tests.configuration.test_configuration_publisher import failing_commit, failing_prune, failing_statement
 
 DEFAULT = {"name": "Default", "type": "default"}
 TEAM = {"name": "Team", "type": "default"}
@@ -217,7 +219,7 @@ def test_looking_works_before_a_start_recorded_the_authority(run, tmp_path, orig
     with database.session_scope() as session:
         session.get(AppConfig, 0).control = control_record.new(origin).dump()
     status = json.loads(run("config", "status", "--json").out)
-    assert (status["mode"], status["generation"]) == ("uninitialized", 0)
+    assert (status["mode"], status["generation"]) == ("uninitialized", "0")
     assert status["endpoint_policy"]["effective"] == policy
     output = tmp_path / "export.json"
     run("config", "export", "--output", output)
@@ -283,7 +285,7 @@ def test_status_shows_the_mode_key_roles_and_endpoint_policy(run, monkeypatch):
     result = run("config", "status", "--json")
     assert json.loads(result.out) == {
         "mode": "database",
-        "generation": 3,
+        "generation": "3",
         "key": {"state": "available", "source": "ASM_CONFIG_KEY"},
         "unavailable_roles": [],
         "sse_roles": [{"role": "Vault", "endpoint": "https://s3.example.com", "trust": "approval", "approved": True}],
@@ -365,6 +367,9 @@ def test_validate_shows_the_change_and_writes_nothing(run, write):
         ('{"schema_version": 2, "roles": [], "roles": []}', (), "an object repeats a key"),
         ('{"schema_version": 3, "roles": []}', (), "schema_version must be 2"),
         ('{"roles": []}', (), "Pass --legacy to confirm that."),
+        ('{"schema_version": 2, "roles": [], "mcp_enabled": "no"}', (), "mcp_enabled must be boolean"),
+        ('{"schema_version": 2, "roles": [], "max_file_size": 512}', (), "max_file_size must be at least 1024"),
+        ('{"roles": [], "move_max_objects": 0}', ("--legacy",), "move_max_objects has a value that ASM 1.8"),
         ('{"schema_version": 2, "roles": []}', ("--legacy",), "Run the command without --legacy."),
         (
             '{"schema_version": 2, "roles": [{"name": "a", "type": "default", "description": "${HOME}"}]}',
@@ -380,7 +385,19 @@ def test_validate_shows_the_change_and_writes_nothing(run, write):
         ('{"schema_version": 2, "redacted": true, "roles": []}', ("--managed",), "This is a redacted export"),
         ('{"schema_version": 2, "roles": [{"name": "a", "type": "other"}]}', (), "Unknown role type"),
     ],
-    ids=["duplicate", "version", "legacy", "not-legacy", "reference", "missing-variable", "redacted", "role"],
+    ids=[
+        "duplicate",
+        "version",
+        "legacy",
+        "setting",
+        "small-limit",
+        "unusable-1x-setting",
+        "not-legacy",
+        "reference",
+        "missing-variable",
+        "redacted",
+        "role",
+    ],
 )
 def test_validate_refuses(run, write, text, options, message):
     result = run("config", "validate", "--from", write(text), *options, code=1)
@@ -392,7 +409,40 @@ def test_validate_reads_a_1x_file(run, write):
     assert "Roles added:      Team" in run("config", "validate", "--from", source, "--legacy").lines
 
 
+@pytest.mark.parametrize("options", [("--legacy",), ("--legacy", "--managed")], ids=["apply", "managed"])
+def test_validate_names_the_settings_of_a_1x_file_that_work_differently_than_written(run, write, options):
+    source = write({"roles": [TEAM], "max_file_size": 512, "max_client_load": "300000"})
+    result = run("config", "validate", "--from", source, *options)
+    assert result.err == "Warning: max_client_load is 300000, as ASM 1.8 used it. The file has another value or none.\n"
+    assert result.lines[-1] == "The configuration file is valid."
+
+
 # --- apply ---
+
+
+def test_apply_keeps_the_values_a_1x_file_had_in_1_8(run, write, tmp_path):
+    store(TEAM)
+    source = write(
+        {"roles": [TEAM], "max_file_size": "512", "mcp_list_page_size": 20_000, "presigned_url_max_ttl": 600}
+    )
+    result = run("config", "apply", "--from", source, "--legacy", "--if-generation", 3, "--yes")
+    assert "Warning: max_file_size is 512, as ASM 1.8 used it. The file has another value or none." in result.err
+    stored = stored_document()["config"]
+    assert (stored["max_file_size"], stored["mcp_list_page_size"]) == (512, 20_000)
+    assert (stored["presigned_url_default_ttl"], stored["presigned_url_max_ttl"]) == (600, 600)
+    # What is stored may come back through an export.
+    exported = tmp_path / "exported.json"
+    run("config", "export", "--output", exported, "--include-secrets", "--yes")
+    run("config", "apply", "--from", exported, "--if-generation", 4, "--yes")
+    assert stored_document()["config"]["max_file_size"] == 512
+
+
+def test_writing_a_default_down_is_no_changed_setting(run, write):
+    store(TEAM)
+    same = run("config", "validate", "--from", write(settings(TEAM, disable_deletion=False)))
+    assert "disable_deletion" not in same.out
+    changed = run("config", "validate", "--from", write(settings(TEAM, disable_deletion=True)))
+    assert any(line.startswith("Settings changed:") and line.endswith(" disable_deletion") for line in changed.lines)
 
 
 def test_apply_keeps_the_secrets_that_a_redacted_export_leaves_out(run, write, tmp_path, monkeypatch):
@@ -832,6 +882,57 @@ def test_a_managed_switch_is_refused_when_a_role_could_not_be_used(run):
     assert "ASM_NOT_SET is not set in the environment" in refused.err and table() == before
 
 
+@pytest.mark.parametrize(
+    "mode,failure",
+    [
+        ("managed", lambda: failing_statement("DELETE FROM app_config")),
+        ("managed", lambda: failing_statement("UPDATE app_config")),
+        ("managed", failing_commit),
+        ("database", failing_prune),
+        ("database", lambda: failing_statement("INSERT INTO app_config")),
+        ("database", lambda: failing_statement("UPDATE app_config")),
+        ("database", failing_commit),
+    ],
+    ids=[
+        "managed-delete-document",
+        "managed-control-after-delete",
+        "managed-commit",
+        "database-after-prune",
+        "database-insert-document",
+        "database-control-after-insert",
+        "database-commit",
+    ],
+)
+def test_a_database_failure_at_any_step_of_a_switch_changes_nothing(write, caplog, mode, failure):
+    """The document, its generation, the grants and the defaults change together or not at all."""
+    if mode == "managed":
+        store(DEFAULT, TEAM)
+        source = config.CONFIG_FILE
+    else:
+        write_rows(None, generation=3, control=MANAGED)
+        source = write(settings(DEFAULT))
+    member("Default", "Team", default="Team")
+    config.CONFIG_FILE.write_text(json.dumps(settings(DEFAULT, TEAM)), encoding="utf-8")
+
+    def access_of_member():
+        user = users.get_user_by_username("member")
+        return user["allowed_roles"], user["default_role"]
+
+    before = table()
+    console = config.console()
+    switch = console.plan_mode(mode, source)
+    with failure(), pytest.raises(document.DocumentError) as refused:
+        console.switch_mode(switch)
+    assert refused.value.code == "CONFIG_SAVE_FAILED"
+    assert table() == before and access_of_member() == (["Default", "Team"], "Team")
+    assert SECRET not in caplog.text and "Configuration mode switched" not in caplog.text
+
+    # The same switch succeeds when the database is back.
+    assert console.switch_mode(switch) == 4
+    assert control_record.parse(table()[0][2]).mode == mode
+    assert access_of_member() == ((["Default", "Team"], "Team") if mode == "managed" else (["Default"], None))
+
+
 def test_a_broken_customer_key_costs_only_its_role(run, tmp_path, monkeypatch):
     """An unrelated change is applied; the role keeps what is stored."""
     monkeypatch.setenv("ASM_SSE_KEY_VAULT", "k" * 31)
@@ -915,6 +1016,47 @@ def test_recover_starts_over_with_a_new_key(run, tmp_path, monkeypatch):
     # Nothing that could not be read is thrown away.
     assert stored_roles()["Vault"]["secret_access_key"] == envelope(SECRET_TOKEN)
     assert json.loads(run("config", "status", "--json").out)["key"]["state"] == "available"
+
+
+@pytest.fixture
+def maintenance_log(caplog):
+    caplog.set_level(logging.INFO, logger="another_s3_manager")
+    # alembic's fileConfig, when the schema was created in this process.
+    logging.getLogger("another_s3_manager.configuration.service").disabled = False
+    return caplog
+
+
+def maintenance_events(caplog):
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("Configuration key maintenance ")
+    ]
+
+
+def test_key_maintenance_logs_one_event_without_protected_values(run, monkeypatch, maintenance_log):
+    monkeypatch.setenv("ASM_SSE_KEY_VAULT", "k" * 32)
+    store_pinned(monkeypatch, f"{KEY_2} {KEY_1}")
+    run("config", "rekey", "--yes")
+    monkeypatch.setenv("ASM_CONFIG_KEY", KEY_1)
+    run("config", "recover", "--yes")
+    run("config", "recover", "--yes", code=1)
+    assert maintenance_events(maintenance_log) == [
+        "Configuration key maintenance action=rekey generation=4 by=console unreadable_credentials=0 approvals=0 "
+        "private_endpoints=0",
+        # Both stored credentials and the approval of the Vault role belonged to the other key.
+        "Configuration key maintenance action=recover generation=5 by=console unreadable_credentials=2 approvals=1 "
+        "private_endpoints=1",
+    ]
+    for value in (SECRET, SECRET_TOKEN, APPROVAL_TAG, KEY_1, KEY_2):
+        assert value not in maintenance_log.text
+
+
+def test_a_rekey_without_protected_values_logs_no_event(run, monkeypatch, maintenance_log):
+    monkeypatch.setenv("ASM_CONFIG_KEY", KEY_1)
+    store(DEFAULT)
+    run("config", "rekey", "--yes")
+    assert maintenance_events(maintenance_log) == [] and table()[0][1] == 3
 
 
 # --- prepare-rollback ---

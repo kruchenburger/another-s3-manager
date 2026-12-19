@@ -622,14 +622,16 @@ def _get_default_config() -> Dict[str, Any]:
     }
 
 
-def resolve_presigned_ttls(config: Dict[str, Any]) -> tuple[int, int]:
+def resolve_presigned_ttls(config: Dict[str, Any], *, report: bool = True) -> tuple[int, int]:
     """Resolve (default_ttl, max_ttl) for presigned URLs in seconds.
 
     Resolution order per field: config value → env var → hardcoded default.
     `max_ttl` is clamped to the 7-day SigV4 ceiling. If a hand-edited config
     has default > max, the effective default is min(default, max) (logged).
-    Garbage values fall back to the hardcoded defaults.
+    Garbage values fall back to the hardcoded defaults. `report=False` logs none of this:
+    the caller says what the file's value became.
     """
+    warn = logger.warning if report else logger.debug
 
     def _coerce(value: Any, env_name: str, fallback: int) -> int:
         if value is None:
@@ -639,7 +641,7 @@ def resolve_presigned_ttls(config: Dict[str, Any]) -> tuple[int, int]:
         try:
             return int(value)
         except (ValueError, TypeError):
-            logger.warning("Invalid %s value %r — using default %d", env_name, value, fallback)
+            warn("Invalid %s value %r — using default %d", env_name, value, fallback)
             return fallback
 
     max_ttl = _coerce(
@@ -648,7 +650,7 @@ def resolve_presigned_ttls(config: Dict[str, Any]) -> tuple[int, int]:
         DEFAULT_PRESIGNED_URL_MAX_TTL,
     )
     if max_ttl > PRESIGNED_URL_HARD_CEILING:
-        logger.warning(
+        warn(
             "presigned_url_max_ttl %d exceeds the 7-day ceiling — clamping to %d",
             max_ttl,
             PRESIGNED_URL_HARD_CEILING,
@@ -661,7 +663,7 @@ def resolve_presigned_ttls(config: Dict[str, Any]) -> tuple[int, int]:
         DEFAULT_PRESIGNED_URL_DEFAULT_TTL,
     )
     if default_ttl > max_ttl:
-        logger.warning(
+        warn(
             "presigned_url_default_ttl %d exceeds max %d — using max as the effective default",
             default_ttl,
             max_ttl,

@@ -1,6 +1,7 @@
 """The managed file: read as a whole, followed while it changes, and never written."""
 
 import json
+import logging
 import os
 
 import pytest
@@ -47,8 +48,9 @@ def test_the_file_is_never_written():
         '{"roles": [], "roles": []}',
         '{"schema_version": 3, "roles": []}',
         '{"schema_version": 2, "redacted": true, "roles": []}',
+        '{"schema_version": 2, "roles": [], "max_file_size": 0}',
     ],
-    ids=["missing", "syntax", "repeated-key", "version", "redacted"],
+    ids=["missing", "syntax", "repeated-key", "version", "redacted", "setting"],
 )
 def test_an_unusable_file_withdraws_the_settings_until_it_is_corrected(broken):
     write({"roles": [ROLE]})
@@ -65,6 +67,73 @@ def test_an_unusable_file_withdraws_the_settings_until_it_is_corrected(broken):
         seen.recheck(session)
     write({"roles": [{**ROLE, "name": "Corrected"}]})
     assert role(name="Corrected")["access_key_id"] == "AKIA1"
+
+
+@pytest.mark.parametrize(
+    ("setting", "value"),
+    [
+        ("enable_lazy_loading", "yes"),
+        ("max_file_size", "big"),
+        ("move_max_objects", 0),
+        ("max_client_load", 200_001),
+        ("presigned_url_default_ttl", 1),
+        ("presigned_url_max_ttl", 604_801),
+        ("preview_text_extensions", "txt"),
+        ("upload_inline_extensions", [1]),
+        ("password_min_length", -1),
+        ("mcp_enabled", "false"),
+        ("mcp_disable_writes", 1),
+        ("mcp_text_extensions", "log"),
+        ("mcp_list_page_size", 0),
+    ],
+)
+def test_a_setting_that_the_web_refuses_is_refused_in_a_schema_2_file_by_name(setting, value):
+    write({"roles": [ROLE], setting: value}, schema_version=2)
+    with pytest.raises(config.ConfigInvalid, match=setting):
+        config.load_config()
+
+
+def test_a_setting_is_normalized_like_a_save_and_an_omitted_one_keeps_its_default(monkeypatch):
+    monkeypatch.setenv("MAX_CLIENT_LOAD", "777")
+    settings = {"password_min_length": "12", "presigned_url_max_ttl": "600", "preview_text_extensions": [".TXT", " "]}
+    write({"roles": [ROLE], **settings}, schema_version=2)
+    seen = config.load_config()
+    assert {key: seen[key] for key in settings} == {
+        "password_min_length": 12,
+        "presigned_url_max_ttl": 600,
+        "preview_text_extensions": ["txt"],
+    }
+    # The default lifetime is longer than this maximum; only a pair that the file gives is compared.
+    assert (seen["presigned_url_default_ttl"], config.resolve_presigned_ttls(seen)) == (3600, (600, 600))
+    assert (seen["max_client_load"], seen["mcp_list_page_size"], seen["password_min_digits"]) == (777, 1000, 1)
+
+
+def test_a_1x_file_keeps_the_values_1_8_worked_with_and_says_so_once(caplog):
+    """At the start and after every change of the file."""
+    written = {"max_file_size": 512, "max_client_load": "300000", "mcp_list_page_size": None}
+    write({"roles": [ROLE], **written, "presigned_url_default_ttl": 7200, "presigned_url_max_ttl": 600})
+
+    def notes():
+        return [r.getMessage() for r in caplog.records if "ASM 1.8" in r.getMessage()]
+
+    with caplog.at_level(logging.WARNING):
+        for _ in range(2):
+            seen = config.load_config()
+            assert (seen["max_file_size"], seen["max_client_load"], seen["mcp_list_page_size"]) == (512, 300_000, 1000)
+            assert config.resolve_presigned_ttls(seen) == (600, 600)
+            assert len(notes()) == 3  # 512 is used as written
+        assert (
+            "Managed configuration: max_client_load is 300000, as ASM 1.8 used it. The file has another value or none."
+            in notes()
+        )
+        write({"roles": [ROLE], "max_file_size": "100"})
+        assert config.load_config(force_reload=True)["max_file_size"] == 100
+        assert notes()[3:] == [
+            "Managed configuration: max_file_size is 100, as ASM 1.8 used it. The file has another value or none."
+        ]
+    write({"roles": [ROLE], "move_max_objects": 0})
+    with pytest.raises(config.ConfigInvalid, match="move_max_objects"):
+        config.load_config(force_reload=True)
 
 
 def test_a_missing_file_never_becomes_defaults():

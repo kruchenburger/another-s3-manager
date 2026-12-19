@@ -2,13 +2,16 @@ import { NumberInput, Stack, Switch, TagsInput, Text } from "@mantine/core";
 import type { UseFormReturnType } from "@mantine/form";
 import { FieldLabelWithHelp } from "@/components/FieldLabelWithHelp/FieldLabelWithHelp";
 import type { SettingsFormValues } from "./SettingsPage";
+import { exactSize, storedRange } from "./storedRange";
 
 interface SettingsMcpTabProps {
   form: UseFormReturnType<SettingsFormValues>;
   readOnly: boolean;
+  /** Bytes, as stored. */
+  maxReadBytes: number;
 }
 
-export function SettingsMcpTab({ form, readOnly }: SettingsMcpTabProps) {
+export function SettingsMcpTab({ form, readOnly, maxReadBytes }: SettingsMcpTabProps) {
   return (
     <Stack gap="md" maw={520} mt="md">
       <Text size="sm" c="dimmed">
@@ -35,9 +38,8 @@ export function SettingsMcpTab({ form, readOnly }: SettingsMcpTabProps) {
             help="Server-wide cap on read_file response size. Applied as min(token cap, this). Hard ceiling: 10 MB."
           />
         }
-        description="Hard ceiling: 10 MB."
-        min={0.001}
-        max={10}
+        description={`${exactSize(maxReadBytes, 3) ?? ""} Hard ceiling: 10 MB.`.trim()}
+        {...storedRange(form, "mcp_global_max_read_bytes_mb", 0.001, 10)}
         step={0.5}
         decimalScale={3}
         disabled={readOnly}
@@ -51,8 +53,7 @@ export function SettingsMcpTab({ form, readOnly }: SettingsMcpTabProps) {
           />
         }
         description="Default 50000 keys."
-        min={1000}
-        max={1000000}
+        {...storedRange(form, "mcp_summary_max_keys", 1000, 1000000)}
         step={1000}
         disabled={readOnly}
         {...form.getInputProps("mcp_summary_max_keys")}
@@ -65,8 +66,7 @@ export function SettingsMcpTab({ form, readOnly }: SettingsMcpTabProps) {
           />
         }
         description="Default 20 pages (1000 entries each)."
-        min={1}
-        max={200}
+        {...storedRange(form, "mcp_summary_prefix_scan_pages", 1, 200)}
         step={5}
         disabled={readOnly}
         {...form.getInputProps("mcp_summary_prefix_scan_pages")}
@@ -79,8 +79,7 @@ export function SettingsMcpTab({ form, readOnly }: SettingsMcpTabProps) {
           />
         }
         description="Default 1000 keys."
-        min={1}
-        max={10000}
+        {...storedRange(form, "mcp_list_page_size", 1, 10000)}
         step={100}
         disabled={readOnly}
         {...form.getInputProps("mcp_list_page_size")}
@@ -93,8 +92,7 @@ export function SettingsMcpTab({ form, readOnly }: SettingsMcpTabProps) {
           />
         }
         description="Default 10000 keys."
-        min={1}
-        max={10000}
+        {...storedRange(form, "mcp_list_max_page_size", 1, 10000)}
         step={1000}
         disabled={readOnly}
         {...form.getInputProps("mcp_list_max_page_size")}

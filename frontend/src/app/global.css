@@ -183,6 +183,17 @@ body:has([data-bulk-bar]) .mantine-Notifications-root[data-position^="bottom"] {
   bottom: 80px;
 }
 
+/* The browser must not leave the control it scrolls to (Tab, an error) under the fixed save
+   bar. The same heights as the bottom padding of the Settings page. */
+html:has([data-settings-save-bar]) {
+  scroll-padding-bottom: 80px;
+}
+@media (max-width: 47.99em) {
+  html:has([data-settings-save-bar]) {
+    scroll-padding-bottom: 120px;
+  }
+}
+
 /* Phones: the centered bulk bar reaches the scroll-to-top button's corner
    (right: 36) and the round button lands ON the Delete button. Hide it
    while a selection is active — desktop keeps both (no overlap there). */

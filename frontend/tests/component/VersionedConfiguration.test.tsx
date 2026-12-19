@@ -59,6 +59,7 @@ function stored(
       endpoint_policy: "strict",
       key_state: "available",
       warnings: [],
+      endpoint_credentials: [],
       ...state,
     },
     roles: [files],

@@ -243,6 +243,20 @@ class Attempt:
 _active_attempt: ContextVar[Attempt | None] = ContextVar("asm_storage_attempt", default=None)
 
 
+# The caller's own rule for writing under the current configuration; it raises AccessDenied.
+_write_rule: ContextVar[Callable[[dict], None] | None] = ContextVar("asm_write_rule", default=None)
+
+
+@contextmanager
+def write_rule(require: Callable[[dict], None]):
+    """Every write request that the operations inside send is checked with `require` first, retries included."""
+    token = _write_rule.set(require)
+    try:
+        yield
+    finally:
+        _write_rule.reset(token)
+
+
 # Role -> connection, shared by the operations of one action.
 _action_bindings: ContextVar[Dict[str, _Binding] | None] = ContextVar("asm_action_bindings", default=None)
 
@@ -294,7 +308,7 @@ def admitted(attempt: Attempt):
     try:
         yield
     except Exception as error:
-        if not attempt.abandoned_upload or isinstance(error, (ConfigInvalid, ConfigurationChanged)):
+        if not attempt.abandoned_upload:
             raise
         raise _with_abandoned_upload(error) from error.__cause__
     finally:
@@ -303,6 +317,10 @@ def admitted(attempt: Attempt):
 
 def _with_abandoned_upload(error: Exception) -> Exception:
     """The same failure, whose message also says what stayed in the bucket."""
+    if isinstance(error, (ConfigInvalid, ConfigurationChanged)):
+        # Its own text is for the log; clients get a fixed one.
+        error.left_behind = _ABANDONED_UPLOAD_NOTE
+        return error
     if isinstance(error, (ClientError, BotoCoreError)):
         error = classify_boto_error(error)
     text = str(error)
@@ -394,6 +412,10 @@ _GUARDED_OPERATIONS = (
 )
 
 
+# Any other request counts as a write.
+_READ_OPERATIONS = ("Get", "Head", "List")
+
+
 def _register_delete_handlers(client):
     """Install immutable handlers before publishing a client to worker threads."""
 
@@ -407,12 +429,15 @@ def _register_delete_handlers(client):
         attempt = _active_attempt.get()
         if attempt is None:
             return
-        state = getattr(_delete_guard_state, "value", None)
-        if state is not None and state[0] is client and operation_name in _GUARDED_OPERATIONS:
-            # before_sign runs the stricter check against the current configuration.
-            attempt.require_client(client)
-            return
         try:
+            require_write = _write_rule.get()
+            if require_write is not None and not operation_name.startswith(_READ_OPERATIONS):
+                require_write(current_state(None)[1])
+            state = getattr(_delete_guard_state, "value", None)
+            if state is not None and state[0] is client and operation_name in _GUARDED_OPERATIONS:
+                # before_sign runs the stricter check against the current configuration.
+                attempt.require_client(client)
+                return
             attempt.check(client)
         except Exception:
             if operation_name == "AbortMultipartUpload":

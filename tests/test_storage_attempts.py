@@ -23,7 +23,7 @@ from fastapi import HTTPException
 from sqlalchemy import event
 from sqlalchemy.exc import SQLAlchemyError
 
-from another_s3_manager import access, config, mcp_server, s3_client, users
+from another_s3_manager import access, config, main, mcp_server, s3_client, users
 from another_s3_manager import move_jobs as moves
 from another_s3_manager.configuration import document, protection, service
 from another_s3_manager.database import get_engine
@@ -421,6 +421,45 @@ async def test_read_file_never_goes_on_at_another_storage(store, ready, agent, l
     assert ready.sent[-1] == last and ready.sent.count(last) == 1 and ready.built == []
 
 
+# --- Writes of an MCP tool ---
+
+
+def prohibit_writes(store):
+    store.change(mcp_disable_writes=True)
+
+
+AGENT_WRITES = {
+    "PutObject": lambda: mcp_server.upload_file("Team", "bucket", "file", "YWJj"),
+    "CopyObject": lambda: mcp_server.copy_object("Team", "bucket", "file", "other", "copy"),
+    "DeleteObject": lambda: mcp_server.delete_file("Team", "bucket", "source/1"),
+    "DeleteObjects": lambda: mcp_server.delete_file("Team", "bucket", "source/"),
+}
+
+
+@pytest.mark.parametrize("operation", AGENT_WRITES)
+async def test_an_agent_repeats_no_write_after_writes_are_prohibited(store, ready, agent, operation):
+    ready.statuses[operation, 1] = (500, "InternalError")
+    ready.at(operation, 1, lambda: prohibit_writes(store))
+    with pytest.raises(McpError) as error:
+        await AGENT_WRITES[operation]()
+    assert error.value.code == "READ_ONLY_SERVER" and "Server config disables MCP writes" in error.value.message
+    assert ready.sent.count(operation) == 1
+
+
+async def test_an_agent_keeps_the_source_after_writes_are_prohibited(store, ready, agent):
+    ready.at("CopyObject", 1, lambda: prohibit_writes(store))
+    result = await mcp_server.copy_object("Team", "bucket", "file", "other", "copy", delete_source=True)
+    assert (result["copied"], result["moved"], result["source_kept_reason"]) == (True, False, "READ_ONLY_SERVER")
+    assert result["message"] == "Copied, source kept. Server config disables MCP writes"
+    assert "DeleteObject" not in ready.sent
+
+
+def test_the_prohibition_of_mcp_writes_stops_no_one_else(store, ready, alice):
+    ready.at("CreateMultipartUpload", 1, lambda: prohibit_writes(store))
+    upload(alice)
+    assert ready.sent[-1] == "CompleteMultipartUpload"
+
+
 # --- The list of all buckets ---
 
 
@@ -651,6 +690,27 @@ def test_an_upload_is_not_completed_after_a_revocation(store, ready, alice, capl
     assert "its removal was refused. role=Team bucket=bucket" in caplog.text
 
 
+def withdraw(store):
+    """The configuration can't be used any more: the managed file is broken, or the stored one unreadable."""
+    if isinstance(store, FileStore):
+        config.CONFIG_FILE.write_text("{broken", encoding="utf-8")
+    else:
+        write_rows("{broken", generation=store.generation + 1)
+
+
+async def test_a_configuration_outage_says_what_stayed(store, ready, alice):
+    """The client reads the code and the text of the outage, and that parts are left."""
+    ready.at("CreateMultipartUpload", 1, lambda: withdraw(store))
+    with pytest.raises(config.ConfigInvalid) as error:
+        upload(alice)
+    assert ready.sent == ["CreateMultipartUpload"]
+    code = "CONFIG_INVALID" if isinstance(store, FileStore) else "CONFIG_UNAVAILABLE"
+    web = json.loads((await main.config_invalid_handler(None, error.value)).body)["detail"]
+    tool = mcp_server._unexpected_tool_error("upload_file", error.value)
+    assert (web["code"], web["message"]) == (tool.code, tool.message)
+    assert tool.code == code and tool.message.startswith("Configuration is") and NOTE in tool.message
+
+
 def test_a_failed_upload_that_may_be_aborted_leaves_no_note(ready, alice):
     ready.statuses["UploadPart", 1] = (403, "AccessDenied")
     with pytest.raises(Exception) as error:
@@ -697,6 +757,15 @@ def test_a_copy_that_can_not_be_verified_is_recorded_without_an_etag(store, read
     refused(code, moves.copy_entry, "Team", "bucket", ENTRY)
     assert ready.sent[-1] == "CopyObject"
     assert job.copied == {"dest/file": None}
+
+
+def test_a_move_reports_the_parts_that_an_outage_left(store, ready, job, monkeypatch):
+    monkeypatch.setattr(moves, "MULTIPART_THRESHOLD", 2)
+    ready.statuses["HeadObject", 1] = (404, "NoSuchKey")
+    ready.at("CreateMultipartUpload", 1, lambda: withdraw(store))
+    with pytest.raises(MoveError) as error:
+        moves.copy_entry("Team", "bucket", ENTRY)
+    assert NOTE in str(error.value) and "AbortMultipartUpload" not in ready.sent
 
 
 def test_a_copy_is_still_verified_after_deletion_was_turned_off(store, ready, job):

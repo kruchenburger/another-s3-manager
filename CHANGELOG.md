@@ -69,11 +69,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **`asm config`**: `status`, `validate`, `export`, `apply`, `set`, `approve-sse`,
-  `switch-mode`, `rekey`, `recover` and `prepare-rollback`.
+  `switch-mode`, `rekey`, `recover` and `prepare-rollback`. `status --json` gives the generation
+  as text, as the web API does.
 - **Two admins no longer overwrite each other.** A save over settings that somebody else has
   changed is refused, and the page says so.
 - **No buckets** is a choice of its own in the role form, next to All buckets and
   Selected buckets.
+- `asm config rekey` and `recover` write a log line with the new generation and the number of
+  credentials and approvals concerned.
+- The Settings page names the roles whose endpoint URL may contain a credential, because the
+  downloaded settings keep that URL as it is.
 - A managed file can take credentials from the environment: write `${NAME}` as the
   value of `access_key_id`, `secret_access_key` or `sse_kms_key_id`.
 - The plaintext `config.json.migrated.bak` is private (0600), and the Settings page warns until
@@ -83,7 +88,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Database schema `c200a001`.** The upgrade adds one internal table on SQLite,
   PostgreSQL and MySQL. Accounts, tokens and connected MCP apps are untouched, also when you go back.
-- One damaged or incomplete role makes only itself unavailable; the others keep working.
+- One damaged or incomplete role makes only itself unavailable; the others keep working. The
+  first start imports an incomplete role, names it in the log, and you complete it on the Roles page.
+- **A configuration file from 1.x keeps the settings it had in 1.8.** In a file without
+  `schema_version`, a limit, password rule, extension list, MCP setting or link validity keeps the
+  value that 1.8 worked with, also one that the Settings page would refuse today, such as a file
+  size limit of 512 bytes. Where that value differs from what the file says (`null`, a number
+  written as text, a default link validity above the maximum), the log names the setting and the
+  value. Only what 1.8 could not work with is refused, such as `move_max_objects: 0` or a password
+  rule that isn't a number.
+- **A file with `"schema_version": 2` is checked like settings saved in the browser**, and the
+  message names a wrong setting.
+- A refused setting stops the first start before anything changes when the file is imported. In
+  managed mode ASM starts and answers 503 until the file is corrected; only unsafe role encryption
+  or an invalid role name stops that start.
+- Turning off writes via MCP also stops an upload, copy or delete that an agent has already started.
 - Settings that only the operator may change (`mcp_oauth`, `auth.oidc.email_linking`) are
   changed with `asm config set`, or in the managed file.
 - ASM no longer starts when `users.json` or `bans.json` of a pre-1.0 installation
@@ -101,7 +120,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   secret key. A bucket list that is being read answers the same when the role stops
   allowing every bucket. Before, only
   moves, deletes and copies did. The message for moves changed too.
-- When an upload in parts is stopped this way, ASM may not remove the parts it
+- When an upload in parts is stopped this way, or because the settings can't be read, ASM may not remove the parts it
   already sent. The error then says that an unfinished multipart upload was left
   in the bucket.
 - A move that loses access right after copying an object can't confirm the copy.
@@ -121,6 +140,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - The Save bar of the Settings page was mostly off the screen on phones.
+- A slow database no longer holds up every other request, `/health` included, while ASM reads
+  the settings or an account.
 - A slow or unreachable storage endpoint no longer holds up requests to other
   roles while ASM connects to it.
 - Importing the old `users.json` and `bans.json` could lose bans: if ASM stopped

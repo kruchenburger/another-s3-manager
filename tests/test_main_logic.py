@@ -78,7 +78,7 @@ async def test_get_config_admin_env_fallbacks(monkeypatch, reload_main):
     monkeypatch.setenv("ENABLE_LAZY_LOADING", "false")
     monkeypatch.setenv("MAX_FILE_SIZE", str(50 * 1024 * 1024))
 
-    result = await main.get_config(False, {"is_admin": True})
+    result = main.get_config(False, {"is_admin": True})
 
     assert result["disable_deletion"] is True
     assert result["enable_lazy_loading"] is False
@@ -115,7 +115,7 @@ async def test_get_config_non_admin_filters_roles(monkeypatch, reload_main):
 
     monkeypatch.setattr(main, "get_user_by_username", lambda username: copy.deepcopy(user_dict))
 
-    result = await main.get_config(False, {"username": "demo", "is_admin": False})
+    result = main.get_config(False, {"username": "demo", "is_admin": False})
 
     assert result["roles"] == [
         {"name": "RoleB", "type": "credentials", "access_key_id": "AKIA1098765432ZYXW10", "available": True}
@@ -136,7 +136,7 @@ async def test_get_config_user_missing(monkeypatch, reload_main):
     monkeypatch.setattr(main, "get_user_by_username", lambda username: None)
 
     with pytest.raises(HTTPException) as exc:
-        await main.get_config(False, {"username": "ghost", "is_admin": False})
+        main.get_config(False, {"username": "ghost", "is_admin": False})
     assert exc.value.status_code == 404
 
 
@@ -1110,7 +1110,7 @@ def test_update_config_rejects_string_role_delete_permission():
 async def test_me_role_permissions_are_computed_for_current_grants(monkeypatch, reload_main, admin):
     main = reload_main
     patch_load_config(monkeypatch, main, {"roles": [{"name": "r", "allow_delete": False}, {"name": "other"}]})
-    result = await main.get_current_user_info({"is_admin": admin, "allowed_roles": ["r", "gone"]})
+    result = main.get_current_user_info({"is_admin": admin, "allowed_roles": ["r", "gone"]})
     assert result["role_permissions"] == (
         {"r": {"delete": False, "presign": True}, "other": {"delete": True, "presign": True}}
         if admin
