@@ -31,6 +31,7 @@ lands soon after `t0` (not only after the slow call has already returned).
 """
 
 import asyncio
+import threading
 import time
 from unittest.mock import patch
 
@@ -233,46 +234,28 @@ _FAKE_SUMMARY = {
 
 @pytest.mark.asyncio
 async def test_bucket_summary_offload_does_not_stall_event_loop(alice_offload, tool_registry):
-    """While bucket_summary's underlying S3 walk is "in flight" (blocking,
-    patched to sleep), a plain asyncio coroutine ticking on the SAME event
-    loop must record its first tick almost immediately — not only after the
-    slow call has already returned.
+    """While bucket_summary's S3 walk is "in flight", another coroutine on the SAME event loop runs.
 
-    No HTTP layer needed here — both coroutines are scheduled directly on
-    this test's event loop via asyncio.gather, which is exactly what would
-    happen when one MCP session's bucket_summary call and another session's
-    (or the web UI's) request share the same process event loop.
-
-    The ticker measures elapsed time from a SHARED t0 captured before
-    asyncio.gather is even called — not from a `time.perf_counter()` read
-    inside the ticker's own coroutine body. That distinction matters: if the
-    ticker's own "start" were captured lazily on its first line, an unfixed
-    call that monopolizes the thread for SLOW_SECONDS before the ticker ever
-    gets to run would still let the ticker tick a bunch of times afterward
-    within its own (now late-starting) window — passing the test for the
-    wrong reason. Anchoring to the external t0 instead makes "the first tick
-    arrived late" visible and catches exactly that failure mode.
-
-    On UNFIXED code (summarize_bucket_for_role called directly, no
-    run_in_threadpool), the tool coroutine has nothing else to await before
-    reaching the blocking sleep, so it monopolizes the thread from the
-    moment it is scheduled — the ticker's first append() cannot happen until
-    the sleep is over, and this test then fails.
+    Proved without a clock: the fake S3 call finishes only after that coroutine answers it. On
+    UNFIXED code (summarize_bucket_for_role called directly, no run_in_threadpool) the call holds
+    the loop's own thread, the coroutine can never answer, and the bounded wait runs out.
     """
     _, plaintext = alice_offload
+    in_flight = threading.Event()
+    answered = threading.Event()
+    answers: list[bool] = []
 
     def _slow_summarize(*args, **kwargs):
-        time.sleep(SLOW_SECONDS)
+        in_flight.set()
+        answers.append(answered.wait(timeout=10))
         return dict(_FAKE_SUMMARY)
 
-    t0 = time.perf_counter()
-    ticks: list[float] = []
     stop = asyncio.Event()
 
-    async def ticker() -> None:
-        while not stop.is_set():
-            ticks.append(time.perf_counter() - t0)
+    async def other_work() -> None:
+        while not stop.is_set() and not in_flight.is_set():
             await asyncio.sleep(0.01)
+        answered.set()
 
     async def run_summary():
         try:
@@ -281,16 +264,7 @@ async def test_bucket_summary_offload_does_not_stall_event_loop(alice_offload, t
             stop.set()
 
     with patch("another_s3_manager.s3_client.summarize_bucket_for_role", side_effect=_slow_summarize):
-        result, _ = await asyncio.gather(run_summary(), ticker())
+        result, _ = await asyncio.gather(run_summary(), other_work())
 
     assert result["scanned_objects"] == 3
-    assert ticks, "the ticker never got a chance to run at all"
-
-    # The proof: the FIRST tick must land in a small fraction of SLOW_SECONDS
-    # (t0-relative), even though the "S3 call" was still sleeping — only
-    # possible if that call was off the event loop.
-    assert ticks[0] < SLOW_SECONDS / 2, (
-        f"first tick landed at {ticks[0]:.3f}s into a {SLOW_SECONDS}s slow S3 call — "
-        "the event loop appears to have been blocked instead of letting the ticker run "
-        "concurrently."
-    )
+    assert answers == [True], "the event loop was blocked while the S3 call was in flight"
