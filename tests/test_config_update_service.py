@@ -7,13 +7,14 @@ from another_s3_manager.configuration import document
 from tests.settings_store import merge_update, prepare_update
 
 
-def test_second_security_merge_is_not_a_noop_when_clearing_and_switching_mode():
+def test_second_security_merge_is_a_noop_when_clearing_and_switching_mode():
     old = [{"name": "a", "sse_type": "SSE-KMS", "sse_kms_key_id": "alias/old"}]
     roles = [{"name": "a", "sse_type": "SSE-S3", "sse_kms_key_id": "", "sse_kms_key_id_clear": True}]
     config.merge_role_security_fields(roles, old)
     assert "sse_kms_key_id" not in roles[0]
-    with pytest.raises(KeyError, match="sse_kms_key_id"):
-        config.merge_role_security_fields(roles, old)
+    merged = [dict(roles[0])]
+    config.merge_role_security_fields(roles, old)
+    assert roles == merged
 
 
 @pytest.mark.parametrize(

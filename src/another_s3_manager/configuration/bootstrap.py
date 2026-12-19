@@ -136,7 +136,9 @@ def _forget_package_file(stored: DatabaseConfiguration, control: control_record.
     try:
         stored.record_source(control.source, None)
     except document.DocumentError as error:
-        logger.warning("The moved configuration file could not be recorded; the next start tries again: %s", error)
+        logger.warning(
+            "The moved configuration file could not be recorded; the next start tries again: %s", error.reason
+        )
 
 
 def _read_key_ring(key_source: protection.KeySource) -> protection.KeyRing | None:

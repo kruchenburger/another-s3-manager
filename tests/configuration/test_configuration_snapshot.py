@@ -181,6 +181,7 @@ def test_the_log_names_a_file_that_stopped_being_usable(filed, caplog):
     with pytest.raises(configuration.ConfigInvalid) as error:
         config.load_config()
     assert f"The managed configuration file {config.CONFIG_FILE} can't be used" in caplog.text
+    assert str(error.value) in caplog.text
     assert str(config.CONFIG_FILE) not in error.value.public_message()
 
 

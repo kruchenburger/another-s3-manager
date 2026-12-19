@@ -278,11 +278,12 @@ def test_external_file_reload_serializes_with_callback_grants(oidc, monkeypatch,
         assert entered.wait(10)
 
         def publish():
-            attempted.set()
             if publication == "file":
-                # A raw edit is not published until load_config obtains coordination.
+                # Nobody told ASM, but the edit is there before the callback writes.
                 config.CONFIG_FILE.write_text(json.dumps(candidate))
+                attempted.set()
                 return config.load_config(True)
+            attempted.set()
             response = app_client.post("/api/config", json=candidate, headers=headers)
             assert response.status_code == 200
             assert response.json()["removed_mapping_rules"] == [0]
@@ -292,10 +293,14 @@ def test_external_file_reload_serializes_with_callback_grants(oidc, monkeypatch,
         assert attempted.wait(10)
         assert not reload.done()
         release.set()
-        assert callback.result(10).session
+        completed = callback.result(10)
         assert reload.result(10)["roles"] == []
-    from another_s3_manager.access import users
-
+    if publication == "file":
+        # Decided again on the edited file, which maps the groups to no role any more.
+        assert completed.session is None and completed.code == "no_access"
+        assert users.get_user_by_username("reader") is None
+        return
+    assert completed.session
     assert access.allowed_roles(users.get_user_by_username("reader"), config.load_config()) == []
 
 

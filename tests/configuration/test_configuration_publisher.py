@@ -185,8 +185,8 @@ def test_a_commit_whose_answer_is_lost_is_read_back(open_store, boss, member, mo
         config.load_config()
         with monkeypatch.context() as patch:
             patch.setattr(dialect, "do_commit", answer_lost)
-            expected = configuration.DocumentError if driver_error else ConnectionResetError
-            refused(expected, save, store, boss, generation=1, roles=[DEFAULT])
+            error = refused(configuration.DocumentError, save, store, boss, generation=1, roles=[DEFAULT])
+            assert error.code == "CONFIG_SAVE_FAILED"
         # Still the same operation: what it does next sees the stored row.
         loaded = config.load_config()
         assert loaded.authority == ("database", 2) and loaded["roles"] == [DEFAULT]

@@ -399,7 +399,9 @@ def run_startup_tasks() -> None:
     try:
         config_module.retire_imported_source()
     except (config_module.ConfigInvalid, config_module.DocumentError) as error:
-        logger.warning("The imported configuration file could not be retired; the next start tries again: %s", error)
+        logger.warning(
+            "The imported configuration file could not be retired; the next start tries again: %s", str(error)
+        )
 
     # 6. Admin password: env sync, then the default-password warning.
     #    The sync runs unconditionally — it is a no-op unless the environment governs the
@@ -460,7 +462,7 @@ def _check_and_log_role_settings() -> None:
         logger.error(
             "The %s can't be used, so ASM answers with errors until it is fixed: %s",
             config_module.authority_name(),
-            error,
+            str(error),
         )
         return
     roles = config.get("roles", [])

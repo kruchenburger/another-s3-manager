@@ -361,6 +361,7 @@ def test_switching_kms_off_may_also_clear_the_key_id(app_client, config, monkeyp
 def test_an_unexpected_failure_of_a_save_changes_nothing_and_says_so(app_client, config, monkeypatch, caplog):
     team = {"name": "Team", "type": "default"}
     store(config, monkeypatch, compat_role(), team)
+    login(app_client)  # the first sign-in creates the administrator
     users.create_user("member", "hash", allowed_roles=["Team"], must_change_password=False)
     before = rows()
 

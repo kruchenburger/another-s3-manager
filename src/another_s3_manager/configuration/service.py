@@ -242,7 +242,7 @@ def load_managed(source: ConfigurationFile, force_reload: bool = False) -> Dict[
                 logger.error(
                     "The managed configuration file %s can't be used, so nothing that needs it works: %s",
                     source.CONFIG_FILE,
-                    error,
+                    str(error),  # the log filter hides what an exception object says
                 )
             raise
         for role in config["roles"]:
@@ -625,7 +625,7 @@ class DatabaseConfiguration:
             logger.error("The stored configuration can't be read (%s)", type(error).__name__)
             raise document.ConfigUnavailable("the database can't be read") from None
         except document.ConfigUnavailable as error:
-            logger.error("The stored configuration was refused: %s", error)
+            logger.error("The stored configuration was refused: %s", str(error))
             raise
         try:
             self._install(loaded)
@@ -646,7 +646,7 @@ class DatabaseConfiguration:
         try:
             return protection.read_key_ring(self._key_source)
         except protection.KeySourceError as error:
-            logger.error("The configuration key can't be used: %s", error)
+            logger.error("The configuration key can't be used: %s", str(error))
             return None
 
     def _open(self, stored: _Stored) -> _Loaded:
