@@ -178,10 +178,15 @@ test.describe("configuration with versions", () => {
         await saveSettled(other, "900");
         await page.bringToFront();
         await saveWithKeyboard(page, "500");
-        await expect(page.getByRole("button", { name: RELOAD })).toBeVisible();
+        const dialog = page.getByRole("dialog", {
+          name: "Configuration changed",
+        });
+        await expect(
+          dialog.getByRole("button", { name: RELOAD }),
+        ).toBeVisible();
         await expectAccessible(page, "conflict dialog");
-        await page.getByRole("button", { name: "Keep editing" }).click();
-        await expect(page.getByRole("dialog")).toBeHidden();
+        await dialog.getByRole("button", { name: "Keep editing" }).click();
+        await expect(dialog).toBeHidden();
         await expectFits(page);
         await expectAccessible(page, "kept draft");
       });
