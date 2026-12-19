@@ -3,6 +3,7 @@
 import builtins
 import io
 import json
+import logging
 import os
 import shlex
 import sys
@@ -29,6 +30,7 @@ from tests.configuration.test_configuration_protection import (
     VAULT,
     envelope,
 )
+from tests.configuration.test_configuration_publisher import failing_commit, failing_prune, failing_statement
 
 DEFAULT = {"name": "Default", "type": "default"}
 TEAM = {"name": "Team", "type": "default"}
@@ -217,7 +219,7 @@ def test_looking_works_before_a_start_recorded_the_authority(run, tmp_path, orig
     with database.session_scope() as session:
         session.get(AppConfig, 0).control = control_record.new(origin).dump()
     status = json.loads(run("config", "status", "--json").out)
-    assert (status["mode"], status["generation"]) == ("uninitialized", 0)
+    assert (status["mode"], status["generation"]) == ("uninitialized", "0")
     assert status["endpoint_policy"]["effective"] == policy
     output = tmp_path / "export.json"
     run("config", "export", "--output", output)
@@ -283,7 +285,7 @@ def test_status_shows_the_mode_key_roles_and_endpoint_policy(run, monkeypatch):
     result = run("config", "status", "--json")
     assert json.loads(result.out) == {
         "mode": "database",
-        "generation": 3,
+        "generation": "3",
         "key": {"state": "available", "source": "ASM_CONFIG_KEY"},
         "unavailable_roles": [],
         "sse_roles": [{"role": "Vault", "endpoint": "https://s3.example.com", "trust": "approval", "approved": True}],
@@ -833,6 +835,57 @@ def test_a_managed_switch_is_refused_when_a_role_could_not_be_used(run):
     assert "ASM_NOT_SET is not set in the environment" in refused.err and table() == before
 
 
+@pytest.mark.parametrize(
+    "mode,failure",
+    [
+        ("managed", lambda: failing_statement("DELETE FROM app_config")),
+        ("managed", lambda: failing_statement("UPDATE app_config")),
+        ("managed", failing_commit),
+        ("database", failing_prune),
+        ("database", lambda: failing_statement("INSERT INTO app_config")),
+        ("database", lambda: failing_statement("UPDATE app_config")),
+        ("database", failing_commit),
+    ],
+    ids=[
+        "managed-delete-document",
+        "managed-control-after-delete",
+        "managed-commit",
+        "database-after-prune",
+        "database-insert-document",
+        "database-control-after-insert",
+        "database-commit",
+    ],
+)
+def test_a_database_failure_at_any_step_of_a_switch_changes_nothing(write, caplog, mode, failure):
+    """The document, its generation, the grants and the defaults change together or not at all."""
+    if mode == "managed":
+        store(DEFAULT, TEAM)
+        source = config.CONFIG_FILE
+    else:
+        write_rows(None, generation=3, control=MANAGED)
+        source = write(settings(DEFAULT))
+    member("Default", "Team", default="Team")
+    config.CONFIG_FILE.write_text(json.dumps(settings(DEFAULT, TEAM)), encoding="utf-8")
+
+    def access_of_member():
+        user = users.get_user_by_username("member")
+        return user["allowed_roles"], user["default_role"]
+
+    before = table()
+    console = config.console()
+    switch = console.plan_mode(mode, source)
+    with failure(), pytest.raises(document.DocumentError) as refused:
+        console.switch_mode(switch)
+    assert refused.value.code == "CONFIG_SAVE_FAILED"
+    assert table() == before and access_of_member() == (["Default", "Team"], "Team")
+    assert SECRET not in caplog.text and "Configuration mode switched" not in caplog.text
+
+    # The same switch succeeds when the database is back.
+    assert console.switch_mode(switch) == 4
+    assert control_record.parse(table()[0][2]).mode == mode
+    assert access_of_member() == ((["Default", "Team"], "Team") if mode == "managed" else (["Default"], None))
+
+
 def test_a_broken_customer_key_costs_only_its_role(run, tmp_path, monkeypatch):
     """An unrelated change is applied; the role keeps what is stored."""
     monkeypatch.setenv("ASM_SSE_KEY_VAULT", "k" * 31)
@@ -916,6 +969,47 @@ def test_recover_starts_over_with_a_new_key(run, tmp_path, monkeypatch):
     # Nothing that could not be read is thrown away.
     assert stored_roles()["Vault"]["secret_access_key"] == envelope(SECRET_TOKEN)
     assert json.loads(run("config", "status", "--json").out)["key"]["state"] == "available"
+
+
+@pytest.fixture
+def maintenance_log(caplog):
+    caplog.set_level(logging.INFO, logger="another_s3_manager")
+    # alembic's fileConfig, when the schema was created in this process.
+    logging.getLogger("another_s3_manager.configuration.service").disabled = False
+    return caplog
+
+
+def maintenance_events(caplog):
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("Configuration key maintenance ")
+    ]
+
+
+def test_key_maintenance_logs_one_event_without_protected_values(run, monkeypatch, maintenance_log):
+    monkeypatch.setenv("ASM_SSE_KEY_VAULT", "k" * 32)
+    store_pinned(monkeypatch, f"{KEY_2} {KEY_1}")
+    run("config", "rekey", "--yes")
+    monkeypatch.setenv("ASM_CONFIG_KEY", KEY_1)
+    run("config", "recover", "--yes")
+    run("config", "recover", "--yes", code=1)
+    assert maintenance_events(maintenance_log) == [
+        "Configuration key maintenance action=rekey generation=4 by=console unreadable_credentials=0 approvals=0 "
+        "private_endpoints=0",
+        # Both stored credentials and the approval of the Vault role belonged to the other key.
+        "Configuration key maintenance action=recover generation=5 by=console unreadable_credentials=2 approvals=1 "
+        "private_endpoints=1",
+    ]
+    for value in (SECRET, SECRET_TOKEN, APPROVAL_TAG, KEY_1, KEY_2):
+        assert value not in maintenance_log.text
+
+
+def test_a_rekey_without_protected_values_logs_no_event(run, monkeypatch, maintenance_log):
+    monkeypatch.setenv("ASM_CONFIG_KEY", KEY_1)
+    store(DEFAULT)
+    run("config", "rekey", "--yes")
+    assert maintenance_events(maintenance_log) == [] and table()[0][1] == 3
 
 
 # --- prepare-rollback ---

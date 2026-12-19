@@ -74,7 +74,89 @@ async function saveSettled(page: Page, value: string): Promise<void> {
   await expect(page.getByText("Settings saved")).toBeVisible();
 }
 
+/** Nothing a user reads or presses on the Settings page ends up under the fixed save bar. */
+async function expectNothingUnderSaveBar(page: Page): Promise<void> {
+  const bar = page.locator("[data-settings-save-bar]");
+  // An error at the lower end of the first tab: the longest validity below the default one.
+  await maxLoad(page).fill("500");
+  await page.getByRole("combobox", { name: /maximum link validity/i }).click();
+  await page.getByRole("option").first().click();
+  await maxLoad(page).press("Enter");
+  const error = page.getByText("Default cannot exceed the maximum");
+  await expect(error).toBeVisible();
+
+  const barTop = async () => (await bar.boundingBox())!.y;
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await error.evaluate((element) =>
+    element.scrollIntoView({ block: "nearest", behavior: "instant" }),
+  );
+  const shown = (await error.boundingBox())!;
+  expect(shown.y).toBeGreaterThanOrEqual(60); // the header
+  expect(shown.y + shown.height).toBeLessThanOrEqual(await barTop());
+
+  for (const name of ["General", "Security", "MCP"]) {
+    await page.getByRole("tab", { name }).click();
+    const covered = await page
+      .getByRole("tabpanel", { name })
+      .evaluate((panel) => {
+        const top = () =>
+          document
+            .querySelector("[data-settings-save-bar]")!
+            .getBoundingClientRect().top;
+        const found: string[] = [];
+        for (const control of panel.querySelectorAll<HTMLElement>(
+          "input:not([type=hidden]), button:not([tabindex='-1'])",
+        )) {
+          // The worst place to press Tab: the next control is exactly behind the bar.
+          const { bottom } = control.getBoundingClientRect();
+          window.scrollBy({
+            top: bottom - window.innerHeight,
+            behavior: "instant",
+          });
+          control.focus();
+          if (control.getBoundingClientRect().bottom > top())
+            found.push(control.outerHTML.slice(0, 120));
+        }
+        window.scrollTo({
+          top: document.documentElement.scrollHeight,
+          behavior: "instant",
+        });
+        if (panel.getBoundingClientRect().bottom > top())
+          found.push("the end of the tab");
+        return found;
+      });
+    expect(covered, name).toEqual([]);
+  }
+
+  // The actions are on the screen, and nothing lies over them.
+  await expect(saveButton(page)).toBeInViewport({ ratio: 1 });
+  await expect(saveButton(page)).toBeDisabled();
+  const discard = page.getByRole("button", { name: "Discard" });
+  await expect(discard).toBeInViewport({ ratio: 1 });
+  await discard.click();
+  await page.getByRole("tab", { name: "General" }).click();
+  await expect(error).toBeHidden();
+  await maxLoad(page).fill("500");
+  await saveButton(page).click({ trial: true });
+}
+
 test.describe("configuration with versions", () => {
+  for (const theme of ["light", "dark"] as const) {
+    test(`the save bar covers nothing on a desktop, ${theme} theme`, async ({
+      page,
+      context,
+    }) => {
+      await page.addInitScript(
+        (scheme) => localStorage.setItem("mantine-color-scheme-value", scheme),
+        theme,
+      );
+      await page.emulateMedia({ reducedMotion: "reduce" });
+      await openAdmin(page, context);
+      await openSettings(page);
+      await expectNothingUnderSaveBar(page);
+    });
+  }
+
   test("two admins: the later save keeps its draft until its author drops it", async ({
     browser,
   }) => {
@@ -191,6 +273,7 @@ test.describe("configuration with versions", () => {
           .boundingBox();
         expect(bar).toMatchObject({ x: 0, width: 360 });
         await expectAccessible(page, "/admin/settings");
+        await expectNothingUnderSaveBar(page);
       });
 
       test("conflict dialog and kept draft", async ({ page, context }) => {

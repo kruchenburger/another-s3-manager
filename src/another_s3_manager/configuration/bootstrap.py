@@ -188,7 +188,7 @@ class _Import:
     roles: int
     # The digest of the file, None for the defaults.
     sha256: str | None
-    # What happened to the SSE-C connections, by name; logged once it is stored.
+    # The SSE-C connections and the roles that can't be used, by name; logged once it is stored.
     notes: tuple[str, ...]
 
 
@@ -265,7 +265,8 @@ def _first_document(
     """The document to store: secrets encrypted, and what 1.x already did with this file still allowed.
 
     The only place besides `asm config approve-sse` that approves an SSE-C role: 1.x sent its key to
-    this endpoint as soon as the variable was set. The second value says so, per role.
+    this endpoint as soon as the variable was set. The second value says so, per role, and names the
+    incomplete roles: 1.x started with them too.
     """
     empty = document.StoredDocument({"roles": []})
     sse_roles = [role for role in config["roles"] if role.get("sse_type") == "SSE-C"]
@@ -292,6 +293,11 @@ def _first_document(
         )
     if keep_private_endpoints:
         result = protection.grant_endpoint_exception(result, ring)
+    notes += [
+        f"role '{role.name}' is imported, but it can't be used: {role.reason}. Complete or remove it on the Roles page"
+        for role in protection.open_document(result, ring).roles
+        if role.unavailable == "ROLE_CONFIGURATION_INVALID"
+    ]
     return result, tuple(notes)
 
 

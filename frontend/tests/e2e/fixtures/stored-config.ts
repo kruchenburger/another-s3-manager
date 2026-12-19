@@ -53,6 +53,7 @@ export async function serveStoredConfig(
       endpoint_policy: "compatible",
       key_state: "available",
       warnings: ["ENDPOINT_COMPATIBILITY"],
+      endpoint_credentials: [],
     },
   });
   await context.route(

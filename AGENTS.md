@@ -54,7 +54,10 @@ from the workspace root when shared tooling is required.
   `{code, message}`; `ConfigUnavailable` (stored configuration) is a `ConfigInvalid` with a fixed text.
   `ConfigInvalid` is not a `ValueError`, and
   adapter catch-alls call `config.reraise_config_invalid` first. Returned snapshots
-  cannot mutate the shared cache. Partial nested saves preserve security
+  cannot mutate the shared cache. A configuration or account read is a database query, so it never
+  runs on the event loop: a route that awaits nothing is a plain `def`, every other `async def`
+  (middleware, body guard, MCP tool) offloads the read. `/health` reads nothing and stays on the
+  loop. `tests/test_event_loop_offload.py` asks every route. Partial nested saves preserve security
   settings; runtime auth fields never belong in save payloads.
 - Console recovery grammar: legacy `[PASSWORD] [--yes]` resets/recreates built-in
   local admin; an OIDC admin requires explicit `--local`. `--enable USER [--yes]`
@@ -287,6 +290,8 @@ call it and translate its error.
   raw body of whatever the role's `endpoint_url` returned; KMS key IDs are redacted. Both
   adapters therefore answer one failure alike (a missing bucket is `S3_NOT_FOUND` in MCP too).
   Moves still reach S3 through `move_jobs`.
+  An MCP write tool runs inside `storage_service.write_rule`: `check_attempt` asks Access again whether MCP
+  may write before every request that isn't a Get, Head or List.
 - Every S3 request is admitted (`s3_client.Attempt`). `admit` authorizes a `*_for_role` operation and
   pins the role's connection (storage target and signing secret; the secret is only compared in memory); `run_admitted` (moves and folders: `admitted` with `s3_unit`) makes it
   active for the block. A `before-sign.s3` handler on every client runs `Attempt.check` before each
@@ -321,7 +326,9 @@ call it and translate its error.
   remembers (`package-file`); `config.follow_source` then switches to the configured path, except for a managed
   installation that has no other file; `activate` forgets the package file once a usable one is configured.
   Every step may run again after an interruption, and an initialized configuration is never imported over.
-  An import keeps every grant.
+  An import keeps every grant. The settings of a file pass the checks of a web save
+  (`document.normalize_file_settings`), in managed mode too, and a wrong one refuses the file by name. An incomplete
+  role doesn't refuse an import, as in 1.x: it is imported as unavailable and logged.
   `source_file.py` reads and classifies the file (missing, unreadable, read-only, writable are four different
   states) and retires exactly the imported content to `*.migrated.bak`, 0600, never over an older backup.
   `document.py` holds the pure rules over a document: what a save may omit (`merge_update`, stored secrets and

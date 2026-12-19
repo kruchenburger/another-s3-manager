@@ -2201,6 +2201,8 @@ def _config_state_fields(stored: Any, generation: int | None, *, admin: bool) ->
                 *(["ENDPOINT_COMPATIBILITY"] if kept_private_access else []),
                 *config_module.source_warnings(),
             ],
+            # No managed file with such a role is ever in use.
+            "endpoint_credentials": [] if stored is None else list(stored.endpoint_credentials),
         }
     return fields
 

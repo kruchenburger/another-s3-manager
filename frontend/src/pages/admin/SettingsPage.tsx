@@ -1,4 +1,5 @@
 import {
+  Alert,
   Button,
   Group,
   Paper,
@@ -214,6 +215,7 @@ export function SettingsPage() {
 
   if (!config) return null;
 
+  const exposedRoles = config.configuration?.endpoint_credentials ?? [];
   const readOnly = config.is_read_only === true;
   // The fields also lock while a save that names a version is on its way.
   const fieldsLocked = readOnly || editor.locked;
@@ -322,11 +324,20 @@ export function SettingsPage() {
             Download redacted config
           </Button>
           <Text size="xs" c="dimmed">
-            Credentials are omitted. This download is not a complete backup.
+            {exposedRoles.length === 0 && "Credentials are omitted. "}
+            This download is not a complete backup.
           </Text>
         </Stack>
       </Group>
 
+      {exposedRoles.length > 0 && (
+        <Alert color="yellow" title="The download may contain credentials">
+          The endpoint URL of these roles contains credentials, a query or a
+          fragment, and the download keeps it as stored:{" "}
+          {exposedRoles.join(", ")}. Treat the file as a secret and correct the
+          endpoints.
+        </Alert>
+      )}
       <ConfigNotices config={config} />
       <StaleDraftAlert editor={editor} />
       <ConfigConflictDialog editor={editor} />

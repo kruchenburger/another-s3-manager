@@ -61,6 +61,7 @@ def test_an_administrator_reads_the_version_and_the_state(api):
         "endpoint_policy": "strict",
         "key_state": "not-needed",
         "warnings": [],
+        "endpoint_credentials": [],
     }
     assert role_of(body, "Default") == {**DEFAULT, "available": True, "sse_approved": False}
 
@@ -76,6 +77,7 @@ def test_a_managed_file_is_shown_without_a_generation(api):
         "endpoint_policy": "compatible",
         "key_state": "not-needed",
         "warnings": ["ENDPOINT_COMPATIBILITY"],
+        "endpoint_credentials": [],
     }
     # An empty list in a file without a schema_version is every bucket, shown as such.
     assert body["roles"] == [{**CLOSED, "allowed_buckets": None, "available": True}]
@@ -302,6 +304,21 @@ def test_a_damaged_role_is_repaired_by_a_change_and_kept_without_one(api):
     role_of(body, "Damaged")["description"] = "repaired"
     assert save(body) == {**DEFAULT, "name": "Damaged", "description": "repaired"}
     assert role_of(client.get("/api/config").json(), "Damaged")["available"] is True
+
+
+def test_an_administrator_is_told_which_endpoints_the_download_exposes(api, monkeypatch):
+    """By name only, and only for what the download contains: an environment role isn't in it."""
+    endpoint = "https://user:MARK@s3.example.com"
+    old = {"name": "Old", "type": "s3_compatible", "access_key_id": "x", "endpoint_url": endpoint}
+    monkeypatch.setattr(config, "env_role_names", lambda: {"Env"})
+    client, _, _ = api(old, {**old, "name": "Env"}, {**old, "name": "Fine", "endpoint_url": "https://s3.example.com"})
+    assert client.get("/api/config").json()["configuration"]["endpoint_credentials"] == ["Old"]
+    exported = {role["name"]: role for role in client.get("/api/config/export").json()["roles"]}
+    assert exported["Old"]["endpoint_url"] == endpoint and "Env" not in exported
+
+    authenticate(client, users.create_user("member", "hash", allowed_roles=["Old"], must_change_password=False))
+    response = client.get("/api/config")
+    assert "configuration" not in response.json() and "MARK" not in response.text
 
 
 @pytest.mark.parametrize("content", [b"{", b"[]", b'{"roles": [], "roles": []}', b'{"roles": [], "x": NaN}', b""])

@@ -122,6 +122,7 @@ describe("SettingsPage", () => {
         endpoint_policy: "strict",
         key_state: "not-needed",
         warnings: [],
+        endpoint_credentials: [],
       },
     });
     renderPage();
@@ -794,6 +795,25 @@ describe("SettingsPage Download config button", () => {
         "Credentials are omitted. This download is not a complete backup.",
       ),
     ).toBeInTheDocument();
+  });
+
+  it("warns before the download when an endpoint may hold a credential", async () => {
+    vi.mocked(getConfig).mockResolvedValue({
+      ...baseConfig,
+      configuration: {
+        mode: "database",
+        endpoint_policy: "strict",
+        key_state: "not-needed",
+        warnings: [],
+        endpoint_credentials: ["Old", "Older"],
+      },
+    });
+    renderPage();
+    const warning = await screen.findByRole("alert");
+    expect(warning).toHaveTextContent("The download may contain credentials");
+    expect(warning).toHaveTextContent(/keeps it as stored: Old, Older\./);
+    expect(screen.queryByText(/credentials are omitted/i)).toBeNull();
+    expect(exportConfig).not.toHaveBeenCalled();
   });
 
   it("calls exportConfig and triggers a download when clicked", async () => {

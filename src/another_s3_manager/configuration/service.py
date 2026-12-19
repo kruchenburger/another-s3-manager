@@ -87,6 +87,8 @@ class StoredState:
     approved_roles: frozenset[str]
     # The unusable roles as an administrator may edit them; the snapshot itself has placeholders.
     unavailable_definitions: dict[str, dict]
+    # The roles whose endpoint URL the redacted export shows with what may be a credential.
+    endpoint_credentials: tuple[str, ...]
 
 
 class Snapshot(dict[str, Any]):
@@ -688,6 +690,7 @@ class DatabaseConfiguration:
             opened.endpoint_exception == "valid",
             frozenset(role.name for role in opened.roles if role.approved and role.name is not None),
             definitions,
+            document.roles_exposing_credentials(_without_env_names(self._source, stored.document.config)["roles"]),
         )
         effective = document.with_env_roles(config, self._source.env_bootstrap())
         return _Loaded(stored.generation, effective, unavailable, stored.document, state)
@@ -1182,7 +1185,8 @@ class Console:
         mode = state.control.mode
         result: dict[str, Any] = {
             "mode": mode,
-            "generation": state.generation,
+            # Text as in the API: it can exceed what JSON readers hold exactly in a number.
+            "generation": str(state.generation),
             "key": {"state": "not-needed", "source": None},
             "unavailable_roles": [],
             "sse_roles": [],
@@ -1286,12 +1290,10 @@ class Console:
         if include_secrets:
             text = document.dump_interchange(config, redacted=False)
             return Export(text, state.generation, document.secret_fields(config), resolved)
-        # The endpoint stays as stored: a changed one would change the role when the file is applied.
         warnings = tuple(
-            f"role '{role.get('name')}': its endpoint URL contains credentials, a query or a fragment, and the export "
+            f"role '{name}': its endpoint URL contains credentials, a query or a fragment, and the export "
             "keeps it as stored. Treat the file as a secret and correct the endpoint."
-            for role in config["roles"]
-            if document.endpoint_may_hold_credentials(role)
+            for name in document.roles_exposing_credentials(config["roles"])
         )
         text = _redacted_text(self._source, config)
         return Export(text, state.generation, resolved=resolved, warnings=warnings)
@@ -1600,7 +1602,7 @@ class Console:
         return self._key_work(state, stored, protection.rekey(stored, self._ring()))
 
     def rekey(self, work: KeyWork) -> Publication:
-        return self._maintain(work, protection.rekey)
+        return self._maintain("rekey", work, protection.rekey)
 
     def plan_recovery(self) -> KeyWork:
         """Without any key yet, `recover` will generate the default one."""
@@ -1611,7 +1613,7 @@ class Console:
         def action(stored: document.StoredDocument, ring: protection.KeyRing | None) -> protection.KeyMaintenance:
             return protection.recover(stored, ring or protection.create_default_key(self._key_source))
 
-        return self._maintain(work, action)
+        return self._maintain("recover", work, action)
 
     def _key_work(self, state: _State, stored: document.StoredDocument, done: protection.KeyMaintenance) -> KeyWork:
         warnings = key_warnings(stored, protection.key_state(stored, self._ring()), self._key_source)
@@ -1619,6 +1621,7 @@ class Console:
 
     def _maintain(
         self,
+        name: str,
         work: KeyWork,
         action: Callable[[document.StoredDocument, protection.KeyRing | None], protection.KeyMaintenance],
     ) -> Publication:
@@ -1639,9 +1642,22 @@ class Console:
             return Change(result, always=result is not stored)
 
         try:
-            return self._publish(prepare, work.generation)
+            publication = self._publish(prepare, work.generation)
         except protection.KeySourceError as error:
             raise document.OperatorRefusal("CONFIG_KEY_UNAVAILABLE", f"{error}.") from None
+        if publication.changed:
+            # What KeyWork lists: rekey keeps invalid approvals as they are, recover removes every approval.
+            logger.info(
+                "Configuration key maintenance action=%s generation=%d by=%s unreadable_credentials=%d "
+                "approvals=%d private_endpoints=%d",
+                name,
+                publication.generation,
+                _CONSOLE,
+                len(work.unreadable),
+                len(work.approvals),
+                work.endpoint_exception,
+            )
+        return publication
 
     # Switching the authority, with ASM stopped.
 

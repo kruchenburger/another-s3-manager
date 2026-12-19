@@ -16,6 +16,8 @@ from sqlalchemy import delete, event
 from sqlalchemy.exc import OperationalError
 from tests.configuration.stored_config import rows, write_rows
 from tests.configuration.test_configuration_protection import KEY_1, KEY_2, PINNED
+from tests.settings_store import sent_back
+from tests.test_web_user_lifecycle import authenticate
 
 from another_s3_manager import config, configuration, constants, control_record, database
 from another_s3_manager.access import users
@@ -292,6 +294,32 @@ def test_an_import_names_the_invalid_setting_and_normalizes_the_others(monkeypat
     write(TEAM, password_min_length="12")
     start(monkeypatch)
     assert config.load_config()["password_min_length"] == 12
+
+
+def test_an_incomplete_role_is_imported_as_unavailable_and_completed_on_the_page(app_client, monkeypatch, caplog):
+    """1.8 starts with such a role too, and only that role fails."""
+    incomplete = {key: value for key, value in KEYED.items() if key != "secret_access_key"}
+    write(TEAM, incomplete)
+    with caplog.at_level(logging.WARNING):
+        start(monkeypatch)
+    (note,) = [record.getMessage() for record in caplog.records if "role 'Keyed'" in record.getMessage()]
+    assert "is imported, but it can't be used: " in note
+
+    (reported,) = config.console().status()["unavailable_roles"]
+    assert (reported["role"], reported["code"]) == ("Keyed", "ROLE_CONFIGURATION_INVALID")
+    assert reported["reason"] in note
+
+    boss = users.create_user("boss", "hash", is_admin=True, must_change_password=False)
+    headers = authenticate(app_client, boss)
+    page = app_client.get("/api/config").json()
+    team, keyed = page["roles"]
+    assert team["available"] and not keyed["available"] and keyed["unavailable_reason"] == reported["reason"]
+    body = sent_back(page)
+    body["roles"][1]["secret_access_key"] = SECRET
+    saved = app_client.post("/api/config", json=body, headers=headers)
+    assert saved.status_code == 200, saved.text
+    assert all(role["available"] for role in app_client.get("/api/config").json()["roles"])
+    assert config.console().status()["unavailable_roles"] == [] and role("Keyed")["secret_access_key"] == SECRET
 
 
 def test_a_file_with_references_names_managed_mode(monkeypatch):

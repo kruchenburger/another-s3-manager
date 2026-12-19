@@ -1415,6 +1415,14 @@ def endpoint_may_hold_credentials(role: dict) -> bool:
     return isinstance(url, str) and bool(re.search("[@?#]", url)) and shown_endpoint(role) != url
 
 
+def roles_exposing_credentials(roles: list[dict]) -> tuple[str, ...]:
+    """The roles whose endpoint URL may show a credential in a redacted export.
+
+    The export keeps the URL as stored: a changed one would change the role when the file is applied.
+    """
+    return tuple(str(role.get("name")) for role in roles if endpoint_may_hold_credentials(role))
+
+
 def role_settings_problem(role: dict) -> str | None:
     """Why a role with opened secrets can't be used: its connection, encryption or bucket settings."""
     if problem := accounts.role_definition_problem(role):
