@@ -316,12 +316,11 @@ def run_startup_tasks() -> None:
     except (LocationError, schema.DatabaseStartupError, config_module.StoredNameInvalid) as error:
         logger.critical("%s", str(error))
         raise SystemExit(1) from None
+    found = _inspect_database()
     try:
-        found = schema.startup_control()
-    except schema.DatabaseStartupError:
-        found = None  # the schema step explains the problem
-    else:
-        _check_configuration(found)
+        config_module.check_startup(found.control)
+    except config_module.DocumentError as error:
+        _refuse_start(error.reason)
     if config_module.CONFIG_FILE == config_module.LEGACY_CONFIG_FILE:
         _warn_legacy_config_location()
     if compat.active:
@@ -340,28 +339,19 @@ def run_startup_tasks() -> None:
     except Exception:
         logger.critical("alembic upgrade failed", exc_info=True)
         raise
-    if found is None:
-        # The database could not be inspected a moment ago. No start skips the check.
-        try:
-            found = schema.startup_control()
-        except schema.DatabaseStartupError as error:
-            logger.critical("%s", str(error))
-            raise SystemExit(1) from None
-        _check_configuration(found)
-    # Of an installation older than 2.0: its previous release may be wanted back.
-    old_installation = found.control.origin != control_record.FRESH
+    first_start = found.control.mode == "uninitialized"
 
     # 2. The configuration authority: follow the recorded one, or record it and import the 1.x file.
     try:
         config_module.activate(clear_s3_clients_cache)
     except config_module.DocumentError as error:
-        _refuse_start(error.reason, old_installation)
+        _refuse_start(error.reason, first_start)
     except config_module.ConfigInvalid as error:
-        _refuse_start(f"The stored configuration can't be used: {error}", old_installation)
+        _refuse_start(f"The stored configuration can't be used: {error}", first_start)
     try:
         access_service.startup_roles()
     except config_module.StoredNameInvalid as error:
-        _refuse_start(str(error), old_installation)
+        _refuse_start(str(error), first_start)
     except config_module.ConfigInvalid:
         pass  # Other invalid content keeps answering with the reason until it is fixed.
     _check_and_log_role_settings()
@@ -375,7 +365,7 @@ def run_startup_tasks() -> None:
         _refuse_start(
             f"Legacy users.json or bans.json cannot be imported: {error}. Fix or delete the file manually, then "
             "restart.",
-            old_installation,
+            first_start,
         )
     except Exception as error:
         # Serving now would offer a seeded default admin instead of the accounts still in the files.
@@ -383,7 +373,7 @@ def run_startup_tasks() -> None:
         _refuse_start(
             f"Importing users.json and bans.json failed ({type(error).__name__}). Nothing was imported; fix the "
             "cause, then restart.",
-            old_installation,
+            first_start,
         )
 
     _report_dangling_role_grants()
@@ -421,7 +411,7 @@ def run_startup_tasks() -> None:
 
     # s3manager had no sign-in, so a swapped deployment must not open with a public default.
     if compat.active and access_service.admin_password_is_default():
-        _refuse_start(_compat_default_admin_refusal(), old_installation)
+        _refuse_start(_compat_default_admin_refusal(), first_start)
 
     if os.getenv("ADMIN_PASSWORD", DEFAULT_ADMIN_PASSWORD) == DEFAULT_ADMIN_PASSWORD:
         logger.warning(
@@ -431,25 +421,57 @@ def run_startup_tasks() -> None:
         )
 
 
-def _check_configuration(found: schema.StartupControl) -> None:
-    """Refuse a configuration source or a key that the next steps could not use."""
-    try:
-        config_module.check_startup(found.control)
-    except config_module.DocumentError as error:
-        # A first 2.0 start that stopped after the schema step, not an ASM that runs 2.0 already.
-        unfinished = found.upgraded and found.control.mode == "uninitialized"
-        _refuse_start(error.reason, unfinished and found.control.origin != control_record.FRESH)
+# Long enough for another process that creates the tables on MySQL, where that is not one transaction.
+_INSPECTIONS = 5
+_INSPECTION_PAUSE = 1.0
 
 
-_BACK_TO_PREVIOUS_RELEASE = (
-    "The database schema is already upgraded, so ASM 1.8 does not start on it. To go back instead, stop ASM and "
-    f"run: asm db downgrade --to {control_record.DOWNGRADE_TARGETS[0]} --yes"
+def _inspect_database() -> schema.StartupControl:
+    """What the database records. The schema is never changed without it: the configuration is checked against it."""
+    attempt = 1
+    while True:
+        try:
+            return schema.startup_control()
+        except schema.DatabaseStartupError as error:
+            if attempt == _INSPECTIONS:
+                logger.critical("%s", str(error))
+                raise SystemExit(1) from None
+        attempt += 1
+        time.sleep(_INSPECTION_PAUSE)
+
+
+_SCHEMA_IS_UPGRADED = "The database schema is already upgraded, so the previous version does not start on it. "
+_DOWNGRADE = f"asm db downgrade --to {control_record.DOWNGRADE_TARGETS[0]}"
+_WAY_BACK = f"{_SCHEMA_IS_UPGRADED}To go back instead, stop ASM and run: {_DOWNGRADE} --yes"
+_WAY_BACK_WITH_CONFIGURATION = (
+    f"{_SCHEMA_IS_UPGRADED}To go back instead, stop ASM and run the two commands below; FILE is a new file. Then "
+    "start the previous version with S3_FILE_MANAGER_CONFIG set to FILE, and with the "
+    "ASM_ALLOWED_STORAGE_ORIGINS that the first command names, if it names one.\n"
+    "asm config prepare-rollback --to 1.8 --output FILE --yes\n"
+    f"{_DOWNGRADE} --config-file FILE --yes"
 )
 
 
-def _refuse_start(message: str, upgraded: bool) -> NoReturn:
-    """`upgraded`: the schema of an older installation was changed, so the message names the way back."""
-    logger.critical("%s", f"{message}\n{_BACK_TO_PREVIOUS_RELEASE}" if upgraded else message)
+def _way_back(first_start: bool) -> str | None:
+    """How to return to the version before 2.0, as the database is now. None when that is no longer the question."""
+    from another_s3_manager import migration
+
+    try:
+        control, upgraded = schema.startup_control()
+        if not upgraded or control.origin == control_record.FRESH:
+            return None
+        if control.mode == "uninitialized":
+            return _WAY_BACK
+        unfinished = first_start or control.retirement_pending or migration.legacy_accounts_wait()
+    except Exception:
+        return None  # The reason is what matters, and a guess could name a command that is refused.
+    return _WAY_BACK_WITH_CONFIGURATION if unfinished else None
+
+
+def _refuse_start(message: str, first_start: bool = False) -> NoReturn:
+    """`first_start`: this start found no recorded configuration, so it is the one that adopts it."""
+    way_back = _way_back(first_start)
+    logger.critical("%s", f"{message}\n{way_back}" if way_back else message)
     raise SystemExit(1) from None
 
 
