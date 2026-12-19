@@ -230,8 +230,9 @@ describe("SettingsPage", () => {
     const load = screen.getByLabelText("Max client load", {
       selector: "input",
     });
-    const length = screen.getByLabelText("Minimum length");
-    const keys = screen.getByLabelText("Summary scan cap", {
+    // The panels of the other tabs render a moment later.
+    const length = await screen.findByLabelText("Minimum length");
+    const keys = await screen.findByLabelText("Summary scan cap", {
       selector: "input",
     });
     for (const field of [size, load, length, keys]) {
