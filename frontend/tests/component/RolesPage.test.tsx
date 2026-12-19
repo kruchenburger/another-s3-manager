@@ -215,7 +215,9 @@ describe("RolesPage", () => {
     expect(nameInput).toBeDisabled();
 
     // Type-picker locked in edit mode — every radio disabled.
-    const radios = screen.getAllByRole("radio");
+    const radios = within(
+      screen.getAllByRole("radiogroup")[0]!,
+    ).getAllByRole("radio");
     expect(radios.length).toBe(5);
     radios.forEach((r) => expect(r).toBeDisabled());
   });

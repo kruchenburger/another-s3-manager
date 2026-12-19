@@ -258,6 +258,7 @@ def test_external_file_reload_serializes_with_callback_grants(oidc, monkeypatch,
     from tests.settings_store import import_settings
     from tests.test_web_user_lifecycle import authenticate
 
+    candidate = {**json.loads(config.CONFIG_FILE.read_text()), "roles": []}
     if publication == "post":
         import_settings(monkeypatch)
     actor = users.create_user("publisher", "hash", is_admin=True, must_change_password=False)
@@ -275,13 +276,11 @@ def test_external_file_reload_serializes_with_callback_grants(oidc, monkeypatch,
     with ThreadPoolExecutor(max_workers=2) as pool:
         callback = pool.submit(asyncio.run, access.complete_oidc_login(query, cookies))
         assert entered.wait(10)
-        # A raw edit is not published until load_config obtains coordination.
-        candidate = json.loads(config.CONFIG_FILE.read_text())
-        candidate["roles"] = []
 
         def publish():
             attempted.set()
             if publication == "file":
+                # A raw edit is not published until load_config obtains coordination.
                 config.CONFIG_FILE.write_text(json.dumps(candidate))
                 return config.load_config(True)
             response = app_client.post("/api/config", json=candidate, headers=headers)

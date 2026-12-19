@@ -154,8 +154,14 @@ login admin "$ADMIN_PASSWORD"
 expect_config "new installations are strict" '
   .generation == "1" and .configuration.mode == "database" and .configuration.endpoint_policy == "strict"'
 in_volume 'test ! -e /app/data/config.key' || fail "a key was created without a secret to protect"
-[ "$(save "$(jq -c '{schema_version: 2} + .' <<<"$settings")")" = 422 ] ||
-  fail "a new installation accepted a private endpoint"
+private=$(jq -c '{schema_version: 2} + . | .roles[0].endpoint_url = "http://10.0.0.5:9000"' <<<"$settings")
+[ "$(save "$private")" = 422 ] || fail "a new installation accepted a private address"
+# A save looks up no host name: the connection is what is refused.
+[ "$(save "$(jq -c '{schema_version: 2} + .' <<<"$settings")")" = 200 ] || fail "the settings were refused: $(cat "$work/answer")"
+status=$(curl -s -o "$work/answer" -w '%{http_code}' -b "$jar" "$base/api/buckets/upgrade/files?role=minio")
+[ "$status" -ge 400 ] && docker logs asm-upgrade 2>&1 | grep -Fq 'Storage endpoint refused' ||
+  fail "a new installation connected to private storage"
+ok "private storage is refused"
 start "$image" -e ASM_ALLOWED_STORAGE_ORIGINS=http://minio:9000
 login admin "$ADMIN_PASSWORD"
 [ "$(save "$(jq -c '{schema_version: 2} + .' <<<"$settings")")" = 200 ] ||

@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { render, screen, renderHook } from "@testing-library/react";
+import { render, screen, renderHook, within } from "@testing-library/react";
 import { MantineProvider } from "@mantine/core";
 import { useForm } from "@mantine/form";
 import { RoleFormFields } from "@/components/Admin/RoleFormFields";
@@ -70,7 +70,7 @@ describe("RoleFormFields", () => {
       // Autocomplete renders the input + dropdown options under the same label;
       // narrow to the input only.
       expect(screen.getByRole("combobox", { name: /^region/i })).toBeInTheDocument();
-      expect(screen.getByText(/allowed buckets/i)).toBeInTheDocument();
+      expect(screen.getByRole("radiogroup", { name: /bucket access/i })).toBeInTheDocument();
       // RoleTypeSummary surfaces the picked type at the top of Step 2 so the
       // user doesn't have to remember it.
       expect(screen.getByText(/Static access key \+ secret/i)).toBeInTheDocument();
@@ -93,7 +93,7 @@ describe("RoleFormFields", () => {
       expect(screen.getByLabelText(/^access key id/i)).toBeInTheDocument();
       expect(screen.getByLabelText(/^secret access key/i)).toBeInTheDocument();
       expect(screen.getByRole("combobox", { name: /^region/i })).toBeInTheDocument();
-      expect(screen.getByText(/allowed buckets/i)).toBeInTheDocument();
+      expect(screen.getByRole("radiogroup", { name: /bucket access/i })).toBeInTheDocument();
       expect(screen.getByLabelText(/^description$/i)).toBeInTheDocument();
     });
   });
@@ -101,7 +101,9 @@ describe("RoleFormFields", () => {
   describe("edit mode", () => {
     it("disables every radio in the RoleTypePicker (type cannot change in edit)", () => {
       renderFields({ step: "all", mode: "edit", initial: { type: "credentials" } });
-      const radios = screen.getAllByRole("radio");
+      const radios = within(
+        screen.getAllByRole("radiogroup")[0]!,
+      ).getAllByRole("radio");
       expect(radios.length).toBe(5);
       radios.forEach((r) => expect(r).toBeDisabled());
     });

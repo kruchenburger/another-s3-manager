@@ -770,7 +770,7 @@ def test_switching_to_managed_and_back(run, write, monkeypatch):
     assert rows()[0] == rows()[1] == (5, "console")
     assert SECRET not in rows()[2]
     # A new authority approves nothing by itself. Only a name the new file drops loses its grants:
-    # a managed file never pruned the dormant ones.
+    # a managed file never pruned the unused ones.
     assert stored_document()["protection"]["sse_roles"] == {}
     user = users.get_user_by_username("member")
     assert (user["allowed_roles"], user["default_role"]) == (["Plain", "Returning", "Vault"], "Returning")

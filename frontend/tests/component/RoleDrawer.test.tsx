@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import { MantineProvider } from "@mantine/core";
 import { Notifications } from "@mantine/notifications";
 import { RoleDrawer } from "@/components/Admin/RoleDrawer";
@@ -214,7 +214,9 @@ describe("RoleDrawer", () => {
       expect(screen.getByRole("textbox", { name: /^name/i })).toHaveValue("R2"),
     );
 
-    const radios = screen.getAllByRole("radio");
+    const radios = within(
+      screen.getAllByRole("radiogroup")[0]!,
+    ).getAllByRole("radio");
     expect(radios.length).toBe(5);
     radios.forEach((r) => expect(r).toBeDisabled());
   });
@@ -249,9 +251,9 @@ describe("RoleDrawer", () => {
 
     expect(screen.getByRole("button", { name: /save changes/i })).toBeDisabled();
     expect(screen.getByLabelText(/^endpoint url/i)).toBeDisabled();
-    // Picker is also disabled — all 5 type radios non-interactive
+    // The 5 types and the 3 bucket access choices
     const radios = screen.getAllByRole("radio");
-    expect(radios.length).toBe(5);
+    expect(radios.length).toBe(8);
     radios.forEach((r) => expect(r).toBeDisabled());
   });
 
