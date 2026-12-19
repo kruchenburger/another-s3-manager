@@ -25,12 +25,15 @@ HTTP first; this script adds only what needs the Access API.
 1.8.0 rows:
 - one OAuth grant (oauth_grants, revision c180a001) for ROLLBACK_MERGE_TARGET,
   issued through the real flow (authorize, consent, code with PKCE) to the
-  configured client adm_rollback; the job then runs `asm db downgrade`, which
-  drops it with its table. MCP OAuth is enabled for this process only
-  (MCP_OAUTH_ENABLED); the server keeps it off;
+  configured client adm_rollback; it survives the job's `asm db downgrade` to
+  c180a001. MCP OAuth is enabled for this process only (MCP_OAUTH_ENABLED);
+  the server keeps it off;
 - mcp_oauth with personal_tokens "admins" and the configured client in the
   config: older releases keep the object unread, so the member's PAT works
   again after the rollback.
+
+2.0.0 (app_config, revision c200a001) needs no row here: the current image writes
+its control row when it creates the schema, and the downgrade drops the table.
 
 Prints nothing secret; progress goes to stderr.
 """

@@ -10,8 +10,8 @@ from sqlalchemy import Engine, event, select, text
 from sqlalchemy import inspect as sqlalchemy_inspect
 from sqlalchemy.orm import Session
 
-from another_s3_manager import access, api_tokens, cli, config, database, database_copy, schema, users
-from another_s3_manager.models import ApiToken, Ban, Base, User, UserIdentity, UserRole
+from another_s3_manager import access, api_tokens, cli, config, control_record, database, database_copy, schema, users
+from another_s3_manager.models import ApiToken, AppConfig, Ban, Base, User, UserIdentity, UserRole
 
 TARGET = "postgresql://db/asm"
 
@@ -91,7 +91,7 @@ def test_wrong_revision(source, capsys):
         db.execute("UPDATE alembic_version SET version_num='35173f08b83b'")
         db.commit()
     assert run(capsys, *args, code=1) == (
-        "The source database is at revision 35173f08b83b; this ASM version needs c180a001. "
+        "The source database is at revision 35173f08b83b; this ASM version needs c200a001. "
         "Start this ASM version once on the SQLite database, then run the copy again."
     )
 
@@ -363,7 +363,7 @@ def test_source_commit_before_target_commit(disposable_database, source, capsys,
         assert run(capsys, "--from", str(source), "--yes", code=1) == (
             f"{database_copy._SOURCE_CHANGED}\nThe newly created target schema remains empty."
         )
-    assert not any(snapshot(disposable_database).values())
+    assert_only_bookkeeping(disposable_database)
 
 
 @pytest.mark.sqlite_only
@@ -409,6 +409,19 @@ def snapshot(engine):
             ]
             for table in Base.metadata.sorted_tables
         }
+
+
+def stored_control(engine):
+    with engine.connect() as conn:
+        return control_record.parse(conn.scalar(select(AppConfig.control).where(AppConfig.id == 0)))
+
+
+def assert_only_bookkeeping(engine):
+    """A failed copy may leave a new schema: its control row and nothing else."""
+    rows = snapshot(engine)
+    assert stored_control(engine) == control_record.new(control_record.FRESH)
+    assert len(rows.pop("app_config")) == 1
+    assert not any(rows.values())
 
 
 def test_copy_and_authentication(disposable_database, source, app_client, monkeypatch, capsys):
@@ -531,7 +544,7 @@ def assert_next_ids(engine, minimum, *, empty_children=False):
             assert new_id > (0 if empty_children else minimum)
             if engine.name == "postgresql":
                 assert new_id == (1 if empty_children else minimum + 1)
-        assert conn.execute(text("SELECT version_num FROM alembic_version")).all() == [("c180a001",)]
+        assert conn.execute(text("SELECT version_num FROM alembic_version")).all() == [("c200a001",)]
 
 
 def test_replace_and_next_ids(disposable_database, source, capsys):
@@ -666,12 +679,12 @@ def test_write_diagnostic(disposable_database, source, capsys, caplog):
     assert "newly created target schema remains empty" in error
     assert "MARK_" not in error + caplog.text
     assert "Traceback" not in error
-    assert not any(snapshot(disposable_database).values())
+    assert_only_bookkeeping(disposable_database)
 
 
 def _behind_message():
     return (
-        "The target database is at revision c131a001; this ASM version needs c180a001. "
+        "The target database is at revision c131a001; this ASM version needs c200a001. "
         "Run asm db migrate against it first, then run the copy again."
     )
 
@@ -689,7 +702,8 @@ def test_behind_server_target_stays_at_its_revision(disposable_database, source,
     """A 1.7.x target with data: refused with and without --replace, never migrated."""
     seed(source, 1)
     with disposable_database.begin() as conn:
-        Base.metadata.create_all(conn, tables=[t for t in Base.metadata.sorted_tables if t.name != "oauth_grants"])
+        tables = schema._tables_at("c131a001")
+        Base.metadata.create_all(conn, tables=[t for t in Base.metadata.sorted_tables if t.name in tables])
         conn.exec_driver_sql("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL PRIMARY KEY)")
         conn.exec_driver_sql("INSERT INTO alembic_version VALUES ('c131a001')")
         conn.execute(User.__table__.insert().values(username="kept", password_hash="hash", is_admin=False))
@@ -699,3 +713,92 @@ def test_behind_server_target_stays_at_its_revision(disposable_database, source,
         assert conn.execute(text("SELECT version_num FROM alembic_version")).all() == [("c131a001",)]
         assert "oauth_grants" not in sqlalchemy_inspect(conn).get_table_names()
         assert conn.execute(text("SELECT username FROM users")).scalars().all() == ["kept"]
+
+
+def set_source_control(source, control, document=None):
+    with closing(sqlite3.connect(source)) as db:
+        db.execute("UPDATE app_config SET control=? WHERE id=0", (control.dump(),))
+        if document is not None:
+            db.execute(
+                "INSERT INTO app_config (id, generation, schema_version, document, updated_at, updated_by) "
+                "VALUES (1, 1, 2, ?, '2026-01-01 00:00:00', 'bootstrap')",
+                (document,),
+            )
+        db.commit()
+
+
+DORMANT_LEGACY = control_record.new(control_record.LEGACY_SQLITE_FILES)
+CONFIGURED = control_record.ControlRecord("database", control_record.FRESH)
+
+
+@pytest.mark.parametrize("prepared", [False, True], ids=["new", "prepared"])
+def test_control_row_travels(disposable_database, source, capsys, prepared):
+    """A target with nothing but its own control row is empty; the source's origin replaces it."""
+    seed(source, 1)
+    set_source_control(source, DORMANT_LEGACY)
+    if prepared:
+        schema.ensure_schema(explicit=True)
+        assert stored_control(disposable_database) == control_record.new(control_record.FRESH)
+    assert "app_config" not in run(capsys, "--from", str(source), "--yes")
+    assert stored_control(disposable_database) == DORMANT_LEGACY
+    # The copied database starts without further migration.
+    assert schema.ensure_schema() == database.SCHEMA_HEAD
+
+
+def test_initialized_target_needs_replace(disposable_database, source, capsys):
+    """A configured target without accounts is not empty."""
+    set_source_control(source, DORMANT_LEGACY)
+    schema.ensure_schema(explicit=True)
+    with disposable_database.begin() as conn:
+        conn.execute(AppConfig.__table__.update().values(control=CONFIGURED.dump()))
+        conn.execute(
+            AppConfig.__table__.insert().values(
+                id=1, generation=7, schema_version=2, document="{}", updated_by="bootstrap"
+            )
+        )
+    before = snapshot(disposable_database)
+    assert run(capsys, "--from", str(source), "--yes", code=1) == (
+        "The target database already holds configuration. Pass --replace to delete it first."
+    )
+    assert snapshot(disposable_database) == before
+    run(capsys, "--from", str(source), "--yes", "--replace")
+    assert len(snapshot(disposable_database)["app_config"]) == 1
+    assert stored_control(disposable_database) == DORMANT_LEGACY
+
+
+@pytest.mark.sqlite_only
+@pytest.mark.parametrize(
+    "control,document,expected",
+    [
+        (CONFIGURED, None, "The database holds configuration, which this ASM version cannot copy."),
+        (CONFIGURED, "{}", "The database holds configuration, which this ASM version cannot copy."),
+        (
+            control_record.ControlRecord(
+                "uninitialized", control_record.FRESH, downgrade_target=control_record.DOWNGRADE_TARGET
+            ),
+            None,
+            "A schema downgrade of the source database did not finish. Finish it before copying.",
+        ),
+    ],
+    ids=["mode", "document", "downgrade"],
+)
+def test_source_configuration_is_refused(source, capsys, monkeypatch, control, document, expected):
+    set_source_control(source, control, document)
+    monkeypatch.setattr(database, "server_reader", lambda *_: pytest.fail("contacted server before preflight"))
+    assert run(capsys, "--from", str(source), "--yes", "--to", TARGET, code=1) == expected
+
+
+@pytest.mark.sqlite_only
+def test_limits_follow_the_column_type():
+    limits = database_copy._TEXT_BYTES["mysql"]
+    columns = AppConfig.__table__.c
+    assert database_copy._convert(columns.generation, 2**63 - 1) == 2**63 - 1
+    with pytest.raises(ValueError, match="signed 64-bit"):
+        database_copy._convert(columns.generation, 2**63)
+    with pytest.raises(ValueError, match="signed 32-bit"):
+        database_copy._convert(columns.schema_version, 2**31)
+    assert database_copy._convert(columns.document, "x" * 65536, limits) == "x" * 65536
+    with pytest.raises(ValueError, match=r"16777215 bytes \(MySQL MEDIUMTEXT limit\)"):
+        database_copy._convert(columns.document, "x" * 16777216, limits)
+    with pytest.raises(ValueError, match=r"65535 bytes \(MySQL TEXT limit\)"):
+        database_copy._convert(columns.control, "x" * 65536, limits)

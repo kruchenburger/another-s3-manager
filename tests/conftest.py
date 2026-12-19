@@ -79,6 +79,24 @@ DB_ENGINE_REQUIRED = {
     "tests/test_schema_upgrade.py::test_explicit_migrate_upgrades_previous_release",
     "tests/test_schema_upgrade.py::test_downgrade_round_trip",
     "tests/test_schema_upgrade.py::test_downgrade_refuses_a_fresh_database",
+    "tests/test_schema_upgrade.py::test_upgrade_records_the_origin[users]",
+    "tests/test_schema_upgrade.py::test_upgrade_records_the_origin[empty]",
+    "tests/test_schema_upgrade.py::test_fresh_database_records_fresh",
+    "tests/test_schema_upgrade.py::test_downgrade_to_previous_release",
+    "tests/test_schema_upgrade.py::test_downgrade_checks_the_catalog_before_the_drop",
+    "tests/test_schema_upgrade.py::test_interrupted_fresh_start_is_still_empty",
+    *{
+        f"tests/test_schema_upgrade.py::test_interrupted_upgrade[{case}]"
+        for case in ("created", "control-before", "control-after", "revision-before", "revision-after")
+    },
+    *{
+        f"tests/test_schema_upgrade.py::test_interrupted_downgrade[{case}-{target}]"
+        for case in ("mark-before", "mark-after", "revision-before", "revision-after", "drop-before", "drop-after")
+        for target in ("c180a001", "c131a001")
+    },
+    "tests/test_cli_db_copy.py::test_control_row_travels[new]",
+    "tests/test_cli_db_copy.py::test_control_row_travels[prepared]",
+    "tests/test_cli_db_copy.py::test_initialized_target_needs_replace",
     "tests/test_cli_db.py::test_server_rejects_sqlite_history",
     *{
         f"tests/test_cli_db.py::test_broken_schema[{case}]"
@@ -215,12 +233,11 @@ def server_schema():
 
 
 def _clear_engine_tables(engine):
-    from another_s3_manager import database
+    from another_s3_manager import control_record, database, schema
     from another_s3_manager.models import Base
 
     if engine.url != _engine_url:
         pytest.fail("Refusing to clear an unexpected database")
-    tables = [t.name for t in reversed(Base.metadata.sorted_tables)]
     with engine.begin() as conn:
         mysql = conn.dialect.name == "mysql"
         actual = conn.exec_driver_sql("SELECT DATABASE()" if mysql else "SELECT current_database()").scalar_one()
@@ -228,18 +245,24 @@ def _clear_engine_tables(engine):
             pytest.fail("Connected to an unexpected database")
         if conn.exec_driver_sql("SELECT version_num FROM alembic_version").all() != [(database.SCHEMA_HEAD,)]:
             pytest.fail("Server test database is not at head")
-        if not mysql:
-            # A leaked transaction holding a table lock must fail the test, not hang the job.
-            conn.exec_driver_sql("SET LOCAL lock_timeout = '10s'")
-            conn.exec_driver_sql(f"TRUNCATE TABLE {', '.join(tables)} RESTART IDENTITY")
-            return
-        # MySQL refuses TRUNCATE of a referenced parent even with empty children.
-        conn.exec_driver_sql("SET SESSION FOREIGN_KEY_CHECKS = 0")
-        try:
-            for name in tables:
-                conn.exec_driver_sql(f"TRUNCATE TABLE {name}")
-        finally:
-            conn.exec_driver_sql("SET SESSION FOREIGN_KEY_CHECKS = 1")
+        _truncate(conn, [t.name for t in reversed(Base.metadata.sorted_tables)])
+        # A schema at head always has its control row.
+        schema.insert_control(conn, control_record.FRESH)
+
+
+def _truncate(conn, tables):
+    if conn.dialect.name != "mysql":
+        # A leaked transaction holding a table lock must fail the test, not hang the job.
+        conn.exec_driver_sql("SET LOCAL lock_timeout = '10s'")
+        conn.exec_driver_sql(f"TRUNCATE TABLE {', '.join(tables)} RESTART IDENTITY")
+        return
+    # MySQL refuses TRUNCATE of a referenced parent even with empty children.
+    conn.exec_driver_sql("SET SESSION FOREIGN_KEY_CHECKS = 0")
+    try:
+        for name in tables:
+            conn.exec_driver_sql(f"TRUNCATE TABLE {name}")
+    finally:
+        conn.exec_driver_sql("SET SESSION FOREIGN_KEY_CHECKS = 1")
 
 
 @pytest.fixture

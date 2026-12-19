@@ -1,0 +1,67 @@
+"""The stored control record accepts exactly the format ASM writes."""
+
+import json
+
+import pytest
+
+from another_s3_manager import control_record
+
+VALID = {"format": 1, "mode": "uninitialized", "origin": "fresh", "source": None, "downgrade_target": None}
+
+
+def test_round_trip():
+    for origin in control_record.ORIGINS:
+        record = control_record.new(origin)
+        assert control_record.parse(record.dump()) == record
+    assert json.loads(control_record.new("fresh").dump()) == VALID
+    managed = control_record.ControlRecord("managed", "fresh", {"path": "x"}, "c180a001")
+    assert control_record.parse(managed.dump()) == managed
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        None,
+        "",
+        "[]",
+        "{}",
+        json.dumps(VALID) + " x",
+        json.dumps(VALID)[:-1] + ', "mode": "managed"}',
+        json.dumps({**VALID, "extra": 1}),
+        json.dumps({**VALID, "format": 2}),
+        json.dumps({**VALID, "format": True}),
+        json.dumps({**VALID, "mode": "other"}),
+        json.dumps({**VALID, "mode": []}),
+        json.dumps({**VALID, "origin": None}),
+        json.dumps({**VALID, "downgrade_target": "c131a001"}),
+        json.dumps({**VALID, "source": {}}),
+        json.dumps({**VALID, "mode": "managed", "source": "text"}),
+        json.dumps({**VALID, "mode": "managed", "source": {"size": float("nan")}}),
+        json.dumps({**VALID, "mode": "managed", "source": {"path": "x" * 16384}}),
+        json.dumps({**VALID, "mode": "managed"}).replace("null", "[" * 40 + "]" * 40, 1),
+        "[" * 5000,
+    ],
+    ids=range(19),
+)
+def test_anything_else_is_refused_without_echoing_it(stored):
+    with pytest.raises(control_record.ControlInvalid) as error:
+        control_record.parse(stored)
+    assert not stored or stored not in str(error.value)
+
+
+def test_deep_source_is_refused():
+    nested = '{"a":' * 40 + "1" + "}" * 40
+    stored = json.dumps({**VALID, "mode": "managed"}).replace('"source": null', f'"source": {nested}')
+    with pytest.raises(control_record.ControlInvalid):
+        control_record.parse(stored)
+
+
+def test_unknown_origin_is_never_written():
+    with pytest.raises(control_record.ControlInvalid):
+        control_record.new("guessed")
+
+
+@pytest.mark.parametrize("ids", [[1], [0, 2], [0, 0]])
+def test_unexpected_rows_are_refused(ids):
+    with pytest.raises(control_record.ControlInvalid):
+        control_record.read_state(lambda sql: [(i, control_record.new("fresh").dump()) for i in ids])

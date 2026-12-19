@@ -15,8 +15,8 @@ from another_s3_manager import cli, constants, database, schema
 
 BEHIND = "The database schema is not up to date and ASM_DB_MIGRATE_ON_START is false. Stop ASM and run: asm db migrate"
 INVALID = "ASM_DB_MIGRATE_ON_START must be true or false."
-CREATED = "Schema created at c180a001."
-CURRENT = "Schema is up to date (c180a001)."
+CREATED = "Schema created at c200a001."
+CURRENT = "Schema is up to date (c200a001)."
 EMPTY_ROWS = "rows:      users 0, user_roles 0, api_tokens 0, bans 0, user_identities 0, oidc_login_transactions 0, oauth_grants 0"
 
 
@@ -67,7 +67,7 @@ def test_missing_sqlite(sqlite_path, capsys, monkeypatch):
     assert run(capsys, "migrate") == CREATED
     schema.ensure_schema()
     assert run(capsys, "migrate") == CURRENT
-    assert run(capsys, "status").splitlines()[1:] == ["schema:    c180a001 (up to date)", EMPTY_ROWS]
+    assert run(capsys, "status").splitlines()[1:] == ["schema:    c200a001 (up to date)", EMPTY_ROWS]
 
 
 @pytest.mark.sqlite_only
@@ -128,7 +128,7 @@ def test_sqlite_upgrade(sqlite_path, monkeypatch, capsys, explicit):
     assert str(error.value) == BEHIND
     assert run(capsys, "status").splitlines()[1] == "schema:    35173f08b83b (behind: run asm db migrate)"
     if explicit:
-        assert run(capsys, "migrate") == "Schema upgraded from 35173f08b83b to c180a001."
+        assert run(capsys, "migrate") == "Schema upgraded from 35173f08b83b to c200a001."
     else:
         monkeypatch.setenv("ASM_DB_MIGRATE_ON_START", "true")
         schema.ensure_schema()
@@ -153,7 +153,7 @@ def test_status_preserves_installation(sqlite_path, monkeypatch, capsys, mode):
     before = snapshot(sqlite_path.parent)
     assert run(capsys, "status").splitlines() == [
         f"database:  sqlite at {sqlite_path}",
-        "schema:    c180a001 (up to date)",
+        "schema:    c200a001 (up to date)",
         EMPTY_ROWS,
     ]
     assert snapshot(sqlite_path.parent) == before
@@ -234,7 +234,7 @@ def test_database_commands(empty_database, capsys, monkeypatch, mocker):
         assert lines[0].endswith(f" at {engine.url.host}:{engine.url.port}/{engine.url.database}")
         assert "://" not in lines[0] and "@" not in lines[0]
     assert lines[1:] == [
-        "schema:    c180a001 (up to date)",
+        "schema:    c200a001 (up to date)",
         "rows:      users 0, user_roles 0, api_tokens 0, bans 0, user_identities 0, oidc_login_transactions 1, oauth_grants 0",
     ]
     assert run(capsys, "migrate") == CURRENT
@@ -274,7 +274,7 @@ def test_mysql_requires_innodb(disposable_database, capsys):
         ),
         (
             "missing",
-            "The database is marked as revision c180a001 but the table api_tokens is missing. Restore a complete ASM backup.",
+            "The database is marked as revision c200a001 but the table api_tokens is missing. Restore a complete ASM backup.",
         ),
         (
             "unknown",
@@ -295,7 +295,7 @@ def test_broken_schema(empty_database, monkeypatch, capsys, case, expected):
         else:
             conn.exec_driver_sql("CREATE TABLE alembic_version (version_num VARCHAR(32) PRIMARY KEY)")
             if case == "missing":
-                conn.exec_driver_sql("INSERT INTO alembic_version VALUES ('c180a001')")
+                conn.exec_driver_sql("INSERT INTO alembic_version VALUES ('c200a001')")
             elif case == "unknown":
                 conn.exec_driver_sql("INSERT INTO alembic_version VALUES ('future')")
             elif case == "multiple":
