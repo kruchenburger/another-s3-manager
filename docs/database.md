@@ -367,7 +367,6 @@ an overlay, pass the same `-f` files. On Kubernetes, use the pod
 
 ```bash
 docker compose stop app &&
-docker compose run --rm --no-deps app asm config status &&
 docker compose run --rm --no-deps app asm config prepare-rollback \
   --to 1.8 --output /app/data/config.json &&
 docker compose run --rm --no-deps app asm db downgrade \
@@ -380,9 +379,10 @@ file you wrote, because it holds all credentials in plain text.
 
 Before you start 1.8.x:
 
-1. **Keep private addresses closed.** If `status` showed `endpoint policy: strict`
-   and `ASM_ALLOWED_STORAGE_ORIGINS` is not set, set it to `none`. For 1.8.x an
-   unset variable means that private addresses are allowed.
+1. **Keep private addresses closed.** If `prepare-rollback` printed a warning that ends
+   with `start it with ASM_ALLOWED_STORAGE_ORIGINS=…`, set exactly that. For 1.8.x an
+   unset variable means that private addresses are allowed. Without the warning they
+   were allowed before too.
 2. Change the image tag to the 1.8 release. `S3_FILE_MANAGER_CONFIG` must name the
    file you wrote; the path above is the default of the image.
 3. Run `docker compose up -d` and open a bucket of every role.
@@ -409,9 +409,12 @@ delete the file. Upgrading again imports it like the first time.
 
 ### After a failed first start
 
-A start that failed may already have upgraded the schema, and even have moved the
-settings. Don't guess from the log: ask the database, with the 2.0 image and ASM
-stopped.
+ASM checks the file, the key and the data directory before it changes the database, so
+after most failures 1.8 still starts. A later failure may have upgraded the schema, and
+even have stored the settings. Its message ends with
+`To go back instead, stop ASM and run: asm db downgrade --to c180a001 --yes`. That command
+is enough only while no settings are stored. Ask the database, with the 2.0 image and
+ASM stopped:
 
 ```bash
 docker compose stop app
@@ -419,15 +422,18 @@ docker compose run --rm --no-deps app asm db status
 docker compose run --rm --no-deps app asm config status
 ```
 
-| `asm db status` shows                                         | `asm config status` shows               | What to do                                                                                                                           |
-| ------------------------------------------------------------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `c180a001 (behind: run asm db migrate)`, or an older revision | a refusal, because the schema is behind | The database was not upgraded. Start the old image.                                                                                  |
-| `c200a001 (up to date)`                                       | `mode: uninitialized`                   | No settings were stored. Run `asm db downgrade --to c180a001` **without** `--config-file`, then start 1.8.x with your `config.json`. |
-| `c200a001 (up to date)`                                       | `mode: database` or `mode: managed`     | The settings are recorded. Follow [To 1.8.x](#to-18x) with `prepare-rollback` and `--config-file`.                                   |
-| a message that a schema step did not finish                   | the same                                | Run the command that the message names, then look again.                                                                             |
+| `asm db status` shows                                         | `asm config status` shows               | What to do                                                                                                                                 |
+| ------------------------------------------------------------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `c180a001 (behind: run asm db migrate)`, or an older revision | a refusal, because the schema is behind | The database was not upgraded. Start the old image.                                                                                        |
+| `c200a001 (up to date)`                                       | `mode: uninitialized`                   | No settings were stored. Run `asm db downgrade --to c180a001 --yes` **without** `--config-file`, then start 1.8.x with your `config.json`. |
+| `c200a001 (up to date)`                                       | `mode: database` or `mode: managed`     | The settings are recorded. Follow [To 1.8.x](#to-18x) with `prepare-rollback` and `--config-file`.                                         |
+| a message that a schema step did not finish                   | the same                                | Run the command that the message names, then look again.                                                                                   |
 
-When the settings are recorded, `config.json` may be renamed already, or still be there. If it is
-there, `prepare-rollback` says `The output file already exists.`: write another file as
+If you leave out `--config-file` although settings are recorded, the downgrade changes
+nothing and says `The database holds configuration, which the older release cannot read.`
+
+`config.json` may be renamed already, or still be there. If it is there,
+`prepare-rollback` says `The output file already exists.`: write another file as
 described above.
 
 ### To 1.7.x

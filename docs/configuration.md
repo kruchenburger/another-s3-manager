@@ -61,14 +61,21 @@ Check these cases before you upgrade:
   image, then start it.
 - **SSE-C roles.** The import approves a role when its `ASM_SSE_KEY_…` variable is
   set at that moment. Others wait for [an approval](encryption.md#approve-an-sse-c-role).
+  A key that is set but not exactly 32 bytes stops the import.
 - **Storage on private addresses** (`http://minio:9000`) keeps working, with a
   warning. Read what that [allows and how to end it](endpoint-policy.md#upgraded-installations).
 - **`config.json` is mounted as a single writable file.** ASM can't rename a
   mount. The log says `the original plaintext file could not be retired`. Remove
   the mount yourself.
 
-If the file can't be imported, ASM stops, names the reason and leaves the file as
-it is: [messages at startup](#asm-does-not-start). To return to 1.8, see
+- **`config.json` is missing at `S3_FILE_MANAGER_CONFIG`, but one is inside the
+  application package.** The first start uses that one and logs a warning. Later ASM
+  reads only the configured path. A read-only file in the package is followed until you
+  put one at the configured path.
+
+If the file can't be imported, or the configuration key can't be read or created, ASM stops,
+names the reason and leaves the file and the database as they are, so 1.8 still starts:
+[messages at startup](#asm-does-not-start). To return to 1.8 later, see
 [Going back](database.md#going-back).
 
 ## Change settings
@@ -130,6 +137,9 @@ rm -f settings.json
   default. The command lists the changes and asks first.
 - A redacted export can go back into the same installation: a role with the same
   name keeps its stored credentials. A new or renamed role needs them in the file.
+- A file with the credentials of an SSE-C role is refused while the `ASM_SSE_KEY_…`
+  variable of that role is set but not exactly 32 bytes. Correct the variable and restart
+  ASM first.
 - A 1.x `config.json` needs `--legacy`. It has no `schema_version`, so an empty
   `allowed_buckets` list means every bucket in it. In a file with
   `"schema_version": 2` the empty list means
@@ -317,8 +327,8 @@ is deleted in both cases. On Kubernetes, begin the command with
 
 `ASM_CONFIG_MODE` is `auto` (default), `database` or `managed`. At the first 2.0
 start it chooses the mode. Later it only confirms the recorded mode: another value
-stops the start. `database` imports a read-only `config.json` once and then
-ignores it.
+stops the start. `database` imports a read-only `config.json` once, then
+ignores it and never renames it.
 
 To switch an installation that already runs 2.0, stop ASM, run the command, set
 `ASM_CONFIG_MODE` to the new mode and start.
@@ -488,31 +498,34 @@ Start with `asm config status` and the log. Each refusal to start is one
 
 ### ASM does not start
 
-| Message                                                                                 | What to do                                                                                                                                                                                                               |
-| --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `The configuration file is read-only, but this database uses database mode.` …          | The settings are in the database, but a read-only `config.json` is mounted. To keep the database, set `ASM_CONFIG_MODE=database` or remove the mount. To follow the file, [switch the mode](#choose-or-switch-the-mode). |
-| `The requested mode differs from the recorded mode.` … `Recorded mode: database`        | Set `ASM_CONFIG_MODE` back to the recorded mode, or [switch](#choose-or-switch-the-mode).                                                                                                                                |
-| `Managed mode requires a readable configuration file.` `File: …`                        | First start in managed mode without its file. Mount the file there, or correct `S3_FILE_MANAGER_CONFIG`.                                                                                                                 |
-| `The configuration file … cannot be read (…). Nothing was imported.` …                  | Make the file readable for the user ID 1001.                                                                                                                                                                             |
-| `The configuration file … cannot be imported: …`                                        | The line names the role and field. Correct it in `config.json` and start again. 1.8 still starts with the same data.                                                                                                     |
-| `The configuration's data_dir differs from the resolved data directory.` … `DATA_DIR=…` | ASM can't tell which of two directories holds your data. Set the `DATA_DIR` line that it prints.                                                                                                                         |
-| A message that names a data directory ASM can't use                                     | ASM found an installation there but can't open it. Restore the access for user ID 1001, or set `DATA_DIR`. It doesn't start empty in another directory.                                                                  |
-| `The configuration key can't be used. ASM_CONFIG_KEY_FILE: …`                           | The variable is set, but the file is missing, empty or not a key. Correct it. [More](#the-configuration-key)                                                                                                             |
-| `The configuration key could not be created in the data directory (…)` …                | Make `DATA_DIR` writable for user ID 1001, or set `ASM_CONFIG_KEY_FILE` to a key you created.                                                                                                                            |
+| Message                                                                                 | What to do                                                                                                                                                                                                                                               |
+| --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `The configuration file is read-only, but this database uses database mode.` …          | The settings are in the database, but a read-only `config.json` is mounted. To keep the database, set `ASM_CONFIG_MODE=database` or remove the mount. To follow the file, [switch the mode](#choose-or-switch-the-mode) with the command in the message. |
+| `ASM_CONFIG_MODE=… differs from the recorded mode, …`                                   | Set `ASM_CONFIG_MODE` to the recorded mode, as the message says. To really change it, [switch](#choose-or-switch-the-mode): the message names the command, and `FILE` in it is a complete export.                                                        |
+| `Managed mode requires a readable configuration file.` `File: …`                        | First start in managed mode without its file. Mount the file there, or correct `S3_FILE_MANAGER_CONFIG`.                                                                                                                                                 |
+| `The configuration file … cannot be read (…). Nothing was imported.` …                  | Make the file readable for the user ID 1001.                                                                                                                                                                                                             |
+| `The configuration file … cannot be imported: …`                                        | The line names the role and field. Correct it in `config.json` and start again. 1.8 still starts with the same data.                                                                                                                                     |
+| `The managed configuration file …: …`                                                   | The [encryption settings of a role](encryption.md#what-asm-refuses) or a role name in the managed file are not allowed. Correct the file or the variable.                                                                                                |
+| `The configuration's data_dir differs from the resolved data directory.` … `DATA_DIR=…` | ASM can't tell which of two directories holds your data. Set the `DATA_DIR` line that it prints.                                                                                                                                                         |
+| `The data directory … holds an ASM installation (…), but ASM cannot write to it.` …     | Restore the write access for user ID 1001, or set `DATA_DIR` to the directory ASM should use. ASM doesn't start empty in another directory.                                                                                                              |
+| `The configuration key can't be used. ASM_CONFIG_KEY_FILE: …`                           | The variable is set, but the file is missing, empty or not a key. Correct it. [More](#the-configuration-key)                                                                                                                                             |
+| `The configuration key could not be created in the data directory (…)` …                | Make `DATA_DIR` writable for user ID 1001, or set `ASM_CONFIG_KEY_FILE` to a key you created.                                                                                                                                                            |
 
-To return to 1.8 instead, see
+Most of these refusals come before ASM changes the database, so 1.8 still starts. If the
+message ends with `The database schema is already upgraded, so ASM 1.8 does not start on it.`
+and you want to go back, see
 [After a failed first start](database.md#after-a-failed-first-start).
 
 ### ASM runs, but something doesn't work
 
-| What you see                                                                                                                                                 | What to do                                                                                                                                            |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 503 `Configuration is temporarily unavailable. Try again after the operator restores it.`                                                                    | The managed file can't be read. `asm config status` and the log give the reason. Restore the file; no restart.                                        |
-| 503 `Configuration is invalid and was not applied: …`                                                                                                        | The managed file has an error. The message names the field.                                                                                           |
-| `Stored storage credentials can't be read: the configuration key is missing or doesn't match.` or **Credentials unavailable** on every role with credentials | [The key is lost or wrong](#if-the-key-is-lost).                                                                                                      |
-| **Credentials unavailable** on one role                                                                                                                      | Enter the credentials of that role again.                                                                                                             |
-| **Operator approval required** on an SSE-C role                                                                                                              | [Approve the role](encryption.md#approve-an-sse-c-role).                                                                                              |
-| `ASM_SSE_KEY_… is not set. Set it (exactly 32 bytes) and restart ASM`                                                                                        | Set the variable of the role and recreate the container.                                                                                              |
-| `A configuration file is present but is not being followed.` …                                                                                               | Database mode ignores `config.json`. Delete the file, or bring its content in with [`asm config apply`](#with-asm-config).                            |
-| `ENDPOINT_NOT_ALLOWED`                                                                                                                                       | [Storage endpoint policy](endpoint-policy.md).                                                                                                        |
-| The log says `This installation already has accounts, but there is no configuration file`                                                                    | The upgrade didn't find `config.json`, so there are no roles yet. Users and grants were kept. [Apply](#with-asm-config) the old file with `--legacy`. |
+| What you see                                                                                                                                                 | What to do                                                                                                                                                                                |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 503 `Configuration is temporarily unavailable. Try again after the operator restores it.`                                                                    | The managed file can't be read. The log names its path and the reason: `The managed configuration file … can't be used, so nothing that needs it works: …`. Restore the file; no restart. |
+| 503 `Configuration is invalid and was not applied: …`                                                                                                        | The managed file has an error. The message names the field, the log also the path.                                                                                                        |
+| `Stored storage credentials can't be read: the configuration key is missing or doesn't match.` or **Credentials unavailable** on every role with credentials | [The key is lost or wrong](#if-the-key-is-lost).                                                                                                                                          |
+| **Credentials unavailable** on one role                                                                                                                      | Enter the credentials of that role again.                                                                                                                                                 |
+| **Operator approval required** on an SSE-C role                                                                                                              | [Approve the role](encryption.md#approve-an-sse-c-role).                                                                                                                                  |
+| `ASM_SSE_KEY_… is not set. Set it (exactly 32 bytes) and restart ASM`                                                                                        | Set the variable of the role and recreate the container.                                                                                                                                  |
+| `A configuration file is present but is not being followed.` …                                                                                               | Database mode ignores `config.json`. Delete the file, or bring its content in with [`asm config apply`](#with-asm-config).                                                                |
+| `ENDPOINT_NOT_ALLOWED`                                                                                                                                       | [Storage endpoint policy](endpoint-policy.md).                                                                                                                                            |
+| The log says `This installation already has accounts, but there is no configuration file`                                                                    | The upgrade didn't find `config.json`, so there are no roles yet. Users and grants were kept. [Apply](#with-asm-config) the old file with `--legacy`.                                     |

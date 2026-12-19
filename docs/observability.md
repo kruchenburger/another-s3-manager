@@ -214,7 +214,7 @@ request. Failed requests (status >= 400) to those paths are always logged, so a
 failing health check or a `/metrics` outage is still visible.
 
 Two messages are worth an alert, because ASM keeps running:
-`The managed configuration can't be used` (error) and `role '<name>' is unavailable`
+`The managed configuration file … can't be used` (error) and `role '<name>' is unavailable`
 (warning at startup). See
 [When something is wrong](configuration.md#when-something-is-wrong).
 
