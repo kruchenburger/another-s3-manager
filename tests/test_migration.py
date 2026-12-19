@@ -187,18 +187,58 @@ def test_import_keeps_grants_and_the_legacy_default_role(legacy):
     assert users.get_user_by_username("admin")["default_role"] is None
 
 
+@pytest.mark.parametrize("content", [{}, {"users": []}, {"users": None}, [], None], ids=str)
+def test_empty_users_json_means_no_accounts(db_session, content):
+    """1.8 started with these files; there is no account in them to lose."""
+    from another_s3_manager import migration, users
+    from another_s3_manager.constants import get_users_file
+
+    path = get_users_file()
+    path.write_text(json.dumps(content))
+    assert migration.read_legacy_accounts() == migration.LegacyAccounts()
+    migration.migrate_json_if_needed()
+    assert stored() == (set(), set())
+    assert not path.exists() and path.with_name("users.json.migrated.bak").exists()
+    # The file no longer holds back the default admin.
+    users.load_users()
+    assert users.get_user_by_username("admin")["is_admin"]
+
+
+@pytest.mark.parametrize("content", [{}, [], None], ids=str)
+def test_empty_bans_json_means_no_bans(legacy, content):
+    from another_s3_manager import migration
+    from another_s3_manager.constants import get_bans_file
+
+    get_bans_file().write_text(json.dumps(content))
+    migration.migrate_json_if_needed()
+    names, bans = stored()
+    assert len(names) == 2 and not bans
+
+
+@pytest.mark.parametrize("name", ["users.json", "bans.json"])
+def test_zero_byte_file_is_refused_like_in_1_8(legacy, name):
+    """A truncated file may have held accounts: 1.8 refused to start as well."""
+    from another_s3_manager import migration
+
+    (legacy[0].parent / name).write_text("")
+    with pytest.raises(json.JSONDecodeError):
+        migration.migrate_json_if_needed()
+    assert stored() == (set(), set())
+
+
 @pytest.mark.parametrize(
     "name,content",
     [
-        ("users.json", []),
-        ("users.json", {}),
+        ("users.json", [{"username": "a", "password_hash": "SECRET"}]),
+        ("users.json", {"user": [{"username": "a", "password_hash": "SECRET"}]}),
+        ("users.json", {"users": {"a": "SECRET"}}),
         ("users.json", {"users": ["SECRET"]}),
         ("users.json", {"users": [{"username": "a"}]}),
         ("users.json", {"users": [{"username": "", "password_hash": "SECRET"}]}),
         ("users.json", {"users": [{"username": "a", "password_hash": "SECRET", "is_admin": "yes"}]}),
         ("users.json", {"users": [{"username": "a", "password_hash": "SECRET", "allowed_roles": [1]}]}),
         ("users.json", {"users": [{"username": "a", "password_hash": "SECRET"}] * 2}),
-        ("bans.json", []),
+        ("bans.json", ["SECRET"]),
         ("bans.json", {"eve": "SECRET"}),
         ("bans.json", {"eve": {"banned_until": "SECRET"}}),
         ("bans.json", {"eve": {"banned_until": True}}),

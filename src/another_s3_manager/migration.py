@@ -69,22 +69,30 @@ def _read_ban(raw: object, where: str) -> dict:
     return {**ban, "reason": reason}
 
 
+def _user_list(data: object) -> list:
+    """The raw users. An empty value means no accounts; anything else that is not a list of users may hide some."""
+    users = data.get("users") if isinstance(data, dict) and "users" in data else data
+    if not users:
+        return []
+    if not isinstance(users, list) or users is data:
+        raise LegacyAccountsInvalid("users.json has no list of users")
+    return users
+
+
 def read_legacy_accounts() -> LegacyAccounts:
-    """Read and validate both files before anything is written; missing files mean no accounts.
+    """Read and validate both files before anything is written; missing or empty JSON means no accounts.
 
     Raises json.JSONDecodeError or LegacyAccountsInvalid (both ValueError), or OSError.
     """
     users_file, bans_file = get_users_file(), get_bans_file()
     users, bans = [], {}
     if users_file.exists():
-        data = json.loads(users_file.read_text(encoding="utf-8"))
-        if not isinstance(data, dict) or not isinstance(data.get("users"), list):
-            raise LegacyAccountsInvalid("users.json has no list of users")
-        users = [_read_user(raw, f"users.json, user {i}") for i, raw in enumerate(data["users"], 1)]
+        raw_users = _user_list(json.loads(users_file.read_text(encoding="utf-8")))
+        users = [_read_user(raw, f"users.json, user {i}") for i, raw in enumerate(raw_users, 1)]
         if len({user["username"] for user in users}) != len(users):
             raise LegacyAccountsInvalid("users.json names the same user twice")
     if bans_file.exists():
-        data = json.loads(bans_file.read_text(encoding="utf-8"))
+        data = json.loads(bans_file.read_text(encoding="utf-8")) or {}
         if not isinstance(data, dict):
             raise LegacyAccountsInvalid("bans.json is not an object")
         bans = {name: _read_ban(raw, f"bans.json, ban {i}") for i, (name, raw) in enumerate(data.items(), 1)}
