@@ -23,9 +23,10 @@ describe("saveConfig", () => {
     expect(sentHeaders()["If-Match"]).toBe('"asm-config-12"');
   });
 
-  it("returns the version the save created", async () => {
-    vi.mocked(apiRequest).mockResolvedValue({ generation: "13" });
-    expect(await saveConfig(config, "12")).toEqual({ generation: "13" });
+  it("returns what the server says it stored", async () => {
+    const answer = { config: { ...config, generation: "13" } };
+    vi.mocked(apiRequest).mockResolvedValue(answer);
+    expect(await saveConfig(config, "12")).toEqual(answer);
   });
 
   it.each([[undefined], [null]])(

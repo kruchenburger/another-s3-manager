@@ -1,6 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { getConfig, saveConfig } from "@/features/admin/api/adminApi";
-import { publishedConfig } from "@/features/admin/api/configShape";
 import { meQueryKey } from "@/features/auth/hooks/useMe";
 import { configQueryKey } from "@/hooks/useConfig";
 import type { AppConfig } from "@/types/api";
@@ -25,15 +24,12 @@ export function useSaveConfig(generation?: string | null) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (config: AppConfig) => saveConfig(config, generation),
-    onSuccess: (response, saved) => {
-      // The save itself says which version is current now, so the page never depends on
-      // the refetch below to leave the previous one.
-      const published = response?.generation;
-      if (published) {
-        qc.setQueryData<AppConfig>(
-          adminConfigQueryKey,
-          (previous) => previous && publishedConfig(previous, saved, published),
-        );
+    onSuccess: (response) => {
+      // Installed as it is, so the page leaves the previous version without the refetch
+      // below. Never rebuild it from what was sent: the server also removes and normalizes
+      // things, and the next save would bring them back.
+      if (response?.config) {
+        qc.setQueryData(adminConfigQueryKey, response.config);
       }
       qc.invalidateQueries({ queryKey: adminConfigQueryKey });
       // /api/me surfaces config-derived flags (currently disable_deletion;

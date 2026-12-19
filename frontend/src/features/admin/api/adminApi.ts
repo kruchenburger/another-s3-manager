@@ -169,8 +169,8 @@ export async function getConfig(): Promise<AppConfig> {
 }
 
 export interface SaveConfigResponse {
-  /** The version this save created; absent for config.json. */
-  generation?: string;
+  /** What GET answers for the saved version; absent for config.json. */
+  config?: AppConfig;
 }
 
 /**

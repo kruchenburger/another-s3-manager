@@ -12,6 +12,8 @@ export async function serveStoredConfig(
 ): Promise<void> {
   let generation = 7;
   let maxClientLoad = 10000;
+  // The real answer to the last GET; a page always loads before it saves.
+  let loaded: Record<string, unknown> = {};
   const roles = [
     {
       name: "Files",
@@ -41,29 +43,28 @@ export async function serveStoredConfig(
       sse_approved: false,
     },
   ];
+  const current = () => ({
+    ...loaded,
+    max_client_load: maxClientLoad,
+    roles,
+    schema_version: 2,
+    generation: String(generation),
+    is_read_only: false,
+    configuration: {
+      mode: "database",
+      endpoint_policy: "compatible",
+      key_state: "available",
+      warnings: ["ENDPOINT_COMPATIBILITY"],
+    },
+  });
   await context.route(
     (url) => url.pathname.endsWith("/api/config"),
     async (route) => {
       const request = route.request();
       if (request.method() === "GET") {
         const response = await route.fetch();
-        const body = (await response.json()) as Record<string, unknown>;
-        await route.fulfill({
-          json: {
-            ...body,
-            max_client_load: maxClientLoad,
-            roles,
-            schema_version: 2,
-            generation: String(generation),
-            is_read_only: false,
-            configuration: {
-              mode: "database",
-              endpoint_policy: "compatible",
-              key_state: "available",
-              warnings: ["ENDPOINT_COMPATIBILITY"],
-            },
-          },
-        });
+        loaded = (await response.json()) as Record<string, unknown>;
+        await route.fulfill({ json: current() });
         return;
       }
       if (request.headers()["if-match"] !== `"asm-config-${generation}"`) {
@@ -86,6 +87,7 @@ export async function serveStoredConfig(
         json: {
           message: "Configuration updated",
           generation: String(generation),
+          config: current(),
         },
       });
     },
