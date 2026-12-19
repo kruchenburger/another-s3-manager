@@ -267,7 +267,7 @@ the cloud, so ASM must be reachable from the internet.
 ### Cursor, MCP Inspector and other apps
 
 Apps that do not identify themselves by a web address need an entry from the
-admin in `config.json`. Each entry lists the exact addresses the app returns
+operator in [`mcp_oauth.clients`](mcp.md#settings). Each entry lists the exact addresses the app returns
 to after sign-in:
 
 ```json
@@ -486,7 +486,8 @@ it:
 
 ## Self-host configuration reference
 
-Set in `data/config.json` or via the admin Settings page:
+Set on the admin Settings page or with
+[`asm config apply`](configuration.md#with-asm-config):
 
 | Field                           | Default            | Purpose                                                                                                                                                                                            |
 | ------------------------------- | ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -499,8 +500,8 @@ Set in `data/config.json` or via the admin Settings page:
 | `mcp_list_page_size`            | `1000`             | Default page size for `list_files` when the agent omits `max_keys`.                                                                                                                                |
 | `mcp_list_max_page_size`        | `10000`            | Hard ceiling on the `max_keys` an agent may request via `list_files`; larger values are clamped, not rejected.                                                                                     |
 
-`mcp_oauth` (sign-in for apps and `personal_tokens`) is set in `config.json`
-only; the Settings page keeps it. See [Sign in through ASM](mcp.md#settings)
+`mcp_oauth` (sign-in for apps and `personal_tokens`) is set by the operator, not on
+the Settings page. See [Sign in through ASM](mcp.md#settings)
 and [Limit who may use personal tokens](mcp.md#limit-who-may-use-personal-tokens).
 
 MCP tool calls are covered by Prometheus metrics (`as3m_mcp_tool_calls_total`,
