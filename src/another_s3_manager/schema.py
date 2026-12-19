@@ -820,12 +820,11 @@ def _mark_downgrade(connection: Connection, control: control_record.ControlRecor
             else _unfinished_downgrade(recorded)
         )
     marked = replace(control, downgrade_target=target)
-    with _transaction(connection):
-        connection.execute(
-            _APP_CONFIG.update()
-            .where(_APP_CONFIG.c.id == 0)
-            .values(control=marked.dump(), updated_at=datetime.now(UTC), updated_by="schema")
-        )
+    connection.execute(
+        _APP_CONFIG.update()
+        .where(_APP_CONFIG.c.id == 0)
+        .values(control=marked.dump(), updated_at=datetime.now(UTC), updated_by="schema")
+    )
 
 
 def _require_export(connection: Connection, state: control_record.AppConfigState, check_export) -> None:
@@ -844,18 +843,22 @@ def _require_export(connection: Connection, state: control_record.AppConfigState
 
 
 def _leave_app_config(connection: Connection, cfg: Config, revision: str, target: str, check_export=None) -> None:
-    """Go from c200a001 to `target`: mark, move revision by revision, check the result, drop app_config last.
+    """Go from c200a001 to `target`: check and mark, move revision by revision, check the result, drop app_config last.
 
     MySQL commits every DDL statement on its own, so the table outlives every other change and
     its mark tells an interrupted downgrade from anything else. No server starts on a marked
     table (`_check_app_config`), and running the same command again resumes at any point.
     """
     at_head = revision == _APP_CONFIG_REVISION
-    state = app_config_state(_query(connection)) if at_head else _leftover_state(connection)
-    if not at_head and not state.downgrading:
-        raise DatabaseStartupError(_UNFINISHED_UPGRADE)
-    _require_export(connection, state, check_export)
-    _mark_downgrade(connection, state.control, target)
+    with _transaction(connection):
+        if at_head:
+            # A publication is either in the state compared below, or it waits and then refuses the mark.
+            database.begin_write(connection)
+        state = app_config_state(_query(connection)) if at_head else _leftover_state(connection)
+        if not at_head and not state.downgrading:
+            raise DatabaseStartupError(_UNFINISHED_UPGRADE)
+        _require_export(connection, state, check_export)
+        _mark_downgrade(connection, state.control, target)
     if at_head:
         cfg.attributes["app_config_downgrade"] = True
         _move_revision(connection, cfg, command.downgrade, _GRANTS_REVISION)

@@ -495,9 +495,9 @@ def sqlite_reader(path: Path):
             raise DatabaseError("The SQLite database changed during inspection. Run asm db status again.")
 
 
-def begin_write(session: Session) -> None:
+def begin_write(session: Session | Connection) -> None:
     """Serialize writers across connections until commit or rollback."""
-    dialect = session.get_bind().dialect.name
+    dialect = (session if isinstance(session, Connection) else session.get_bind()).dialect.name
     if dialect == "sqlite":
         session.execute(text("BEGIN IMMEDIATE"))
         return

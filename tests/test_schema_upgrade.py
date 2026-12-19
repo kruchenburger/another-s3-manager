@@ -4,6 +4,7 @@ import json
 import logging
 import sqlite3
 from contextlib import closing, contextmanager
+from threading import Thread
 
 import pytest
 from alembic import command
@@ -11,7 +12,7 @@ from alembic.config import Config
 from sqlalchemy import event, inspect, select, text
 from sqlalchemy.exc import DBAPIError
 
-from another_s3_manager import cli, config, constants, control_record, database, schema
+from another_s3_manager import cli, config, configuration, constants, control_record, database, schema
 from another_s3_manager.models import AppConfig, Base
 
 PREVIOUS = "c131a001"
@@ -875,6 +876,40 @@ def test_downgrade_needs_the_current_export(empty_database, tmp_path, capsys):
     assert run(capsys, *command, str(path)) == (
         f"Schema downgraded from {HEAD} to {BEFORE_CONFIG}.\nDropped: app_config."
     )
+
+
+def test_a_publication_cannot_slip_between_the_check_and_the_mark(empty_database, tmp_path, capsys):
+    """Another console publishes right after the export was proved current: it must not be lost silently."""
+    path = tmp_path / "config-1.8.json"
+    configured_release(empty_database, path, capsys)
+    value = tmp_path / "value.json"
+    value.write_text("14", encoding="utf-8")
+    console = config.console()
+    proposal = console.propose_set("/mcp_oauth/grant_days", value)
+    outcome = []
+
+    def publish():
+        try:
+            outcome.append(console.commit(proposal))
+        except (configuration.DocumentError, configuration.ConfigUnavailable) as error:
+            outcome.append(error)
+
+    publisher = Thread(target=publish)
+
+    def check(query):
+        console.require_rollback_export(query, path)
+        publisher.start()
+        # Without a common lock the publication commits here; with it, it waits for the mark.
+        publisher.join(1)
+        assert not outcome
+
+    try:
+        schema.downgrade_schema(BEFORE_CONFIG, check_export=check)
+    finally:
+        publisher.join(30)
+    (refused,) = outcome
+    assert isinstance(refused, Exception)
+    assert revision_of(empty_database) == BEFORE_CONFIG
 
 
 def test_downgrade_from_managed_mode(empty_database, tmp_path, capsys, monkeypatch):
