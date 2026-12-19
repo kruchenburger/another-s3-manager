@@ -65,6 +65,14 @@ def load_destructive_state(user_id: int | None) -> tuple[dict | None, dict]:
     return current, cfg
 
 
+def current_state(user_id: int | None) -> tuple[dict | None, dict]:
+    """The account with its grants and the configuration, both as they are now: for a check, only to read."""
+    from another_s3_manager import config, users
+
+    cfg = config.current_config()
+    return users.get_user_by_id(user_id) if user_id is not None else None, cfg
+
+
 def require_current_destructive(
     user: dict, role: str, bucket: str, *, snapshot: tuple[dict | None, dict] | None = None
 ) -> dict:
@@ -149,9 +157,9 @@ def require_storage_target(role: str, fingerprint: str | None, cfg: dict, client
     expected = fingerprint if fingerprint is not None else actual
     if (
         not isinstance(expected, str)
-        or role_storage_fingerprint(role, cfg) != expected
+        or (current := _role_binding(_role_definition(role, cfg))).target != expected
         or (client is not None and actual != expected)
-        or _client_binding(client) not in (None, _role_binding(_role_definition(role, cfg)))
+        or _client_binding(client) not in (None, current)
     ):
         raise MoveError("ROLE_CHANGED", 409)
     return expected
@@ -196,13 +204,11 @@ class Attempt:
 
     def check(self, client=None) -> None:
         """Refuse unless the account, role, buckets and connection (`client`'s too) still hold now."""
-        from another_s3_manager import config, users
-
-        cfg = config.current_config()
         user = self.user
+        snapshot = _, cfg = current_state(user.get("id"))
         # Request paths always pass a stored account. One without an id has nothing to look up.
         if user.get("id") is not None:
-            user, cfg = require_current_account(user, self.role, snapshot=(users.get_user_by_id(user["id"]), cfg))
+            user, cfg = require_current_account(user, self.role, snapshot=snapshot)
         access_service.require_role(self.role, user, cfg)
         for bucket in self.buckets:
             access_service.require_bucket(self.role, bucket, user, cfg)
@@ -1554,13 +1560,14 @@ def _validate_bucket_access(role: str, bucket: str, user_dict: Dict[str, Any]) -
     Raises PermissionError if the user cannot use `role` OR if `bucket`
     is not in the role's allowed_buckets (when that list is configured).
     """
-    # Role-level check (raises PermissionError if not allowed).
-    validate_role_access(role, user_dict)
-
-    # Bucket-level check.
     from another_s3_manager.config import load_config
 
+    access_service.require_role_name(role)
     config = load_config(force_reload=False)
+    # Role-level check (raises PermissionError if not allowed).
+    access_service.require_role(role, user_dict, config)
+
+    # Bucket-level check.
     roles = config.get("roles", [])
     role_config = next((r for r in roles if r.get("name") == role), None)
     if role_config is None:

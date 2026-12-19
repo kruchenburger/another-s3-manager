@@ -186,15 +186,13 @@ def check_env_role_conflicts(config: Dict[str, Any], report: accounts.EnvBootstr
 
 
 def with_env_roles(config: Dict[str, Any], report: accounts.EnvBootstrap) -> Dict[str, Any]:
-    """A private copy of the file config with environment roles first and a yielded placeholder removed."""
-    result = deepcopy(config)
+    """The file config with environment roles first and a yielded placeholder removed. Shares what it can."""
     if not report.roles:
-        return result
-    check_env_role_conflicts(result, report)
+        return config
+    check_env_role_conflicts(config, report)
     names = {role["name"] for role in report.roles}
-    file_roles = [role for role in result.get("roles", []) or [] if role.get("name") not in names]
-    result["roles"] = list(report.roles) + file_roles
-    return result
+    file_roles = [role for role in config.get("roles", []) or [] if role.get("name") not in names]
+    return {**config, "roles": list(report.roles) + file_roles}
 
 
 def without_env_roles(roles: list, env_names: frozenset[str], stored_roles: list) -> list:

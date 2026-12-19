@@ -435,7 +435,7 @@ class Job:
 
 
 def recheck(job, client=None):
-    user, cfg = s3_client.load_destructive_state(job.owner[0])
+    user, cfg = s3_client.current_state(job.owner[0])
     if user is None or owner_identity(user) != job.owner:
         raise MoveError("ACCESS_DENIED", 403)
     require_access(user, job.role, job.bucket, deleting=True, snapshot=(user, cfg))

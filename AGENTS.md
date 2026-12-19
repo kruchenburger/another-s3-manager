@@ -315,8 +315,13 @@ call it and translate its error.
   `config.operation()` is one operation boundary: an HTTP request (`_ConfigurationOperation`, outside
   every other middleware but the base path), an MCP tool call (`_tool_call`), a console recovery
   write. Inside it the stored configuration is read once and `force_reload=True` moves on to the
-  current generation. Outside (move jobs) every load is current. `config.current_config()` is the read for a check before an S3 request: one stat of the file, or one read of the stored generation. `config.json` is never pinned:
-  an edit is visible on the next load, also inside an operation.
+  current generation. Outside (move jobs) every load is current. `config.current_config()` is the
+  read for a check before an S3 request: the whole file is compared with what was parsed, or the
+  stored generation with the cached one, so an unchanged configuration is neither validated nor
+  copied. It shares its content with the cache: never change what it returns. With
+  `users.get_user_by_id` (one statement) it is the whole cost of a check;
+  `tests/test_storage_attempts.py` counts the statements, loads and copies. `config.json` is never
+  pinned: an edit is visible on the next load, also inside an operation.
 - `configuration/` also holds the building blocks of the 2.0.0 database configuration. Nothing
   selects them at runtime yet: `config._database_configuration` is None, `config.json` is the only
   authority and 1.x behaviour is unchanged. `service.DatabaseConfiguration` reads, caches and
