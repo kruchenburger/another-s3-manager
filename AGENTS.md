@@ -288,7 +288,8 @@ call it and translate its error.
   and generation, role, buckets, role availability, target, all against `config.current_config()`,
   never the operation's pinned snapshot. A different connection is `ROLE_CHANGED`.
   An adapter that calls several operations for one request wraps them in `storage_service.one_action()`
-  (`read_file`); a move pins the target for the whole job and the secret per unit. Requests of a destructive
+  (`read_file`); a nested one joins the outer. `move_object_for_role` is one action; a move job pins the
+  target for the whole job and the secret per unit. Requests of a destructive
   guard keep their stricter check (deletion gate too) instead. A new S3 operation needs `admit` and
   `run_admitted`, and its worker threads must run in the caller's context (`_ContextExecutor`).
   `REFUSALS` are final: never retried, never classified as S3 errors. A refused

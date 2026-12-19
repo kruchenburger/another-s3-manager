@@ -8,6 +8,7 @@ import io
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlsplit
@@ -19,9 +20,10 @@ from botocore.config import Config
 
 from another_s3_manager import access, config, mcp_server, s3_client, users
 from another_s3_manager import move_jobs as moves
+from another_s3_manager.configuration import document, protection
 from another_s3_manager.errors import MoveError, RoleUnavailableError, S3OperationError
 from another_s3_manager.mcp_errors import McpError
-from tests.configuration.stored_config import DatabaseStore, FileStore
+from tests.configuration.stored_config import DatabaseStore, FileStore, rows, write_rows
 
 TEAM = {"name": "Team", "type": "default", "region": "eu-west-1", "allowed_buckets": ["bucket", "other"]}
 KEYED = {**TEAM, "type": "credentials", "access_key_id": "AKIA" + "A" * 16, "secret_access_key": "example-old"}
@@ -66,6 +68,7 @@ class Wire:
 
     def __init__(self):
         self.sent = []
+        self.signed = []  # the secret behind each request, as its client signs
         self.truncated = 0  # how many listing pages say that more follow
         self.statuses = {}  # (operation, nth) -> (status, error code)
         self.hooks = {}
@@ -75,10 +78,11 @@ class Wire:
         """Run `action` while request number `nth` of `operation` is answered: it was admitted before."""
         self.hooks[operation, nth] = action
 
-    def send(self, request):
+    def send(self, client, request):
         operation = operation_of(request)
         with self.lock:
             self.sent.append(operation)
+            self.signed.append(client._request_signer._credentials.secret_key)
             nth = self.sent.count(operation)
             if action := self.hooks.pop((operation, nth), None):
                 action()
@@ -122,15 +126,15 @@ def wire(store, monkeypatch):
                         "s3",
                         region_name=role["region"],
                         endpoint_url="http://storage.test",
-                        aws_access_key_id="test",
-                        aws_secret_access_key="test",
+                        aws_access_key_id=role.get("access_key_id", "test"),
+                        aws_secret_access_key=role.get("secret_access_key", "test"),
                         config=Config(
                             retries={"mode": "standard", "total_max_attempts": 3}, s3={"addressing_style": "path"}
                         ),
                     )
                 )
             )
-            client._endpoint.http_session.send = wire.send
+            client._endpoint.http_session.send = partial(wire.send, client)
             return client
 
         monkeypatch.setattr(s3_client, "_create_s3_client_from_role", build)
@@ -415,24 +419,33 @@ def test_separate_actions_follow_the_role(store, ready, alice):
 
 # --- A replaced secret ---
 
-# The rule does not depend on the authority; the stored one would only add the encryption.
 file_only = pytest.mark.parametrize("store", ["file"], indirect=True)
+
+
+def save_roles(store, *roles):
+    """Stored secrets are encrypted by the publisher, so there an administrator saves the roles."""
+    if isinstance(store, FileStore):
+        return store.change(roles=list(roles))
+    boss = users.get_user_by_username("boss") or users.create_user(
+        "boss", "hash", is_admin=True, must_change_password=False
+    )
+    store.authority.publish_web({"roles": list(roles)}, actor=boss, expected_generation=rows()[0][0])
 
 
 @pytest.fixture
 def keyed(store, ready):
-    store.change(roles=[KEYED, OTHER])
+    save_roles(store, KEYED, OTHER)
     s3_client.get_s3_client("Team")
     ready.sent.clear()
+    ready.signed.clear()
     ready.built.clear()
     return ready
 
 
 def replace_secret(store):
-    store.change(roles=[{**KEYED, "secret_access_key": "example-new"}, OTHER])
+    save_roles(store, {**KEYED, "secret_access_key": "example-new"}, OTHER)
 
 
-@file_only
 def test_a_replaced_secret_stops_the_running_operation_only(store, keyed, alice):
     keyed.truncated = 5
     keyed.at("ListObjectsV2", 2, lambda: replace_secret(store))
@@ -441,6 +454,56 @@ def test_a_replaced_secret_stops_the_running_operation_only(store, keyed, alice)
     assert "example-" not in str(error)
     read(alice)
     assert keyed.built == ["Team"]
+    assert keyed.signed == ["example-old", "example-old", "example-new"]
+
+
+@pytest.mark.parametrize("store", ["database"], indirect=True)
+def test_a_secret_encrypted_again_stops_nothing(store, keyed, alice):
+    def rekey():
+        (generation, _), _, text = rows()
+        done = protection.rekey(document.parse_stored(text), store.authority._key_ring())
+        write_rows(done.document, generation=generation + 1)
+        assert rows()[2] != text
+
+    keyed.truncated = 2
+    keyed.at("ListObjectsV2", 1, rekey)
+    assert len(LISTINGS["recursive"](alice)["files"]) == 3
+    assert keyed.signed == ["example-old"] * 3
+
+
+def move(user):
+    return s3_client.move_object_for_role("Team", "bucket", "source/file", "other", "dest/file", user)
+
+
+@file_only
+def test_a_replaced_secret_stops_a_move_before_its_copy(store, keyed, alice):
+    keyed.at("HeadObject", 1, lambda: replace_secret(store))
+    refused("ROLE_CHANGED", move, alice)
+    assert keyed.sent == ["HeadObject"]
+    assert move(alice)["moved"] is True
+    assert set(keyed.signed[1:]) == {"example-new"}
+
+
+@file_only
+def test_a_replaced_secret_keeps_the_source_of_a_copied_object(store, keyed, alice):
+    keyed.at("CopyObject", 1, lambda: replace_secret(store))
+    result = move(alice)
+    assert (result["copied"], result["moved"], result["source_kept_reason"]) == (True, False, "ROLE_CHANGED")
+    assert keyed.sent[-1] == "CopyObject" and "DeleteObject" not in keyed.sent
+    read(alice)
+    assert keyed.signed[-1] == "example-new"
+
+
+@file_only
+def test_an_action_inside_another_one_keeps_its_connection(store, keyed, alice):
+    with s3_client.one_action():
+        read(alice)
+        replace_secret(store)
+        with s3_client.one_action():
+            refused("ROLE_CHANGED", read, alice)
+        refused("ROLE_CHANGED", read, alice)
+    read(alice)
+    assert keyed.signed == ["example-old", "example-new"]
 
 
 @file_only
@@ -478,6 +541,7 @@ def test_the_next_move_unit_uses_the_new_secret(store, keyed, alice):
     finally:
         moves._active_job.reset(token)
     assert keyed.built == ["Team"]
+    assert keyed.signed == ["example-old", "example-new"]
 
 
 @file_only

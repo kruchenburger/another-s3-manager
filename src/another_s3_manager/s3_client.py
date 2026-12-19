@@ -239,8 +239,12 @@ _action_bindings: ContextVar[Dict[str, _Binding] | None] = ContextVar("asm_actio
 def one_action():
     """The `*_for_role` calls inside are steps of one action: all of them keep its first connection.
 
-    Every step is still authorized on its own and checked before each request.
+    Every step is still authorized on its own and checked before each request. An action
+    inside another one belongs to it.
     """
+    if _action_bindings.get() is not None:
+        yield
+        return
     token = _action_bindings.set({})
     try:
         yield
@@ -3005,6 +3009,7 @@ def _delete_exact_key(
 
 
 @guarded_write(copy=True)
+@one_action()
 def move_object_for_role(
     role: str,
     source_bucket: str,
