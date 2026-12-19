@@ -35,12 +35,18 @@ def test_an_omitted_secret_keeps_the_stored_envelope_unopened(sent):
 @pytest.mark.parametrize(
     "sent", [{}, {"sse_kms_key_id": None}, {"sse_kms_key_id": " "}, {"sse_kms_key_id": "***REDACTED***"}]
 )
-@pytest.mark.parametrize("stored", [OTHER_ENVELOPE, "alias/plain"])
+@pytest.mark.parametrize("stored", [OTHER_ENVELOPE, "alias/plain", ["damaged"], [], 0, 7, False, {"a": 1}])
 def test_an_omitted_kms_key_id_is_kept_and_never_becomes_the_bucket_default(sent, stored):
     """A redacted export leaves the field out: applying it back must not drop the key ID."""
     old = stored_role(sse_type="SSE-KMS", sse_kms_key_id=stored)
     sent = {"name": "a", "type": "credentials", "sse_type": "SSE-KMS", **sent}
     assert keep(sent, old)["sse_kms_key_id"] == stored
+
+
+@pytest.mark.parametrize("stored", [["damaged"], [], {}, 0, 7, False])
+def test_an_omitted_damaged_secret_is_kept_as_it_is(stored):
+    kept = keep({"name": "a", "type": "credentials"}, stored_role(secret_access_key=stored))["secret_access_key"]
+    assert kept == stored and type(kept) is type(stored)
 
 
 def test_a_kms_key_id_goes_only_when_asked_or_when_the_mode_changes():

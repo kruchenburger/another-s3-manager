@@ -281,16 +281,28 @@ def _secret_fields(role: Any) -> list[str]:
     return [name for name in documents.ROLE_SECRET_FIELDS if role.get(name) not in (None, "")]
 
 
+def _has_protected_values(config: dict, protection: Protection) -> bool:
+    return (
+        protection.endpoint_exception_tag is not None
+        or bool(protection.sse_roles)
+        or any(_secret_fields(role) for role in config["roles"])
+    )
+
+
+def _settled(config: dict, protection: Protection) -> StoredDocument:
+    """The changed document. Its key check goes with the last value it guarded.
+
+    Otherwise a document with nothing left to protect would still demand its old key.
+    """
+    if not _has_protected_values(config, protection):
+        protection = replace(protection, key_check=None)
+    return StoredDocument(config, protection)
+
+
 def key_state(document: StoredDocument, ring: KeyRing | None) -> KeyState:
     """Whether the document needs the key, and whether `ring` is the right one."""
     protection = document.protection
-    needed = (
-        protection.key_check is not None
-        or protection.endpoint_exception_tag is not None
-        or bool(protection.sse_roles)
-        or any(_secret_fields(role) for role in document.config["roles"])
-    )
-    if not needed:
+    if protection.key_check is None and not _has_protected_values(document.config, protection):
         return "not-needed"
     if ring is None:
         return "missing"
@@ -355,6 +367,23 @@ def open_document(document: StoredDocument, ring: KeyRing | None) -> OpenedDocum
     )
 
 
+def web_locked_roles(document: StoredDocument, opened: OpenedDocument) -> frozenset[str]:
+    """The roles whose connection a web save can't change (`document.enforce_web_authority`).
+
+    The approved ones. While the key is missing or wrong no approval can be verified, so every
+    role with a stored tag counts: a save during the outage must not cost a valid approval. This
+    grants nothing, the tag is still verified before the role is used.
+    """
+    if opened.key_state not in ("missing", "mismatch"):
+        return frozenset(role.name for role in opened.roles if role.approved and role.name is not None)
+    roles = document.config["roles"]
+    return frozenset(
+        name
+        for name in document.protection.sse_roles
+        if [role.get("sse_type") for role in _roles_named(roles, name)] == ["SSE-C"]
+    )
+
+
 # --- Writing ---------------------------------------------------------------------------------
 
 
@@ -379,21 +408,37 @@ def _roles_named(roles: list, name: Any) -> list[dict]:
     return [role for role in roles if isinstance(role, dict) and role.get("name") == name]
 
 
-def needs_key(config: dict) -> bool:
+def _stored_secrets(stored: StoredDocument, role: dict, name: str) -> list:
+    """What the stored role of the same name holds in this field: an envelope, or a damaged value."""
+    same = _roles_named(stored.config["roles"], role.get("name"))
+    return [old[name] for old in same if name in _secret_fields(old)]
+
+
+def _is_carried_over(role: dict, name: str, stored: StoredDocument) -> bool:
+    return any(documents.same_json(role[name], old) for old in _stored_secrets(stored, role, name))
+
+
+def needs_key(config: dict, stored: StoredDocument) -> bool:
     """Whether storing these settings encrypts something: a secret sent as text."""
-    return any(isinstance(role[name], str) for role in config["roles"] for name in _secret_fields(role))
+    return any(
+        isinstance(role[name], str) and not _is_carried_over(role, name, stored)
+        for role in config["roles"]
+        for name in _secret_fields(role)
+    )
 
 
 def protect_update(config: dict, stored: StoredDocument, ring: KeyRing | None) -> StoredDocument:
     """The document to store for validated settings that replace `stored`.
 
-    A secret that `document.preserve_role_secrets` carried over keeps its envelope byte for byte,
-    readable or not, and needs no key; so does a secret sent again with its stored value. Any
-    other text is encrypted under the first key. An SSE-C approval is carried, unchecked, only
-    while its role's connection is the stored one; nothing here approves or repairs anything.
+    A secret that `document.preserve_role_secrets` carried over keeps its stored value byte for
+    byte and needs no key, readable or not: a damaged value (or text that was never encrypted)
+    keeps its role unavailable until it is replaced or cleared. A secret sent again with the value
+    its envelope holds keeps that envelope. Any other text is encrypted under the first key. An
+    SSE-C approval is carried, unchecked, only while its role's connection is the stored one;
+    nothing here approves or repairs anything.
     """
     protection = stored.protection
-    if needs_key(config):
+    if needs_key(config, stored):
         ring = _require_ring(stored, ring)
         protection = _with_key_check(protection, ring)
     roles = []
@@ -407,19 +452,18 @@ def protect_update(config: dict, stored: StoredDocument, ring: KeyRing | None) -
         for name, tag in protection.sse_roles.items()
         if _same_connection(_roles_named(roles, name), _roles_named(stored.config["roles"], name))
     }
-    return StoredDocument({**deepcopy(config), "roles": roles}, replace(protection, sse_roles=approvals))
+    return _settled({**deepcopy(config), "roles": roles}, replace(protection, sse_roles=approvals))
 
 
 def _protected_secret(role: dict, name: str, stored: StoredDocument, ring: KeyRing | None, *, where: str) -> Any:
     value = role[name]
-    kept = [old[name] for old in _roles_named(stored.config["roles"], role.get("name")) if old.get(name)]
-    if isinstance(value, dict):
-        if not any(documents.same_json(value, old) for old in kept):
-            raise DocumentError("CONFIG_RUNTIME_FIELD", f"{where} holds an encrypted value")
+    if _is_carried_over(role, name, stored):
         return value
+    if isinstance(value, dict):
+        raise DocumentError("CONFIG_RUNTIME_FIELD", f"{where} holds an encrypted value")
     if not isinstance(value, str) or not isinstance(role.get("name"), str) or ring is None:
         raise DocumentError("CONFIG_INVALID", f"{where} must be a string")
-    for old in kept:
+    for old in _stored_secrets(stored, role, name):
         if _open(ring, role["name"], name, old) == value:
             return deepcopy(old)
     return _seal(ring, role["name"], name, value)
@@ -464,7 +508,7 @@ def approve_sse_role(document: StoredDocument, name: str, ring: KeyRing | None, 
         problem = documents.role_settings_problem(role)
     if problem is None and role.get("sse_type") != "SSE-C":
         problem = "the role does not use SSE-C"
-    if problem is None and (endpoint != approval_endpoint(role) or role.get("endpoint_url") == "aws"):
+    if problem is None and endpoint != approval_endpoint(role):
         problem = "the endpoint differs from the stored one"
     if problem is not None:
         raise DocumentError("ROLE_CONFIGURATION_INVALID", problem)
@@ -481,7 +525,7 @@ def grant_endpoint_exception(document: StoredDocument, ring: KeyRing | None) -> 
 
 
 def remove_endpoint_exception(document: StoredDocument) -> StoredDocument:
-    return replace(document, protection=replace(document.protection, endpoint_exception_tag=None))
+    return _settled(document.config, replace(document.protection, endpoint_exception_tag=None))
 
 
 # --- Key maintenance -------------------------------------------------------------------------
@@ -568,7 +612,7 @@ def recover(document: StoredDocument, ring: KeyRing | None) -> KeyMaintenance:
     if state == "not-needed":
         raise DocumentError("CONFIG_INVALID", "this configuration has no protected values; nothing to recover")
     return KeyMaintenance(
-        StoredDocument(document.config, Protection(key_check=_new_key_check(ring))),
+        _settled(document.config, Protection(key_check=_new_key_check(ring))),
         _unreadable(_open_for_maintenance(document, ring)),
         tuple(document.protection.sse_roles),
         document.protection.endpoint_exception_tag is not None,

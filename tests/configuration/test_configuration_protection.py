@@ -37,6 +37,17 @@ EXCEPTION_TAG = "v1.H8GAsbMLhn9SPxUv5WU0U3K8QZ5US1AnPQJ8Y8v0km0"
 SECRET = "example-only"
 
 
+# The same for a non-ASCII role: the tag covers `\u` escapes, not UTF-8 text.
+UNICODE_ROLE = {
+    "name": "Caf\u00e9 \U0001f511",
+    "type": "default",
+    "sse_type": "SSE-C",
+    "sse_customer_key_env": "ASM_SSE_KEY_CAF___",
+    "use_ssl": True,
+}
+UNICODE_TAG = "v1.3KLUQNeAB4uJmUZFzHpjUmNg1-QnWVFI7GEhh9WRcJU"
+
+
 def envelope(token):
     return {"encrypted": {"format": 1, "token": token}}
 
@@ -131,6 +142,15 @@ def test_pinned_tags_are_what_this_version_signs():
     assert protection.grant_endpoint_exception(unsigned, R1).protection.endpoint_exception_tag == EXCEPTION_TAG
 
 
+def test_the_pinned_tag_of_a_non_ascii_role():
+    stored = StoredDocument({"roles": [UNICODE_ROLE]}, Protection(KEY_CHECK, None, {UNICODE_ROLE["name"]: UNICODE_TAG}))
+    again = document.parse_stored(document.dump_stored(stored))
+    assert states(again, R1) == {UNICODE_ROLE["name"]: None}
+    unsigned = with_protection(again, sse_roles={})
+    approved = protection.approve_sse_role(unsigned, UNICODE_ROLE["name"], R1, endpoint="aws")
+    assert approved.protection.sse_roles == {UNICODE_ROLE["name"]: UNICODE_TAG}
+
+
 def test_a_written_envelope_has_the_documented_plaintext():
     stored = protection.protect_update(
         {"roles": [{"name": "Archive", "type": "credentials", "secret_access_key": "example-only"}]},
@@ -184,11 +204,39 @@ def test_without_the_right_key_only_protected_roles_are_lost(change, keys, state
 
 
 def test_a_document_without_protected_values_needs_no_key():
-    stored = StoredDocument({"roles": [PLAIN, {"name": "b", "type": "credentials", "secret_access_key": ""}]})
+    blank = {"name": "b", "type": "credentials", "access_key_id": "id", "secret_access_key": ""}
+    stored = StoredDocument({"roles": [PLAIN, blank]})
     for keys in (None, R1):
         opened = protection.open_document(stored, keys)
         assert (opened.key_state, opened.endpoint_exception) == ("not-needed", "none")
-        assert [role.unavailable for role in opened.roles] == [None, None]
+        # A blank secret is no protected value, but no client can be built from it.
+        assert [role.unavailable for role in opened.roles] == [None, INVALID]
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        {"type": "profile"},
+        {"type": "profile", "profile_name": ""},
+        {"type": "assume_role"},
+        {"type": "credentials", "access_key_id": "id"},
+        {"type": "s3_compatible", "endpoint_url": "https://s3.example.com"},
+        {"type": "default", "endpoint_url": "s3.example.com"},
+        {"type": "default", "region": 5},
+        {"type": "later"},
+    ],
+)
+def test_an_incomplete_role_is_unavailable_alone(broken):
+    stored = replace(pinned(), config={"roles": [VAULT, {"name": "broken", **broken}, KEYS, PLAIN]})
+    assert states(stored, R1) == {**ALL_USABLE, "broken": INVALID}
+
+
+@pytest.mark.parametrize("variable", ["JWT_SECRET_KEY", "SSE_KEY", "ASM_SSE_KEY_OTHER"])
+def test_a_key_variable_of_another_name_is_refused_and_not_approvable(variable):
+    stored = with_role(pinned(), 0, sse_customer_key_env=variable)
+    assert states(stored, R1) == {**ALL_USABLE, "Vault": INVALID}
+    error = refused(protection.approve_sse_role, stored, "Vault", R1, endpoint="https://s3.example.com")
+    assert error.code == INVALID and "ASM_SSE_KEY_VAULT" in error.reason
 
 
 FOREIGN_ENVELOPE = protection._seal(R2, "Vault", "secret_access_key", SECRET)
@@ -284,7 +332,6 @@ def test_editable_fields_do_not_affect_an_approval(change):
         {"region": ""},
         {"use_ssl": True},
         {"a_later_field": None},
-        {"sse_customer_key_env": "ASM_SSE_KEY_OTHER"},
     ],
 )
 def test_any_other_stored_change_voids_the_approval(change):
@@ -324,7 +371,7 @@ def test_an_unsafe_transport_disables_even_an_approved_role():
 
 
 def test_approval_names_one_role_and_its_exact_endpoint():
-    second = {**VAULT, "name": "Other", "sse_customer_key_env": "ASM_SSE_KEY_OTHER", "secret_access_key": ""}
+    second = {"name": "Other", "type": "default", "sse_type": "SSE-C", "sse_customer_key_env": "ASM_SSE_KEY_OTHER"}
     unsigned = StoredDocument({"roles": [VAULT, KEYS, second]}, Protection(key_check=KEY_CHECK))
     for wrong in ("aws", "https://s3.example.com/", "HTTPS://s3.example.com", ""):
         assert refused(protection.approve_sse_role, unsigned, "Vault", R1, endpoint=wrong).code == INVALID
@@ -375,9 +422,9 @@ def test_unchanged_secrets_need_no_key_and_keep_their_bytes():
 
 def test_a_new_secret_needs_the_matching_key():
     config = deepcopy(pinned().config)
-    assert not protection.needs_key(config)
+    assert not protection.needs_key(config, pinned())
     config["roles"][1]["sse_kms_key_id"] = "alias/new"
-    assert protection.needs_key(config)
+    assert protection.needs_key(config, pinned())
     for keys in (None, R2):
         assert refused(protection.protect_update, config, pinned(), keys).code == "CONFIG_KEY_UNAVAILABLE"
     saved = protection.protect_update(config, pinned(), R1)
@@ -393,6 +440,28 @@ def test_a_secret_sent_again_unchanged_keeps_its_envelope_and_approval():
     assert document.dump_stored(protection.protect_update(config, stored, R1)) == document.dump_stored(stored)
 
 
+@pytest.mark.parametrize("damaged", [["x"], [], {}, {"a": 1}, 0, 7, False, "alias/never-encrypted", envelope("lost")])
+@pytest.mark.parametrize("keys", [None, R1])
+def test_a_damaged_secret_survives_an_unrelated_redacted_update(damaged, keys):
+    """Dropping it would silently select the bucket's default key."""
+    stored = document.parse_stored(document.dump_stored(with_role(pinned(), 1, sse_kms_key_id=damaged)))
+    assert states(stored, R1) == {**ALL_USABLE, "Keys": CREDENTIAL}
+    sent = document.parse_interchange(document.dump_interchange(stored.config, redacted=True)).config
+    sent["max_file_size"] = 4096
+    document.preserve_role_secrets(sent["roles"], stored.config["roles"])
+    saved = document.parse_stored(document.dump_stored(protection.protect_update(sent, stored, keys)))
+    assert saved.config["max_file_size"] == 4096
+    assert document.same_json(saved.config["roles"][1]["sse_kms_key_id"], damaged)
+    assert states(saved, R1) == {**ALL_USABLE, "Keys": CREDENTIAL}
+
+
+def test_a_damaged_secret_can_be_replaced():
+    stored = with_role(pinned(), 1, sse_kms_key_id=["x"])
+    config = deepcopy(stored.config)
+    config["roles"][1]["sse_kms_key_id"] = "alias/new"
+    assert states(protection.protect_update(config, stored, R1), R1) == ALL_USABLE
+
+
 def test_an_envelope_that_is_not_the_stored_one_is_refused():
     config = deepcopy(pinned().config)
     config["roles"][2]["secret_access_key"] = envelope(SECRET_TOKEN)
@@ -400,6 +469,54 @@ def test_an_envelope_that_is_not_the_stored_one_is_refused():
     renamed = deepcopy(pinned().config)
     renamed["roles"][0]["name"] = "Vault2"
     assert refused(protection.protect_update, renamed, pinned(), R1).code == "CONFIG_RUNTIME_FIELD"
+
+
+def web_save(stored, keys, change):
+    """The steps of a browser save: secrets and an empty key ID are not sent back."""
+    opened = protection.open_document(stored, keys)
+    candidate = document.parse_interchange(document.dump_interchange(stored.config, redacted=True)).config
+    change(candidate)
+    document.preserve_role_secrets(candidate["roles"], stored.config["roles"])
+    document.enforce_web_authority(candidate, stored.config, protection.web_locked_roles(stored, opened))
+    return protection.protect_update(candidate, stored, keys)
+
+
+def approved_with_null_key_id() -> StoredDocument:
+    stored = with_protection(with_role(pinned(), 0, sse_kms_key_id=None), sse_roles={})
+    return protection.approve_sse_role(stored, "Vault", R1, endpoint="https://s3.example.com")
+
+
+@pytest.mark.parametrize("keys", [R1, None, R2])
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda config: config.update(max_file_size=4096),
+        lambda config: config["roles"][0].update(description="new"),
+        lambda config: config["roles"][0].pop("region"),
+    ],
+)
+def test_a_web_save_keeps_an_approval_also_during_a_key_outage(keys, change):
+    stored = approved_with_null_key_id()
+    saved = web_save(stored, keys, change)
+    assert saved.protection.sse_roles == stored.protection.sse_roles
+    assert states(saved, R1) == ALL_USABLE
+
+
+@pytest.mark.parametrize("keys", [R1, None, R2])
+def test_a_web_save_cannot_change_an_approved_connection_during_a_key_outage(keys):
+    def move(config):
+        config["roles"][0]["endpoint_url"] = "https://evil.example.com"
+
+    assert refused(web_save, approved_with_null_key_id(), keys, move).code == "CONFIG_OPERATOR_ONLY"
+
+
+def test_web_locked_roles_are_the_approved_or_unverifiable_ones():
+    def locked(stored, keys):
+        return protection.web_locked_roles(stored, protection.open_document(stored, keys))
+
+    tagged = with_protection(pinned(), sse_roles={"Vault": "v1.bad", "Plain": "v1.bad", "Gone": "v1.bad"})
+    assert locked(pinned(), R1) == locked(pinned(), None) == locked(tagged, R2) == {"Vault"}
+    assert locked(tagged, R1) == set(), "with the key, an invalid tag approves and locks nothing"
 
 
 def approval_after(change, source=None):
@@ -454,14 +571,37 @@ def test_the_endpoint_exception_is_granted_kept_and_removed():
     assert protection.key_state(granted, None) == "missing"
     kept = protection.protect_update({"roles": [PLAIN]}, granted, None)
     assert protection.open_document(kept, R1).endpoint_exception == "valid"
-    assert protection.open_document(protection.remove_endpoint_exception(kept), R1).endpoint_exception == "none"
+    removed = protection.remove_endpoint_exception(kept)
+    assert protection.open_document(removed, R1).endpoint_exception == "none"
+    assert protection.key_state(removed, None) == "not-needed"
+
+
+def test_the_key_check_goes_with_the_last_protected_value():
+    """Nothing is left to protect, so the old key may be gone for good."""
+    empty = StoredDocument({"roles": []})
+    role = {"name": "a", "type": "credentials", "access_key_id": "id", "secret_access_key": "first"}
+    stored = protection.protect_update({"roles": [role]}, empty, R1)
+    deleted = protection.protect_update({"roles": [PLAIN]}, stored, None)
+    assert deleted.protection.key_check is None
+    assert protection.key_state(deleted, None) == "not-needed"
+    again = protection.protect_update({"roles": [role]}, deleted, R2)
+    assert protection.key_state(again, R2) == "available" and states(again, R2) == {"a": None}
+    # Any remaining approval, tag or secret still needs it.
+    for change in ({"sse_roles": {}}, {"endpoint_exception_tag": None}):
+        kept = protection.protect_update(pinned().config, with_protection(pinned(), **change), None)
+        assert kept.protection.key_check == KEY_CHECK
+    tag_only = protection.protect_update({"roles": [PLAIN]}, pinned(), None)
+    assert tag_only.protection.key_check == KEY_CHECK
 
 
 # --- Rekey ---
 
 
 def test_rekey_moves_everything_to_the_first_key():
-    done = protection.rekey(pinned(), BOTH)
+    stored = pinned()
+    source = document.dump_stored(stored)
+    done = protection.rekey(stored, BOTH)
+    assert document.dump_stored(stored) == source, "the source document is not changed"
     assert (done.unreadable, done.approvals, done.endpoint_exception) == ((), (), False)
     for keys in (R2, BOTH):
         assert states(done.document, keys) == ALL_USABLE
@@ -509,8 +649,10 @@ def test_rekey_needs_the_old_key():
 
 
 def test_recovery_keeps_unreadable_envelopes_and_drops_every_tag():
-    source = document.dump_stored(pinned())
-    done = protection.recover(pinned(), R2)
+    stored = pinned()
+    source = document.dump_stored(stored)
+    done = protection.recover(stored, R2)
+    assert document.dump_stored(stored) == source, "the source document is not changed"
     assert done.unreadable == (("Vault", "secret_access_key"), ("Keys", "sse_kms_key_id"))
     assert (done.approvals, done.endpoint_exception) == (("Vault",), True)
     assert done.document.config == PINNED["config"], "byte-for-byte envelopes, names and settings"
@@ -519,7 +661,6 @@ def test_recovery_keeps_unreadable_envelopes_and_drops_every_tag():
     assert protection.key_state(done.document, R2) == "available"
     # An absent key ID would silently mean the bucket's default key: the role must stay off.
     assert states(done.document, R2) == {"Vault": CREDENTIAL, "Keys": CREDENTIAL, "Plain": None}
-    assert document.dump_stored(pinned()) == source
 
 
 def test_after_recovery_an_administrator_replaces_or_clears_each_field():

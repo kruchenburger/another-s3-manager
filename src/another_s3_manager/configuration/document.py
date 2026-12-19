@@ -275,7 +275,7 @@ def preserve_role_secrets(new_roles: list[dict], old_roles: list[dict]) -> None:
     A sent secret is trimmed. `secret_access_key` is required for credentials and
     s3_compatible roles; `sse_kms_key_id` is optional (blank on a new role, or without a
     stored one, means the bucket's default KMS key) and is kept only with SSE-KMS. A stored
-    secret may be an encrypted envelope: it is carried over unopened. Raises ValueError with
+    secret may be an encrypted envelope or a damaged value: it is carried over unopened. Raises ValueError with
     the operator-facing reason; the web route answers 400 with it.
     """
     existing = {role.get("name"): role for role in old_roles}
@@ -292,8 +292,8 @@ def preserve_role_secrets(new_roles: list[dict], old_roles: list[dict]) -> None:
             continue
         if name not in existing:
             raise ValueError(f"secret_access_key is required for new {role_type} role")
-        stored = existing[name].get("secret_access_key", "")
-        if not stored or stored == _REDACTED_SECRET:
+        stored = existing[name].get("secret_access_key")
+        if stored in (None, "", _REDACTED_SECRET):
             raise ValueError(f"secret_access_key is required for role '{name}'. Please provide it.")
         role["secret_access_key"] = deepcopy(stored)
 
@@ -306,8 +306,9 @@ def _preserve_kms_key_id(role: dict, old: Optional[dict], *, clear: bool) -> Non
     if value is not None and not isinstance(value, str):
         return  # left as sent: the encryption rule refuses it with its reason
     stored = (old or {}).get("sse_kms_key_id")
-    usable = isinstance(stored, (str, dict)) and stored not in ("", _REDACTED_SECRET)
-    if role.get("sse_type") == "SSE-KMS" and usable and not clear:
+    # Whatever is stored is kept, a damaged value of any type too: dropping it would silently mean
+    # the bucket's default key.
+    if role.get("sse_type") == "SSE-KMS" and stored not in (None, "", _REDACTED_SECRET) and not clear:
         role["sse_kms_key_id"] = deepcopy(stored)
     else:
         role.pop("sse_kms_key_id", None)
@@ -854,8 +855,9 @@ def _approved_role_edit(sent: dict, stored: dict) -> dict:
 def enforce_web_authority(candidate: dict, stored: dict, approved_roles: Collection[str]) -> None:
     """Refuse a web save that changes what only the operator may change (DocumentError).
 
-    `candidate` is a private copy after `preserve_auth_fields`, so omitted settings are already
-    filled in. An approved SSE-C role is replaced by its stored definition plus the fields a web
+    `candidate` is a private copy after `preserve_auth_fields` and `preserve_role_secrets`, so
+    omitted values are already filled in; run this last, or a later step could change a connection
+    it restored. `approved_roles` comes from `protection.web_locked_roles`. An approved SSE-C role is replaced by its stored definition plus the fields a web
     admin may edit; deleting it, or creating a role under a new name, stays allowed.
     """
     for path in changed_operator_settings(candidate, stored):
@@ -907,9 +909,12 @@ def stored_role_problems(roles: list) -> list[str | None]:
 
 
 def role_settings_problem(role: dict) -> str | None:
-    """Why a role with opened secrets can't be used: its encryption or bucket settings."""
+    """Why a role with opened secrets can't be used: its connection, encryption or bucket settings."""
+    if problem := accounts.role_definition_problem(role):
+        return problem
     try:
         storage.check_encryption_fields(role)
+        storage.check_key_variable(role, from_env=False)
         accounts.validate_allowed_buckets(role.get("allowed_buckets"))
     except ValueError as error:
         return str(error)

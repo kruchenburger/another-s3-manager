@@ -351,8 +351,17 @@ def test_structural_problems_disable_only_the_roles_involved():
 
 
 def test_settings_problems_name_the_field():
-    role = {"name": "a", "type": "s3_compatible", "endpoint_url": "http://minio:9000"}
+    keys = {"access_key_id": "id", "secret_access_key": "secret"}
+    role = {"name": "a", "type": "s3_compatible", "endpoint_url": "http://minio:9000", **keys}
     assert document.role_settings_problem(role) is None
     sse = {**role, "sse_type": "SSE-C", "sse_customer_key_env": "ASM_SSE_KEY_A"}
     assert document.role_settings_problem(sse).startswith("endpoint: SSE-C sends the key")
     assert document.role_settings_problem({**role, "allowed_buckets": "all"}).startswith("allowed_buckets must be")
+    https = {**sse, "endpoint_url": "https://s3.example.com"}
+    assert document.role_settings_problem(https) is None
+    for variable in ("JWT_SECRET_KEY", "SSE_KEY", "ASM_SSE_KEY_B"):
+        problem = document.role_settings_problem({**https, "sse_customer_key_env": variable})
+        assert problem.startswith("sse_customer_key_env: must be ASM_SSE_KEY_A")
+    assert document.role_settings_problem({**role, "secret_access_key": ""}) == (
+        "access_key_id and secret_access_key are required for s3_compatible type"
+    )

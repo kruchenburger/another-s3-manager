@@ -230,7 +230,7 @@ call it and translate its error.
   operation (`sse_request_params`), the presign rule (`require_role_presign_allowed`, SSE-C
   refused, by mode only) and KMS key ID redaction (`redact_kms_key_ids`).
   `config.resolve_role_encryption` is the only environment read: an env role reads
-  `SSE_KEY`, a file role only `ASM_SSE_KEY_<ROLE>` (`config.sse_key_env_for`; names without
+  `SSE_KEY`, a file role only `ASM_SSE_KEY_<ROLE>` (`storage.sse_key_env_for` and `check_key_variable`; names without
   A-Z/0-9 and two SSE-C roles on one variable are refused). A file role whose variable is set
   is operator-managed: `config.check_sse_managed_roles` refuses web saves that create it or
   change anything but description, buckets and `allow_delete` (422; load is unaffected), and
@@ -297,7 +297,7 @@ call it and translate its error.
   `DATA_DIR/config.key`; a set source is never skipped), the encrypted role secrets, the key check,
   the SSE-C approval and endpoint-exception tags, `rekey` and `recover`. Rules: an envelope is
   kept byte for byte unless its secret is replaced; one bad role never affects another;
-  only `approve_sse_role` turns an unapproved role into an approved one; no key, secret or envelope
+  the key check goes with the last protected value; web saves treat `web_locked_roles` as approved; only `approve_sse_role` turns an unapproved role into an approved one; no key, secret or envelope
   reaches a repr, log or error. The stored formats are pinned by literal vectors in
   `tests/configuration/test_configuration_protection.py`: never regenerate them.
 - Boundaries are enforced by import-linter (`[tool.importlinter]` in `pyproject.toml`,
@@ -321,7 +321,8 @@ call it and translate its error.
   POST against one snapshot and raises `ConfigUpdateError(status, message)`; `apply_config_update`
   (`configuration.publish_update`) runs it under `access.role_grants_lock` with grant pruning, save and client-cache clearing.
   The web route only maps the error. Role-name rules, `validate_role_definition` and
-  `validate_allowed_buckets` live in `accounts/roles.py`. A role's `allowed_buckets` must be a
+  `validate_allowed_buckets` live in `accounts/roles.py`, with `require_connection_fields` (what the S3 client
+  can't be built without; the client calls it) and `role_definition_problem` (why a stored role can't be used). A role's `allowed_buckets` must be a
   list of bucket names or `null` (names trimmed and lowercased; duplicates and invalid names
   refused): 422 on save, `ConfigInvalid` (503) when `config.json` holds a bad value.
 - `accounts/` owns the s3manager environment parser (`s3manager_env.py`, ASM-62): the
