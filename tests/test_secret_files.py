@@ -49,8 +49,8 @@ def test_a_full_disk_in_the_fallback_leaves_no_short_file(tmp_path, monkeypatch)
 
     monkeypatch.setattr(secret_files.os, "fsync", second_write_fails)
     with pytest.raises(OSError, match="No space left"):
-        secret_files.create_secret_file(tmp_path / "key", "value")
-    assert list(tmp_path.iterdir()) == []
+        secret_files.create_secret_file(tmp_path / "new" / "key", "value")
+    assert list((tmp_path / "new").iterdir()) == []
 
 
 @pytest.mark.skipif(os.name == "nt", reason="a directory can't be synced on Windows")

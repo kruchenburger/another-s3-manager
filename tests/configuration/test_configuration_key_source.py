@@ -15,6 +15,14 @@ KEY_2 = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8="
 EMPTY = StoredDocument({"roles": []})
 
 
+@pytest.fixture
+def data_dir(tmp_path):
+    """An empty directory: the shared environment fixture keeps its config.json in tmp_path."""
+    path = tmp_path / "keys"
+    path.mkdir()
+    return path
+
+
 def ring_of(text, tmp_path):
     return protection.read_key_ring(protection.select_key_source({"ASM_CONFIG_KEY": text}, tmp_path))
 
@@ -111,30 +119,30 @@ def test_a_dangling_default_symlink_is_an_error_and_is_never_written_through(tmp
     assert not target.exists()
 
 
-def test_the_default_key_is_created_once_and_reused(tmp_path, caplog):
-    source = protection.select_key_source({}, tmp_path)
+def test_the_default_key_is_created_once_and_reused(data_dir, caplog):
+    source = protection.select_key_source({}, data_dir)
     ring = protection.create_default_key(source)
-    path = tmp_path / "config.key"
+    path = data_dir / "config.key"
     text = path.read_text()
     assert opens(protection.grant_endpoint_exception(EMPTY, ring), protection.read_key_ring(source))
     if os.name != "nt":
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
     protection.create_default_key(source)  # an interrupted publication retries: the same key stays
     assert path.read_text() == text
-    assert list(tmp_path.iterdir()) == [path]
+    assert list(data_dir.iterdir()) == [path]
     warnings = [record.getMessage() for record in caplog.records]
     assert len(warnings) == 1 and str(path) in warnings[0] and "Back it up" in warnings[0]
     assert text.strip() not in caplog.text
 
 
-def test_a_failed_creation_says_what_to_do_and_leaves_nothing(tmp_path, monkeypatch):
+def test_a_failed_creation_says_what_to_do_and_leaves_nothing(data_dir, monkeypatch):
     def full_disk(_descriptor):
         raise OSError(28, "No space left on device")
 
     monkeypatch.setattr(secret_files.os, "fsync", full_disk)
     with pytest.raises(KeySourceError, match="No space left on device.*ASM_CONFIG_KEY_FILE"):
-        protection.create_default_key(protection.select_key_source({}, tmp_path))
-    assert list(tmp_path.iterdir()) == []
+        protection.create_default_key(protection.select_key_source({}, data_dir))
+    assert list(data_dir.iterdir()) == []
 
 
 def test_a_key_is_generated_only_for_a_first_protected_value(tmp_path):
@@ -153,11 +161,11 @@ def test_a_key_is_generated_only_for_a_first_protected_value(tmp_path):
     assert (tmp_path / "config.key").exists()
 
 
-def test_a_configured_source_is_never_generated(tmp_path):
-    source = protection.select_key_source({"ASM_CONFIG_KEY_FILE": str(tmp_path / "missing")}, tmp_path)
+def test_a_configured_source_is_never_generated(data_dir):
+    source = protection.select_key_source({"ASM_CONFIG_KEY_FILE": str(data_dir / "missing")}, data_dir)
     with pytest.raises(KeySourceError):
         protection.create_default_key(source)
-    assert list(tmp_path.iterdir()) == []
+    assert list(data_dir.iterdir()) == []
 
 
 def test_a_precedence_mistake_is_recognized(tmp_path):
