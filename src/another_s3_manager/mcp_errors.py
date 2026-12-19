@@ -11,6 +11,7 @@ from another_s3_manager.errors import (
     MoveError,
     PartialDeleteError,
     RoleNotFoundError,
+    RoleUnavailableError,
     S3AccessDeniedError,
     S3ConfigError,
     S3EndpointNotAllowedError,
@@ -175,6 +176,7 @@ _STORAGE_ERROR_MAPPINGS = {
         {"http_status": error.http_status, **({"count": error.objects} if error.objects is not None else {})},
     ),
     S3EndpointNotAllowedError: lambda error: McpError(error.code, str(error)),
+    RoleUnavailableError: lambda error: McpError(error.code, str(error), {"http_status": error.http_status}),
     S3AccessDeniedError: lambda error: McpError("S3_ACCESS_DENIED", str(error), {"boto_code": error.code}),
     S3NotFoundError: lambda error: McpError("S3_NOT_FOUND", str(error), {"boto_code": error.code}),
     CredentialsExpiredError: lambda error: McpError("CREDENTIALS_EXPIRED", str(error), {"boto_code": error.code}),
@@ -185,6 +187,10 @@ _STORAGE_ERROR_MAPPINGS = {
     ),
     S3OperationError: lambda error: McpError("S3_OPERATION_ERROR", str(error), {"boto_code": error.code}),
 }
+
+
+# A check before any S3 request can refuse with these, so every tool reports them by name.
+_RECHECK_REFUSALS = frozenset({"ROLE_CHANGED", "ACCESS_DENIED"})
 
 
 def map_storage_error(
@@ -217,7 +223,11 @@ def map_storage_error(
     if isinstance(exc, MoveError) and tool == "upload_file":
         return McpError(exc.code, str(exc), {"http_status": exc.http_status})
     for error_type, mapper in _STORAGE_ERROR_MAPPINGS.items():
-        if error_type is MoveError and tool not in {"copy_object", "delete_file"}:
+        if (
+            error_type is MoveError
+            and tool not in {"copy_object", "delete_file"}
+            and getattr(exc, "code", None) not in _RECHECK_REFUSALS
+        ):
             continue
         if error_type is PartialDeleteError and tool != "delete_file":
             continue
