@@ -215,15 +215,13 @@ def check_env_role_conflicts(config: Dict[str, Any], report: accounts.EnvBootstr
 
 
 def with_env_roles(config: Dict[str, Any], report: accounts.EnvBootstrap) -> Dict[str, Any]:
-    """A private copy of the file config with environment roles first and a yielded placeholder removed."""
-    result = deepcopy(config)
+    """The file config with environment roles first and a yielded placeholder removed. Shares what it can."""
     if not report.roles:
-        return result
-    check_env_role_conflicts(result, report)
+        return config
+    check_env_role_conflicts(config, report)
     names = {role["name"] for role in report.roles}
-    file_roles = [role for role in result.get("roles", []) or [] if role.get("name") not in names]
-    result["roles"] = list(report.roles) + file_roles
-    return result
+    file_roles = [role for role in config.get("roles", []) or [] if role.get("name") not in names]
+    return {**config, "roles": list(report.roles) + file_roles}
 
 
 def without_env_roles(roles: list, env_names: frozenset[str], stored_roles: list) -> list:
@@ -776,7 +774,7 @@ def convert_legacy(legacy: dict) -> dict:
     for role in config["roles"]:
         for key in _RUNTIME_ROLE_FIELDS & role.keys():
             del role[key]
-    read_legacy_bucket_lists(config["roles"])
+    config["roles"] = read_legacy_bucket_lists(config["roles"])
     return config
 
 
@@ -785,11 +783,15 @@ def config_json_settings(content: dict) -> dict:
     return convert_legacy({key: value for key, value in content.items() if key != "schema_version"})
 
 
-def read_legacy_bucket_lists(roles: list) -> None:
-    """Give the bucket lists of a 1.x document their schema-2 meaning, in place: `[]` is every bucket."""
-    for role in roles:
-        if isinstance(role, dict) and role.get("allowed_buckets") == []:
-            role["allowed_buckets"] = None
+def read_legacy_bucket_lists(roles: list) -> list:
+    """The roles of a 1.x document with the schema-2 meaning of a bucket list: `[]` is every bucket.
+
+    `roles` can be shared with the cache: it stays as it is, and so do the roles that need no change.
+    """
+    return [
+        {**role, "allowed_buckets": None} if isinstance(role, dict) and role.get("allowed_buckets") == [] else role
+        for role in roles
+    ]
 
 
 def parse_interchange(raw: bytes | str) -> Interchange:

@@ -97,6 +97,14 @@ def test_a_schema_version_in_the_file_does_not_change_what_its_empty_list_means(
     assert config.load_config(force_reload=True)["roles"][0]["allowed_buckets"] is None
 
 
+def test_reading_an_empty_list_as_every_bucket_leaves_the_shared_file_content_alone():
+    config = reload_config()
+    config.save_config({"roles": [{"name": "Reports", "type": "default", "allowed_buckets": []}]})
+    assert config.current_config()["roles"][0]["allowed_buckets"] is None
+    assert config.load_config()["roles"][0]["allowed_buckets"] is None
+    assert config._config_cache["roles"][0]["allowed_buckets"] == []
+
+
 def test_allowlist_normalized_on_reload_and_save():
     config = reload_config()
     role = {"name": "Reports", "type": "default", "allowed_buckets": [" Team-Data "]}

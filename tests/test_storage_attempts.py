@@ -5,6 +5,8 @@ request. Both authorities, `config.json` and the stored configuration.
 """
 
 import io
+import json
+import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
@@ -18,10 +20,13 @@ import pytest
 from botocore.awsrequest import AWSResponse
 from botocore.config import Config
 from fastapi import HTTPException
+from sqlalchemy import event
+from sqlalchemy.exc import SQLAlchemyError
 
 from another_s3_manager import access, config, mcp_server, s3_client, users
 from another_s3_manager import move_jobs as moves
-from another_s3_manager.configuration import document, protection
+from another_s3_manager.configuration import document, protection, service
+from another_s3_manager.database import get_engine
 from another_s3_manager.errors import MoveError, RoleUnavailableError, S3OperationError
 from another_s3_manager.mcp_errors import McpError
 from tests.configuration.stored_config import DatabaseStore, FileStore, rows, write_rows
@@ -749,12 +754,65 @@ def test_a_configuration_that_can_not_be_read_stops_the_next_request(monkeypatch
         attempt = s3_client.admit("Team", user, "bucket")
         attempt.check()
 
-        def unreadable(*args, **kwargs):
-            raise config.ConfigInvalid("unreadable")
+        def unreadable(session):
+            raise SQLAlchemyError("unreadable")
 
-        monkeypatch.setattr(config, "load_config", unreadable)
+        monkeypatch.setattr(service, "_read_generation", unreadable)
         with pytest.raises(config.ConfigInvalid):
             attempt.check()
+
+
+def test_a_check_costs_one_small_read_of_each_source(store, alice, job, monkeypatch):
+    """Counted, not timed: a large move runs these checks several times for each object."""
+    users.update_user("alice", allowed_roles=["Team", "Other"])
+    attempt = s3_client.admit("Team", alice, "bucket")
+    statements = []
+
+    def record(conn, cursor, statement, *args):
+        statements.append(statement)
+
+    def expensive(*args, **kwargs):
+        raise AssertionError("the configuration was reloaded or copied")
+
+    database = isinstance(store, DatabaseStore)
+    engine = get_engine()
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        with monkeypatch.context() as patch:
+            for module in (service, document):
+                patch.setattr(module, "deepcopy", expensive)
+            patch.setattr(service, "load_file", expensive)
+            patch.setattr(service.DatabaseConfiguration, "_open", expensive)
+            with pytest.raises(AssertionError):
+                config.load_config()  # the guards are in place
+            for check in (attempt.check, partial(moves.recheck, job)):
+                statements.clear()
+                check()
+                # The account with all its grants, and the stored generation.
+                assert len(statements) == (2 if database else 1)
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+
+
+def test_a_shared_configuration_is_not_changed_by_checks_and_copies(store, alice, job):
+    before = json.dumps(config.current_config())
+    config.load_config()["roles"].clear()
+    s3_client.admit("Team", alice, "bucket").check()
+    moves.recheck(job)
+    assert json.dumps(config.current_config()) == before
+
+
+def test_an_edit_that_keeps_the_size_and_the_time_is_seen(monkeypatch):
+    FileStore(monkeypatch, {"roles": [TEAM, OTHER]})
+    user = users.create_user("alice", "hash", allowed_roles=["Team"], must_change_password=False)
+    attempt = s3_client.admit("Team", user, "bucket")
+    attempt.check()
+    path = config.CONFIG_FILE
+    times = path.stat()
+    path.write_bytes(path.read_bytes().replace(b'"bucket"', b'"basket"'))
+    os.utime(path, ns=(times.st_atime_ns, times.st_mtime_ns))
+    assert path.stat().st_size == times.st_size
+    refused("bucket_not_allowed", attempt.check)
 
 
 def test_the_check_takes_no_writer_lock(store, alice, monkeypatch):

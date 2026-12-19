@@ -723,7 +723,7 @@ def test_move_role_flip_between_delete_batches_reports_both_counts(storage, monk
 
     monkeypatch.setattr(moves, "delete_batch", delete_then_revoke)
     job = start(user, request([{"path": "source", "kind": "folder"}]))
-    job.future.result(timeout=120)  # 1001 copies, each request checked: a slow runner needs more than 30 s
+    job.future.result(timeout=30)
     assert job.state == "cancelled_access"
     assert job.snapshot()["result"] == {"moved": 1000, "source_kept": 1}
     assert job.failures[0]["code"] == "DELETION_DISABLED_FOR_ROLE"
@@ -906,12 +906,15 @@ def test_recheck_loads_one_snapshot(storage, monkeypatch):
     _, user = storage
     job = moves.Job("snapshot", moves.owner_identity(user), "Default", "move-bucket", "op", "hash")
     get_user = Mock(wraps=users.get_user_by_id)
-    get_config = Mock(wraps=config.load_config)
+    get_config = Mock(wraps=config.current_config)
+    load_config = Mock(wraps=config.load_config)
     monkeypatch.setattr(users, "get_user_by_id", get_user)
-    monkeypatch.setattr(config, "load_config", get_config)
+    monkeypatch.setattr(config, "current_config", get_config)
+    monkeypatch.setattr(config, "load_config", load_config)
     moves.recheck(job)
     get_user.assert_called_once_with(user["id"])
-    get_config.assert_called_once_with(force_reload=True)
+    get_config.assert_called_once_with()
+    load_config.assert_not_called()
 
 
 @pytest.mark.parametrize(
