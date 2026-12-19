@@ -18,9 +18,11 @@
 #
 # ASM trusts the self-signed certificate through AWS_CA_BUNDLE: SSE-C refuses roles that
 # skip certificate checks, because the key travels with every request.
-# File roles (Admin → Roles) read their SSE-C key from ASM_SSE_KEY_<ROLE NAME>; for a role
-# named "smoke-c" export ASM_SSE_KEY_SMOKE_C=<exactly 32 bytes> before `up`. With the variable
-# set, the role's connection settings are locked in the UI (edit config.json instead).
+# Roles from Admin → Roles read their SSE-C key from ASM_SSE_KEY_<ROLE NAME>; for a role
+# named "smoke-c" export ASM_SSE_KEY_SMOKE_C=<exactly 32 bytes> before `up`, then
+# approve the role:
+#   docker compose -f docker/docker-compose.sse.yml exec app \
+#     asm config approve-sse smoke-c --endpoint https://minio:9000
 # `docker compose ... logs app | grep -c <key>` must print 0 for the SSE-C key and the KMS key ID.
 # Offline check (starts nothing):
 #   SMOKE_ADMIN_PASSWORD=x MINIO_KMS_SECRET_KEY=k:x docker compose -f docker/docker-compose.sse.yml config --quiet
@@ -75,6 +77,8 @@ services:
       SSE_TYPE: "${SSE_TYPE:-}"
       SSE_KEY: "${SSE_KEY:-}"
       ASM_SSE_KEY_SMOKE_C: "${ASM_SSE_KEY_SMOKE_C:-}"
+      # For roles added in the UI; the s3manager role above needs no entry.
+      ASM_ALLOWED_STORAGE_ORIGINS: https://minio:9000
       ADMIN_PASSWORD: "${SMOKE_ADMIN_PASSWORD:?set SMOKE_ADMIN_PASSWORD}"
       COOKIE_SECURE: "false"
     volumes:

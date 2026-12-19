@@ -3,8 +3,8 @@
 #
 # To pin a specific version, replace `latest` with a tag (e.g. `0.2.0`).
 #
-# AWS credentials are NOT required to start the app. Configure roles via the admin UI
-# (config.json), use a mounted ~/.aws profile, or attach an IAM role to your host.
+# AWS credentials are NOT required to start the app. Configure roles in the admin UI,
+# use a mounted ~/.aws profile, or attach an IAM role to your host.
 #
 # To use the local source instead of a published image, see docker-compose.yml in the repo.
 # Coming from cloudlena/s3manager? Keep its environment block: https://kruchenburger.github.io/another-s3-manager/migrating-from-s3manager/
@@ -22,7 +22,8 @@ services:
       # Initial admin password (seeded on first use if no users exist).
       ADMIN_PASSWORD: change_me_pls
 
-      # Where the SQLite database, config.json, and any legacy users.json/bans.json live.
+      # Where the SQLite database (with your settings) and the generated keys live. Back up
+      # config.key together with the database: stored credentials can't be read without it.
       DATA_DIR: /app/data
 
       # External PostgreSQL or MySQL. Uncomment all three database_url blocks.
@@ -30,9 +31,13 @@ services:
       # https://kruchenburger.github.io/another-s3-manager/database/
       # DATABASE_URL_FILE: /run/secrets/database_url
 
-      # Path to the role/bucket configuration. The app creates this file automatically
-      # if missing — you can also edit roles via the admin UI.
+      # Settings file of a 1.x installation: imported into the database at the first start.
+      # Mounted read-only, it stays in charge instead.
+      # https://kruchenburger.github.io/another-s3-manager/configuration/
       S3_FILE_MANAGER_CONFIG: /app/data/config.json
+
+      # Storage on private addresses, such as a MinIO container, is refused until listed:
+      # ASM_ALLOWED_STORAGE_ORIGINS: "http://minio:9000"
 
       # Optional tuning:
       # JWT_ACCESS_TOKEN_EXPIRE_MINUTES: 180
@@ -49,7 +54,7 @@ services:
     # secrets:
     #   - database_url
     volumes:
-      # Persist SQLite + config across container restarts.
+      # Persist the database and the generated keys. Needed with PostgreSQL or MySQL too.
       # Named volume (recommended): Docker initializes it with image-layer ownership,
       # so the non-root user 'app' (uid 1001) can write without manual chown.
       - app-data:/app/data
@@ -59,7 +64,7 @@ services:
       # WARNING: on Linux you must `mkdir -p data && sudo chown 1001:1001 data` first,
       # otherwise the non-root container user can't write to it. Named volume avoids this.
 
-      # Optional: mount your AWS profile so SSO/profile-typed roles in config.json work.
+      # Optional: mount your AWS profile so SSO/profile-typed roles work.
       # On Linux/macOS:
       # - ${HOME}/.aws:/home/app/.aws:ro
       # On Windows (Docker Desktop): substitute ${USERPROFILE}/.aws
