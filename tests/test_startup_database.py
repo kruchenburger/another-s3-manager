@@ -3,6 +3,7 @@
 import logging
 
 import pytest
+from sqlalchemy import inspect
 
 from another_s3_manager import constants, database, users
 
@@ -135,3 +136,45 @@ def test_stored_name_limits(startup, monkeypatch, kind, caplog):
     assert [r.message for r in caplog.records if r.levelno == logging.CRITICAL] == [
         f"{what} '{name[:40]}…' is {len(name)} characters; on PostgreSQL and MySQL the limit is 255."
     ]
+
+
+@pytest.mark.sqlite_only
+@pytest.mark.parametrize("schema_state", ["new", "current"])
+@pytest.mark.parametrize("cause", ["content", "null", "database"])
+async def test_failed_legacy_import_stops_startup(startup, caplog, monkeypatch, cause, schema_state):
+    """Serving would offer a seeded default admin instead of the accounts still in users.json.
+
+    Unreadable accounts stop a new database before its schema is created, because the schema
+    records where the installation came from. A current schema leaves the refusal to the import.
+    """
+    from another_s3_manager import migration
+
+    content = '{"users": [{"username": "old", "password_hash": 5}]}'
+    if cause == "null":
+        content = "null"
+    elif cause == "database":
+
+        def fail(*args):
+            raise RuntimeError("INSERT ... MARK_HASH")
+
+        monkeypatch.setattr(migration, "adopt_legacy_accounts", fail)
+        content = '{"users": [{"username": "old", "password_hash": "MARK_HASH"}]}'
+    if schema_state == "current":
+        startup._run_alembic_upgrade()
+    path = constants.get_users_file()
+    path.write_text(content)
+    monkeypatch.setattr(startup.logger, "handlers", [caplog.handler])
+    monkeypatch.setattr(startup.logger, "propagate", False)
+    monkeypatch.setattr(startup.logger, "disabled", False)
+    monkeypatch.setattr(startup, "_startup_done", False)
+    with pytest.raises(SystemExit) as error:
+        async with startup.lifespan(startup.app):
+            pytest.fail("the server started serving")
+    assert error.value.code == 1
+    (critical,) = [r.getMessage() for r in caplog.records if r.levelno == logging.CRITICAL]
+    assert "users.json" in critical and "MARK_HASH" not in caplog.text
+    assert path.read_text() == content
+    if schema_state == "new" and cause != "database":
+        assert inspect(database.get_engine()).get_table_names() == []
+    else:
+        assert users.count_users() == 0

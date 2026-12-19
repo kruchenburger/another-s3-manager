@@ -112,7 +112,7 @@ def main(argv: list[str] | None = None) -> int:
             if not args.yes:
                 if not sys.stdin.isatty():
                     downgrade.error("confirmation requires a TTY or --yes")
-                status = schema.database_status()
+                status = schema.database_status(allow_unfinished=True)
                 if status.revision not in (None, args.target) and not _confirm_downgrade(status, args.target):
                     print("Downgrade cancelled.", file=sys.stderr)
                     return 1

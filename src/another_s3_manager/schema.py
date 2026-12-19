@@ -4,21 +4,29 @@ import logging
 import os
 import re
 import time
-from dataclasses import dataclass
+from collections.abc import Collection, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import quote, quote_plus
 
 from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
-from sqlalchemy import URL, Connection, UniqueConstraint, inspect, text
+from sqlalchemy import URL, CheckConstraint, Connection, UniqueConstraint, inspect, text
 
-from another_s3_manager import constants, database
-from another_s3_manager.models import Base
+from another_s3_manager import constants, control_record, database
+from another_s3_manager.models import AppConfig, Base
 
 logger = logging.getLogger(__name__)
 _MIGRATION_KEY = 0x41534D5F534348
 _TABLES = frozenset(Base.metadata.tables)
+_APP_CONFIG = AppConfig.__table__
+# The revision that adds app_config.
+_APP_CONFIG_REVISION = "c200a001"
+# The revision that adds oauth_grants.
+_GRANTS_REVISION = "c180a001"
 _COUNT_ORDER = (
     "users",
     "user_roles",
@@ -30,6 +38,18 @@ _COUNT_ORDER = (
 )
 _NEEDS_MIGRATION = (
     "The database schema is not up to date and ASM_DB_MIGRATE_ON_START is false. Stop ASM and run: asm db migrate"
+)
+_NO_CONTROL = "The table app_config has no control record. Restore a complete ASM backup."
+_STORED_CONFIGURATION = (
+    "The database holds configuration that this ASM version would ignore. Run the ASM version that wrote it, "
+    "or restore a backup from before it."
+)
+_UNFINISHED_UPGRADE = (
+    "A schema upgrade was started and did not finish. Finish it with asm db migrate, then run the downgrade again."
+)
+_FOREIGN_APP_CONFIG = (
+    "The database has a table app_config that this ASM version cannot use. If another application created it, "
+    "give ASM a database of its own. Otherwise restore a complete ASM backup."
 )
 
 
@@ -53,6 +73,13 @@ class DatabaseStartupError(RuntimeError):
     def __init__(self, message: str, *, cli_message: str | None = None):
         super().__init__(message)
         self.cli_message = cli_message or message
+
+
+def _unfinished_downgrade(target: str) -> str:
+    return (
+        f"A schema downgrade to {target} was started and did not finish. Keep every ASM version stopped "
+        f"and finish it with: asm db downgrade --to {target} --yes"
+    )
 
 
 def _migrate_on_start() -> bool:
@@ -120,9 +147,16 @@ def schema_state(connection: Connection) -> str | None:
 def _classify(backend: str, names: set[str], query) -> str | None:
     found = sorted(_TABLES & names)
 
-    def any_data() -> bool:
+    def has_data(table: str) -> bool:
         # Only model table names enter SQL. A foreign table may lack every modeled column.
-        return any(query(f"SELECT 1 FROM {table} LIMIT 1") for table in found)
+        if table == _APP_CONFIG.name:
+            # An interrupted first start can leave the schema's own bookkeeping row behind.
+            rows = query(f"SELECT * FROM {table} LIMIT 2")
+            return bool(rows) and not (len(rows) == 1 and _is_bootstrap_row(rows[0]))
+        return bool(query(f"SELECT 1 FROM {table} LIMIT 1"))
+
+    def any_data() -> bool:
+        return any(has_data(table) for table in found)
 
     if "alembic_version" not in names:
         if not found:
@@ -164,7 +198,10 @@ def _classify(backend: str, names: set[str], query) -> str | None:
             # SQLite history before SERVER_BASELINE: Alembic's upgrade is the check.
             return revision
     missing = expected - names
-    if missing:
+    if missing and _dropped_by_downgrade(revision, missing, names, query):
+        # Recoverable, but only by the downgrade: every other command refuses the mark.
+        expected -= missing
+    elif missing:
         raise DatabaseStartupError(
             f"The database is marked as revision {revision} but the table {min(missing)} is missing. "
             "Restore a complete ASM backup."
@@ -176,7 +213,71 @@ def _classify(backend: str, names: set[str], query) -> str | None:
 
 # Tables each revision from SERVER_BASELINE on adds; a damaged older database is refused
 # with the backup advice before any upgrade touches it.
-_TABLES_ADDED_BY = {"c180a001": frozenset({"oauth_grants"})}
+_TABLES_ADDED_BY = {
+    _GRANTS_REVISION: frozenset({"oauth_grants"}),
+    _APP_CONFIG_REVISION: frozenset({_APP_CONFIG.name}),
+}
+
+
+def _dropped_by_downgrade(revision: str, missing: Collection[str], names: set[str], query) -> bool:
+    """Whether a marked downgrade dropped `missing` itself and stopped before its revision moved (MySQL).
+
+    Only the exact mark proves it: any other missing table is damage.
+    """
+    if revision != _GRANTS_REVISION or missing != _TABLES_ADDED_BY[revision] or _APP_CONFIG.name not in names:
+        return False
+    try:
+        control = app_config_state(query).control
+    except DatabaseStartupError:
+        return False
+    return control is not None and control.downgrade_target == database.SERVER_BASELINE
+
+
+def _is_bootstrap_row(row) -> bool:
+    """Whether a raw row is the control record of a schema nobody has used yet."""
+    values = dict(zip(_APP_CONFIG.columns.keys(), row))
+    try:
+        return values.get("id") == 0 and control_record.parse(values.get("control")).mode == "uninitialized"
+    except control_record.ControlInvalid:
+        return False
+
+
+def app_config_state(query) -> control_record.AppConfigState:
+    """Read app_config at any revision that has it, or refuse a table ASM did not write."""
+    try:
+        return control_record.read_state(query)
+    except Exception:
+        # A foreign table fails as a missing column, a damaged row as ControlInvalid.
+        raise DatabaseStartupError(_FOREIGN_APP_CONFIG) from None
+
+
+def require_dormant(state: control_record.AppConfigState, action: str) -> None:
+    """Refuse an operation that only handles a database without stored configuration."""
+    if state.control is None:
+        raise DatabaseStartupError(_NO_CONTROL)
+    if not state.dormant:
+        raise DatabaseStartupError(f"The database holds configuration, which this ASM version cannot {action}.")
+
+
+def _check_app_config(query, revision: str, *, serving: bool = False) -> control_record.AppConfigState:
+    """Refuse to serve or migrate a database whose app_config is unfinished, damaged or foreign.
+
+    Below its own revision the table is the leftover of an interrupted step: an upgrade
+    (no control record yet, or a recorded one to keep) or a downgrade (marked). A server
+    still takes its settings from config.json, so it must not start beside stored ones;
+    inspecting the database and replacing its data stay possible.
+    """
+    state = app_config_state(query)
+    if state.downgrading:
+        raise DatabaseStartupError(_unfinished_downgrade(state.control.downgrade_target))
+    if revision == database.SCHEMA_HEAD:
+        if state.control is None:
+            raise DatabaseStartupError(_NO_CONTROL)
+        if serving and not state.dormant:
+            raise DatabaseStartupError(_STORED_CONFIGURATION)
+    elif state.control is not None and not state.dormant:
+        raise DatabaseStartupError(_FOREIGN_APP_CONFIG)
+    return state
 
 
 def _tables_at(revision: str) -> frozenset[str] | None:
@@ -224,7 +325,15 @@ _TABLE_QUERIES = {
 }
 
 
-def _read_status(cursor, backend: str, target: str, *, count: bool = True) -> DatabaseStatus:
+def _read_status(
+    cursor,
+    backend: str,
+    target: str,
+    *,
+    count: bool = True,
+    allow_unfinished: bool = False,
+    serving: bool = False,
+) -> DatabaseStatus:
     def query(sql):
         cursor.execute(sql)
         return cursor.fetchall()
@@ -233,27 +342,32 @@ def _read_status(cursor, backend: str, target: str, *, count: bool = True) -> Da
         return DatabaseStatus(target, None)
     names = {row[0] for row in query(_TABLE_QUERIES[backend])}
     revision = _classify(backend, names, query)
+    if revision is not None and _APP_CONFIG.name in names and not allow_unfinished:
+        _check_app_config(query, revision, serving=serving)
     counts = ()
     if count and revision == database.SCHEMA_HEAD:
         counts = tuple((table, query(f"SELECT COUNT(*) FROM {table}")[0][0]) for table in _COUNT_ORDER)
     return DatabaseStatus(target, revision, counts)
 
 
-def _sqlite_status(path: str, *, count: bool) -> DatabaseStatus:
+def _sqlite_status(path: str, **options: bool) -> DatabaseStatus:
     with database.sqlite_reader(Path(path)) as cursor:
-        return _read_status(cursor, "sqlite", f"sqlite at {path}", count=count)
+        return _read_status(cursor, "sqlite", f"sqlite at {path}", **options)
 
 
-def database_status(*, url: URL | None = None) -> DatabaseStatus:
-    """Inspect one resolved destination without starting the application or migrating."""
+def database_status(*, url: URL | None = None, allow_unfinished: bool = False) -> DatabaseStatus:
+    """Inspect one resolved destination without starting the application or migrating.
+
+    An unfinished schema step is refused unless the caller is the command that finishes it.
+    """
     try:
         url = url or database.resolve_database_url(read_only=True)
         backend = url.get_backend_name()
         if backend == "sqlite":
-            return _sqlite_status(url.database, count=True)
+            return _sqlite_status(url.database, allow_unfinished=allow_unfinished)
         target = database.database_target(url).split("://", 1)[1]
         with database.server_reader(url) as (cursor, version):
-            return _read_status(cursor, backend, f"{backend} {version} at {target}")
+            return _read_status(cursor, backend, f"{backend} {version} at {target}", allow_unfinished=allow_unfinished)
     except DatabaseStartupError:
         raise
     except database.DatabaseError as error:
@@ -307,14 +421,35 @@ def _postgres_unique(inspector, table: str) -> set:
     return unique
 
 
-def _verify_schema(connection: Connection) -> None:
+def _verify_app_config(connection: Connection, inspector) -> None:
+    """Column types and constraint names. The table may predate this process, so shape is all we know of it."""
+
+    def types(columns) -> dict[str, str]:
+        # The first word keeps the length and precision and drops a reflected charset or collation.
+        return {name: kind.compile(dialect=connection.dialect).split()[0] for name, kind in columns}
+
+    name = _APP_CONFIG.name
+    if types((c["name"], c["type"]) for c in inspector.get_columns(name)) != types(
+        (c.name, c.type) for c in _APP_CONFIG.columns
+    ):
+        _incomplete(f"{name} column types")
+    expected = {c.name for c in _APP_CONFIG.constraints if isinstance(c, CheckConstraint)}
+    if {c["name"] for c in inspector.get_check_constraints(name)} != expected:
+        _incomplete(f"{name} checks")
+
+
+def _verify_schema(connection: Connection, tables: Collection[str] = _TABLES) -> None:
     inspector = inspect(connection)
-    missing = _TABLES - set(inspector.get_table_names())
+    missing = set(tables) - set(inspector.get_table_names())
     if missing:
         _incomplete(min(missing))
     if connection.dialect.name == "mysql":
-        _require_innodb(lambda sql: connection.exec_driver_sql(sql).all(), _TABLES)
+        _require_innodb(lambda sql: connection.exec_driver_sql(sql).all(), set(tables))
+    if _APP_CONFIG.name in tables:
+        _verify_app_config(connection, inspector)
     for table in Base.metadata.sorted_tables:
+        if table.name not in tables:
+            continue
         name = table.name
         actual = {c["name"]: (c["nullable"], getattr(c["type"], "length", None)) for c in inspector.get_columns(name)}
         expected = {c.name: (c.nullable, getattr(c.type, "length", None)) for c in table.columns}
@@ -350,15 +485,76 @@ def _verify_schema(connection: Connection) -> None:
             _incomplete(f"{name} unique keys")
 
 
-def _ensure_server(connection: Connection, cfg: Config, lock_timeout: int, migrate: bool) -> str | None:
+def _query(connection: Connection):
+    return lambda sql: connection.exec_driver_sql(sql).all()
+
+
+def _has_app_config(connection: Connection) -> bool:
+    return inspect(connection).has_table(_APP_CONFIG.name)
+
+
+def _leftover_state(connection: Connection) -> control_record.AppConfigState:
+    """The app_config an interrupted step left below its own revision: exactly our table, or a refusal."""
+    try:
+        _verify_schema(connection, {_APP_CONFIG.name})
+    except DatabaseStartupError:
+        raise DatabaseStartupError(_FOREIGN_APP_CONFIG) from None
+    return app_config_state(_query(connection))
+
+
+def _recorded_state(
+    connection: Connection, revision: str | None, *, serving: bool
+) -> control_record.AppConfigState | None:
+    """Check app_config before serving or migrating; None when the database has none yet."""
+    if revision is None or not _has_app_config(connection):
+        return None
+    if revision != database.SCHEMA_HEAD:
+        _leftover_state(connection)
+    return _check_app_config(_query(connection), revision, serving=serving)
+
+
+def _upgrade_origin(connection: Connection) -> str:
+    """Classify the installation before 2.0 touches it (control_record.ORIGINS).
+
+    Reads rows and files directly: an account loader would seed the default admin and turn
+    a fresh database into an old one.
+    """
+    if inspect(connection).has_table("users") and connection.exec_driver_sql("SELECT 1 FROM users LIMIT 1").first():
+        return control_record.LEGACY_DATABASE
+    if connection.dialect.name != "sqlite":
+        return control_record.FRESH
+    # Deferred: accounts are not needed to inspect or check a schema.
+    from another_s3_manager import migration
+
+    try:
+        accounts = migration.read_legacy_accounts()
+    except (OSError, ValueError) as error:
+        # Recording "fresh" now would be permanent, and fixing the file could not correct it.
+        raise DatabaseStartupError(
+            f"The accounts in users.json and bans.json cannot be imported: {error}. "
+            "Fix or delete the file, then try again."
+        ) from None
+    return control_record.LEGACY_SQLITE_FILES if accounts.users else control_record.FRESH
+
+
+def _pass_origin(connection: Connection, cfg: Config, state: control_record.AppConfigState | None) -> None:
+    """Hand the revision the recorded origin, or classify when nothing is recorded yet."""
+    recorded = state.control if state is not None else None
+    cfg.attributes["app_config_origin"] = recorded.origin if recorded else _upgrade_origin(connection)
+
+
+def _ensure_server(connection: Connection, cfg: Config, lock_timeout: int, migrate: bool, serving: bool) -> str | None:
     _migration_lock(connection, lock_timeout)
     with connection.begin():
         previous = schema_state(connection)
+        state = _recorded_state(connection, previous, serving=serving)
         if previous is None:
             if not migrate:
                 raise DatabaseStartupError(_NEEDS_MIGRATION)
             Base.metadata.create_all(connection, checkfirst=False)
             _verify_schema(connection)
+            # Before the stamp, like the revision does for an upgrade.
+            insert_control(connection, control_record.FRESH)
             cfg.attributes["verified_server_schema"] = True
             command.stamp(cfg, database.SCHEMA_HEAD)
             if schema_state(connection) != database.SCHEMA_HEAD:
@@ -369,6 +565,7 @@ def _ensure_server(connection: Connection, cfg: Config, lock_timeout: int, migra
             # Under the migration lock and in this connection's transaction. On MySQL
             # each DDL statement commits on its own; the lock still excludes other ASM.
             cfg.attributes["server_upgrade"] = True
+            _pass_origin(connection, cfg, state)
             command.upgrade(cfg, "head")
             _verify_schema(connection)
             if schema_state(connection) != database.SCHEMA_HEAD:
@@ -381,6 +578,13 @@ def _ensure_server(connection: Connection, cfg: Config, lock_timeout: int, migra
     target = database.database_target(connection.engine.url).split("://", 1)[1]
     logger.info("database: %s %s at %s", connection.dialect.name, version, target)
     return previous
+
+
+def insert_control(connection: Connection, origin: str) -> None:
+    """Write the control row of a database created from the models."""
+    connection.execute(
+        _APP_CONFIG.insert().values(id=0, generation=0, control=control_record.new(origin).dump(), updated_by="schema")
+    )
 
 
 def _schema_diagnostic(connection: Connection, error: Exception) -> str:
@@ -421,14 +625,18 @@ def _alembic_config() -> Config:
 
 
 def ensure_schema(*, lock_timeout: int = 60, explicit: bool = False, url: URL | None = None) -> str | None:
-    """Check or migrate the schema and return its previous revision (None for a new database)."""
+    """Check or migrate the schema and return its previous revision (None for a new database).
+
+    A start (not `explicit`) also refuses a database whose stored configuration this version would ignore.
+    """
     migrate = explicit or _migrate_on_start()
+    serving = not explicit
     # Copy pins its destination and must never display a driver exception's text.
     pinned_target = url is not None
     try:
         url = url or database.startup_url(read_only=not migrate)
         if not migrate and url.get_backend_name() == "sqlite":
-            status = _sqlite_status(url.database, count=False)
+            status = _sqlite_status(url.database, count=False, serving=serving)
             if status.revision != database.SCHEMA_HEAD:
                 raise DatabaseStartupError(_NEEDS_MIGRATION)
             logger.info("database: %s", status.target)
@@ -446,12 +654,16 @@ def ensure_schema(*, lock_timeout: int = 60, explicit: bool = False, url: URL | 
         try:
             if connection.dialect.name == "sqlite":
                 previous = schema_state(connection)
-                # End reflection's autobegin before Alembic changes foreign_keys.
-                connection.rollback()
-                command.upgrade(cfg, "head")
+                state = _recorded_state(connection, previous, serving=serving)
+                # env.py takes the writer lock: never enter it when there is nothing to migrate.
+                if previous != database.SCHEMA_HEAD:
+                    _pass_origin(connection, cfg, state)
+                    # End reflection's autobegin before Alembic changes foreign_keys.
+                    connection.rollback()
+                    command.upgrade(cfg, "head")
                 logger.info("database: sqlite at %s", connection.engine.url.database)
                 return previous
-            previous = _ensure_server(connection, cfg, lock_timeout, migrate)
+            previous = _ensure_server(connection, cfg, lock_timeout, migrate, serving)
             if previous is None and not explicit:
                 path = constants.peek_db_path()
                 if path.is_file():
@@ -479,6 +691,7 @@ def downgrade_schema(target: str, *, lock_timeout: int = 60) -> Downgrade | None
     Returns None when the database is already at the target. Refuses a fresh
     database and a database older than the target. The lock excludes a concurrent
     startup migration, not a running server: ASM must be stopped (docs/database.md).
+    Every step commits on its own and running the command again resumes it.
     """
     if target not in downgrade_targets():
         raise DatabaseStartupError(f"Cannot downgrade to {target}: choose one of {', '.join(downgrade_targets())}.")
@@ -503,8 +716,7 @@ def downgrade_schema(target: str, *, lock_timeout: int = 60) -> Downgrade | None
             else:
                 _migration_lock(connection, lock_timeout)
                 cfg.attributes["server_upgrade"] = True
-                with connection.begin():
-                    result = _downgrade(connection, cfg, target)
+                result = _downgrade(connection, cfg, target)
         except DatabaseStartupError:
             raise
         except Exception as error:
@@ -514,20 +726,98 @@ def downgrade_schema(target: str, *, lock_timeout: int = 60) -> Downgrade | None
         return result
 
 
-def _downgrade(connection: Connection, cfg: Config, target: str) -> Downgrade | None:
-    previous = schema_state(connection)
-    if previous is None:
-        raise DatabaseStartupError(_NOTHING_TO_DOWNGRADE)
-    if previous == target:
-        return None
-    if target not in {script.revision for script in _scripts().iterate_revisions(previous, "base")}:
-        raise DatabaseStartupError(f"The database schema is at {previous}, which is older than {target}.")
-    before = set(inspect(connection).get_table_names())
+@contextmanager
+def _transaction(connection: Connection) -> Iterator[None]:
+    """One durable step of the downgrade, with bounded waits."""
+    # End reflection's autobegin first.
+    connection.rollback()
+    with connection.begin():
+        if connection.dialect.name == "postgresql":
+            # MySQL sessions already carry lock_wait_timeout = 60 from the migration lock.
+            connection.exec_driver_sql("SET LOCAL lock_timeout = '60s'")
+            connection.exec_driver_sql("SET LOCAL statement_timeout = '60s'")
+        yield
+
+
+def _move_revision(connection: Connection, cfg: Config, action, target: str) -> None:
+    """Run one Alembic command (downgrade or stamp) as its own durable step."""
     if connection.dialect.name == "sqlite":
-        # End reflection's autobegin before Alembic changes foreign_keys.
+        # env.py changes foreign_keys outside a transaction, then owns one for the whole run.
         connection.rollback()
-    command.downgrade(cfg, target)
-    after = set(inspect(connection).get_table_names())
+        action(cfg, target)
+    else:
+        with _transaction(connection):
+            action(cfg, target)
+
+
+def _downgrade(connection: Connection, cfg: Config, target: str) -> Downgrade | None:
+    revision = schema_state(connection)
+    if revision is None:
+        raise DatabaseStartupError(_NOTHING_TO_DOWNGRADE)
+    if _has_app_config(connection):
+        # An unfinished downgrade started at the revision that added app_config, whatever the stamp says now.
+        previous = _APP_CONFIG_REVISION
+        _leave_app_config(connection, cfg, revision, target)
+    elif revision == target:
+        return None
+    elif target not in {script.revision for script in _scripts().iterate_revisions(revision, "base")}:
+        raise DatabaseStartupError(f"The database schema is at {revision}, which is older than {target}.")
+    else:
+        previous = revision
+        _move_revision(connection, cfg, command.downgrade, target)
     if schema_state(connection) != target:
         _incomplete("alembic_version")
-    return Downgrade(previous, target, tuple(sorted(before - after)))
+    return Downgrade(previous, target, tuple(sorted(_tables_at(previous) - _tables_at(target))))
+
+
+def _mark_downgrade(connection: Connection, control: control_record.ControlRecord, target: str) -> None:
+    """Record the target before anything changes. An unfinished downgrade may go further down, never back up."""
+    recorded = control.downgrade_target
+    if recorded == target:
+        return
+    order = control_record.DOWNGRADE_TARGETS
+    if recorded is not None and order.index(target) < order.index(recorded):
+        raise DatabaseStartupError(_unfinished_downgrade(recorded))
+    marked = replace(control, downgrade_target=target)
+    with _transaction(connection):
+        connection.execute(
+            _APP_CONFIG.update()
+            .where(_APP_CONFIG.c.id == 0)
+            .values(control=marked.dump(), updated_at=datetime.now(UTC), updated_by="schema")
+        )
+
+
+def _leave_app_config(connection: Connection, cfg: Config, revision: str, target: str) -> None:
+    """Go from c200a001 to `target`: mark, move revision by revision, check the result, drop app_config last.
+
+    MySQL commits every DDL statement on its own, so the table outlives every other change and
+    its mark tells an interrupted downgrade from anything else. No server starts on a marked
+    table (`_check_app_config`), and running the same command again resumes at any point.
+    """
+    at_head = revision == _APP_CONFIG_REVISION
+    state = app_config_state(_query(connection)) if at_head else _leftover_state(connection)
+    if not at_head and not state.downgrading:
+        raise DatabaseStartupError(_UNFINISHED_UPGRADE)
+    require_dormant(state, "downgrade")
+    _mark_downgrade(connection, state.control, target)
+    if at_head:
+        cfg.attributes["app_config_downgrade"] = True
+        _move_revision(connection, cfg, command.downgrade, _GRANTS_REVISION)
+        revision = _GRANTS_REVISION
+    if revision == _GRANTS_REVISION and target != _GRANTS_REVISION:
+        # schema_state() admits c180a001 without its table only while the mark says who dropped it:
+        # then nothing but the revision is left to move.
+        dropped = not _TABLES_ADDED_BY[_GRANTS_REVISION] <= set(inspect(connection).get_table_names())
+        _move_revision(connection, cfg, command.stamp if dropped else command.downgrade, target)
+    # Table presence on every engine; the full catalog where the models describe it exactly.
+    try:
+        if schema_state(connection) != target:
+            _incomplete("alembic_version")
+        if connection.dialect.name != "sqlite":
+            _verify_schema(connection, _tables_at(target))
+    except DatabaseStartupError:
+        raise DatabaseStartupError(
+            f"The schema does not match revision {target}; app_config was kept. Restore a complete ASM backup."
+        ) from None
+    with _transaction(connection):
+        _APP_CONFIG.drop(connection)

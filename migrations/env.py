@@ -65,25 +65,22 @@ def _run_migrations(connection: Connection) -> None:
     # enforcement is unaffected by this: it's set independently by the connect-listener
     # in database.py, which every real request/session still goes through.
     connection.exec_driver_sql("PRAGMA foreign_keys = OFF")
+    # One transaction for the whole run, so an interrupted run changes nothing. The sqlite3
+    # driver opens one only before the first INSERT/UPDATE/DELETE: without this BEGIN every
+    # CREATE TABLE before that commits on its own and the next run meets a leftover table.
+    # IMMEDIATE makes a second migrating process wait here instead of failing halfway.
+    # Alembic sees the open transaction and never commits between revisions.
+    connection.exec_driver_sql("BEGIN IMMEDIATE")
     context.configure(connection=connection, target_metadata=target_metadata, render_as_batch=True)
     with context.begin_transaction():
         context.run_migrations()
     # Safety net: FK enforcement was off for the whole run, so verify no migration
     # introduced a real dangling reference (e.g. a bad manual op.execute).
-    # NOTE: this DETECTS, it does not prevent — SQLite here is in
-    # non-transactional DDL mode (see the explicit commit below), so a
-    # migration's schema changes have already auto-committed by the time this
-    # runs. Raising turns silent corruption into a loud deploy-time failure
-    # (and withholds the alembic_version stamp, so the run isn't marked done),
-    # but it does not roll the damage back. Returns one row per violation.
+    # Raising here rolls the whole run back. Returns one row per violation.
     violations = connection.exec_driver_sql("PRAGMA foreign_key_check").fetchall()
     if violations:
         raise RuntimeError(f"Migration left dangling foreign key references: {violations}")
-    # SQLAlchemy 2.0 + SQLite (non-transactional DDL): commit explicitly so the
-    # alembic_version row written by run_migrations() is persisted to disk.
-    # Without this, the schema is created (DDL auto-commits) but the version
-    # stamp is lost on connection close, causing subsequent runs to re-apply
-    # the same migration and fail with "table already exists".
+    # Nobody else commits: without this the run is lost when the connection closes.
     connection.commit()
 
 
