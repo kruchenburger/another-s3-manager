@@ -25,7 +25,7 @@ export const SSO_LINK_ERROR_MESSAGES: Record<string, string> = {
   LINK_STATE_CHANGED:
     "This account changed since the dialog was opened. The details were reloaded; check them and try again.",
   EMAIL_LINKING_OFF:
-    "Turn on auth.oidc.email_linking in config.json first (see docs).",
+    "The operator has to turn on auth.oidc.email_linking first (see docs).",
   SSO_NOT_CONFIGURED: "SSO is not configured on this instance.",
   ADMIN_NEEDS_MERGE: "Administrators can only be linked by merging.",
   LINK_EMAIL_PENDING: "Another account already waits for an SSO sign-in with this email.",

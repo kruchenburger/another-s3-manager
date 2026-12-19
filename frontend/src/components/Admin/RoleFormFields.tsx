@@ -10,7 +10,6 @@ import {
   Select,
   Stack,
   Switch,
-  TagsInput,
   Text,
   TextInput,
   Tooltip,
@@ -70,17 +69,15 @@ interface Props {
   form: UseFormReturnType<AppRole>;
   disabled?: boolean;
   /**
-   * The role's SSE-C key is set in the environment: everything that decides where the key
-   * goes (credentials, endpoint, TLS, encryption) is read-only; description, buckets and
-   * the delete switch stay editable. The server enforces the same rule.
+   * Why everything that decides where the role's SSE-C key goes (credentials, endpoint, TLS,
+   * encryption) is read-only; description, buckets and the delete switch stay editable.
+   * The server enforces the same rule.
    */
-  connectionLocked?: boolean;
-  /** Why the operator's approval locks the connection; replaces the config.json text. */
   lockReason?: string;
   /** The configuration key is unusable: no new secret can be stored, for this reason. */
   secretsLocked?: string;
-  /** Set for a versioned configuration: shows the three bucket choices. */
-  bucketAccess?: { onConfirming: (open: boolean) => void };
+  /** The question before taking every bucket away is open. */
+  onConfirming?: (open: boolean) => void;
   invalidDeletePermission?: boolean;
   mode: "create" | "edit";
   /**
@@ -123,16 +120,15 @@ function RoleTypeSummary({ type }: { type: AppRole["type"] }) {
 export function RoleFormFields({
   form,
   disabled,
-  connectionLocked,
   lockReason,
   secretsLocked,
-  bucketAccess,
+  onConfirming,
   invalidDeletePermission,
   mode,
   step,
 }: Props) {
   const type = form.values.type;
-  const locked = disabled || connectionLocked;
+  const locked = disabled || lockReason !== undefined;
   const keyVariable = sseKeyEnvFor(form.values.name);
   const showType = step === "type" || step === "all";
   const showCredentials = step === "credentials" || step === "all";
@@ -182,16 +178,9 @@ export function RoleFormFields({
         <>
           {step === "credentials" && <RoleTypeSummary type={type} />}
 
-          {connectionLocked && lockReason && (
+          {lockReason && (
             <Alert color="gray" variant="light">
               {lockReason}
-            </Alert>
-          )}
-          {connectionLocked && !lockReason && (
-            <Alert color="gray" variant="light" title="Key from environment">
-              This role reads its SSE-C key from {keyVariable}, so its connection and encryption
-              settings are managed in config.json: edit the file and restart ASM. Description,
-              buckets and the delete switch can still change here.
             </Alert>
           )}
 
@@ -355,11 +344,7 @@ export function RoleFormFields({
           {form.values.sse_type === "SSE-C" && (
             <TextInput
               label="Key variable"
-              description={
-                form.values.sse_key_from_env
-                  ? "Set in the environment. Temporary links are off for this role."
-                  : `Set ${keyVariable} to exactly 32 bytes and restart ASM; until then this role can't read or write. Temporary links are off for this role.`
-              }
+              description={`The role works only while ${keyVariable} holds exactly 32 bytes; restart ASM after setting it. Temporary links are off for this role.`}
               readOnly
               value={keyVariable}
             />
@@ -373,24 +358,15 @@ export function RoleFormFields({
           />
           {invalidDeletePermission && (
             <Alert color="yellow" variant="light">
-              This role's allow_delete value in config.json is not true/false; deleting is blocked until you save a choice.
+              This role's stored allow_delete value is not true/false; deleting is blocked until you save a choice.
             </Alert>
           )}
-          {bucketAccess ? (
-            <BucketAccessField
-              form={form}
-              disabled={disabled}
-              confirmNone={mode === "edit"}
-              onConfirming={bucketAccess.onConfirming}
-            />
-          ) : (
-            <TagsInput
-              label="Allowed buckets"
-              description="Empty = All buckets the credentials can list. Required for R2 and other scoped tokens that cannot list all buckets. Leave empty only if your credentials have permission to list every bucket in the account."
-              disabled={disabled}
-              {...form.getInputProps("allowed_buckets")}
-            />
-          )}
+          <BucketAccessField
+            form={form}
+            disabled={disabled}
+            confirmNone={mode === "edit"}
+            onConfirming={onConfirming}
+          />
         </>
       )}
     </Stack>

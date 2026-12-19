@@ -16,7 +16,7 @@ const baseRole = {
   name: "Default",
   type: "default" as const,
   description: "",
-  allowed_buckets: [],
+  allowed_buckets: null,
 };
 const r2Role = {
   name: "R2",

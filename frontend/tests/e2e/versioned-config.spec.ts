@@ -6,28 +6,47 @@ import {
   type Page,
 } from "@playwright/test";
 import { expectNoSeriousAxeViolations } from "./fixtures/a11y-helpers";
-import { loginAsAdmin } from "./fixtures/auth-helpers";
+import { ADMIN_PASSWORD, loginAsAdmin } from "./fixtures/auth-helpers";
 import { serveStoredConfig } from "./fixtures/stored-config";
 
-/** The admin pages over a configuration with versions (`schema_version: 2`). */
+/** The admin pages over the stored configuration and its versions. */
 const RELOAD = "Reload and discard my edits";
 
-/**
- * Two administrators at work on one configuration. The tests below use only what the pages
- * show, so a server in database mode needs a change only here: two contexts, each signed in
- * with its own account, and no serveStoredConfig.
- */
+/** Two administrators with their own accounts at work on the real stored configuration. */
 async function openTwoAdmins(browser: Browser): Promise<{
   first: Page;
   second: Page;
   close: () => Promise<void>;
 }> {
-  const context = await browser.newContext();
-  const first = await context.newPage();
+  const contexts = [await browser.newContext(), await browser.newContext()];
+  const first = await contexts[0]!.newPage();
+  const second = await contexts[1]!.newPage();
   await loginAsAdmin(first);
-  await serveStoredConfig(context);
-  const second = await context.newPage();
-  return { first, second, close: () => context.close() };
+  const other = `admin-${Date.now()}`;
+  const me = await (await first.request.get("/api/me")).json();
+  const headers = { "X-CSRF-Token": me.csrf_token as string };
+  const created = await first.request.post("/api/admin/users", {
+    headers,
+    form: {
+      username: other,
+      password: ADMIN_PASSWORD,
+      is_admin: "true",
+      must_change_password: "false",
+    },
+  });
+  expect(created.status()).toBe(200);
+  await loginAsAdmin(second, other);
+  return {
+    first,
+    second,
+    close: async () => {
+      const removed = await first.request.delete(`/api/admin/users/${other}`, {
+        headers,
+      });
+      expect(removed.status()).toBe(200);
+      for (const context of contexts) await context.close();
+    },
+  };
 }
 
 async function openAdmin(page: Page, context: BrowserContext): Promise<void> {
@@ -61,6 +80,7 @@ test.describe("configuration with versions", () => {
   }) => {
     const { first, second, close } = await openTwoAdmins(browser);
     await openSettings(first);
+    const original = await maxLoad(first).inputValue();
     await openSettings(second);
 
     await saveSettled(second, "900");
@@ -86,6 +106,8 @@ test.describe("configuration with versions", () => {
     await saveSettled(first, "600");
     await openSettings(second);
     await expect(maxLoad(second)).toHaveValue("600");
+    // Other specs rely on the seeded value.
+    await saveSettled(second, original);
     await close();
   });
 

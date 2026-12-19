@@ -137,7 +137,7 @@ describe("RoleDrawer", () => {
     fireEvent.click(screen.getByRole("button", { name: /next/i }));
 
     await waitFor(() =>
-      expect(screen.getByText(/allowed buckets/i)).toBeInTheDocument(),
+      expect(screen.getByText("Bucket access")).toBeInTheDocument(),
     );
     fireEvent.click(screen.getByRole("button", { name: /next/i }));
 
@@ -170,7 +170,7 @@ describe("RoleDrawer", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: /next/i }));
     await waitFor(() =>
-      expect(screen.getByText(/allowed buckets/i)).toBeInTheDocument(),
+      expect(screen.getByText("Bucket access")).toBeInTheDocument(),
     );
     fireEvent.click(screen.getByRole("button", { name: /next/i }));
     await waitFor(() =>
@@ -374,7 +374,7 @@ describe("RoleDrawer", () => {
     fireEvent.click(screen.getByRole("button", { name: /next/i }));
     // Step 2 (no creds for default) → Next → Review
     await waitFor(() =>
-      expect(screen.getByText(/allowed buckets/i)).toBeInTheDocument(),
+      expect(screen.getByText("Bucket access")).toBeInTheDocument(),
     );
     fireEvent.click(screen.getByRole("button", { name: /next/i }));
 
@@ -389,7 +389,7 @@ describe("RoleDrawer", () => {
     expect(preview.value).not.toContain("secret_access_key");
   });
 
-  it('mode="create": default type Step 2 shows scope-only (Allowed buckets visible, no credential fields)', async () => {
+  it('mode="create": default type Step 2 shows scope-only (bucket access visible, no credential fields)', async () => {
     renderDrawer({ opened: true, mode: "create" });
 
     await waitFor(() =>
@@ -401,7 +401,7 @@ describe("RoleDrawer", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: /next/i }));
     await waitFor(() =>
-      expect(screen.getByText(/allowed buckets/i)).toBeInTheDocument(),
+      expect(screen.getByText("Bucket access")).toBeInTheDocument(),
     );
     // No credential fields and no Description on Step 2 for the default type
     expect(screen.queryByLabelText(/^access key id/i)).not.toBeInTheDocument();
@@ -741,7 +741,7 @@ it("saves an edited role without relaxing its delete permission", async () => {
 });
 
 
-const INVALID_DELETE_WARNING = "This role's allow_delete value in config.json is not true/false; deleting is blocked until you save a choice.";
+const INVALID_DELETE_WARNING = "This role's stored allow_delete value is not true/false; deleting is blocked until you save a choice.";
 
 it.each([null, "false"])("keeps invalid allow_delete=%s blocked when only description changes", async (value) => {
   const initialRole = { name: "invalid", type: "default", allow_delete: value } as unknown as AppRole;

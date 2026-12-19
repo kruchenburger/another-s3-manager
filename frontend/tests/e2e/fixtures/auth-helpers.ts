@@ -27,9 +27,12 @@ export const ADMIN_PASSWORD =
  * if the user menu button is present, the auth cookie was set and the React
  * router moved past the login route.
  */
-export async function loginAsAdmin(page: Page): Promise<void> {
+export async function loginAsAdmin(
+  page: Page,
+  username: string = ADMIN_USER,
+): Promise<void> {
   await page.goto("/login");
-  await page.getByLabel("Username").fill(ADMIN_USER);
+  await page.getByLabel("Username").fill(username);
   // exact: true — Mantine 9 PasswordInput renders a "Toggle password visibility"
   // button whose aria-label also contains "password", so a substring getByLabel
   // match resolves to 2 elements. Anchor to the input's exact "Password" label.

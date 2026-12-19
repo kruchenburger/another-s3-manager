@@ -1,14 +1,6 @@
 import type { AppConfig, AppRole, BucketAccess } from "@/types/api";
 
-/**
- * Helpers for a versioned configuration (`schema_version: 2`). While settings come
- * from a plain config.json the API sends none of these fields, and the admin pages
- * keep their 1.x meaning: an empty bucket list is every bucket.
- */
-export function isVersioned(config: AppConfig | undefined): boolean {
-  return config?.schema_version === 2;
-}
-
+/** Helpers for what GET /api/config says about the configuration and its roles. */
 export function isManaged(config: AppConfig | undefined): boolean {
   return config?.configuration?.mode === "managed";
 }
@@ -70,13 +62,12 @@ export function connectionLock(
   role: AppRole,
   config: AppConfig | undefined,
 ): string | null {
-  if (!isVersioned(config)) return null;
   if (role.sse_approved) return APPROVED_HINT;
   return role.sse_type === "SSE-C" && keyIsUnusable(config) ? KEY_HINT : null;
 }
 
 /**
- * What a role's bucket list means with schema_version 2. A damaged list counts as
+ * What a role's bucket list means. A damaged list counts as
  * "selected" with nothing selected: a save must never turn it into every bucket.
  */
 export function bucketAccess(role: AppRole): BucketAccess {

@@ -18,7 +18,6 @@ import { useMatch, useNavigate } from "react-router-dom";
 import {
   bucketAccess,
   isManaged,
-  isVersioned,
   MANAGED_HINT,
   roleProblem,
 } from "@/features/admin/configState";
@@ -210,7 +209,6 @@ export function RolesPage() {
   if (!config) return null;
 
   const readOnly = config.is_read_only === true;
-  const versioned = isVersioned(config);
 
   const onConfirmDelete = (): void => {
     if (!deleteTarget) return;
@@ -296,19 +294,6 @@ export function RolesPage() {
                           {r.sse_type}
                         </Badge>
                       )}
-                      {r.sse_key_from_env && (
-                        <Badge ml="xs" variant="light" color="gray">
-                          key from environment
-                        </Badge>
-                      )}
-                      {r.sse_type === "SSE-C" &&
-                        r.available !== false &&
-                        !r.sse_key_from_env &&
-                        !r.managed_by_env && (
-                          <Badge ml="xs" variant="light" color="yellow">
-                            key not set
-                          </Badge>
-                        )}
                       {r.managed_by_env && (
                         // Click-to-open like FieldLabelWithHelp: a Tooltip can't hold a link.
                         <Popover
@@ -365,12 +350,11 @@ export function RolesPage() {
                       })()}
                     </Table.Td>
                     <Table.Td>
-                      {versioned && bucketAccess(r) === "none" ? (
+                      {bucketAccess(r) === "none" ? (
                         <Text size="sm" c="dimmed">
                           No buckets
                         </Text>
-                      ) : (r.allowed_buckets?.length ?? 0) === 0 &&
-                        (!versioned || bucketAccess(r) === "all") ? (
+                      ) : bucketAccess(r) === "all" ? (
                         <Tooltip
                           multiline
                           w={280}

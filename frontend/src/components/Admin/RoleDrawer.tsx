@@ -20,7 +20,6 @@ import {
 import {
   bucketAccess,
   connectionLock,
-  isVersioned,
   KEY_HINT,
   keyIsUnusable,
   roleProblem,
@@ -60,8 +59,7 @@ const EMPTY_ROLE = {
   sse_customer_key_env: "",
   sse_kms_key_id_set: false,
   sse_kms_key_id_clear: false,
-  sse_key_from_env: false,
-  bucket_access: undefined,
+  bucket_access: "all",
 } as AppRole;
 
 /** A stored role that can't be used may hold a value of any type: the form takes none it can't show. */
@@ -134,13 +132,11 @@ export function RoleDrawer({
 }: RoleDrawerProps) {
   const [active, setActive] = useState(0);
   const [confirming, setConfirming] = useState(false);
-  const versioned = isVersioned(config);
   const lockReason =
     (mode === "edit" && initialRole && connectionLock(initialRole, config)) ||
     undefined;
   const secretsLocked = keyIsUnusable(config) ? KEY_HINT : undefined;
   const problem = mode === "edit" && initialRole ? roleProblem(initialRole, config) : null;
-  const bucketChoice = versioned ? { onConfirming: setConfirming } : undefined;
 
   const form = useForm<AppRole>({
     initialValues: { ...EMPTY_ROLE },
@@ -252,17 +248,13 @@ export function RoleDrawer({
         sse_type: cleanedInitial.sse_type ?? null,
         sse_kms_key_id: "",
         sse_kms_key_id_clear: false,
-        bucket_access: versioned ? bucketAccess(initialRole) : undefined,
+        bucket_access: bucketAccess(initialRole),
       };
       form.setInitialValues(populated);
       form.setValues(populated);
     } else if (mode === "create") {
-      const fresh: AppRole = {
-        ...EMPTY_ROLE,
-        bucket_access: versioned ? "all" : undefined,
-      };
-      form.setInitialValues(fresh);
-      form.setValues(fresh);
+      form.setInitialValues({ ...EMPTY_ROLE });
+      form.setValues({ ...EMPTY_ROLE });
       form.clearErrors();
       setActive(0);
     }
@@ -304,19 +296,11 @@ export function RoleDrawer({
   };
 
   const onEditFormSubmit = form.onSubmit((values) => {
-    // A role whose SSE-C key is in the environment goes back as received, plus the three
-    // editable fields; the parent's stripIrrelevantFields passes it through unchanged.
-    // The same goes for a connection the operator approved.
-    const connectionLocked = versioned
-      ? lockReason !== undefined
-      : initialRole?.sse_key_from_env === true;
+    // A connection the operator approved goes back as received, plus the three editable fields.
     const role =
-      initialRole && connectionLocked
+      initialRole && lockReason
         ? managedRoleEdit(initialRole, values)
-        : // With versions only the approval locks a connection, not where its key is kept.
-          stripIrrelevantFields(
-            versioned ? { ...values, sse_key_from_env: false } : values,
-          );
+        : stripIrrelevantFields(values);
     onSubmit(role, {
       mode: "edit",
       previousName: initialRole?.name,
@@ -396,7 +380,7 @@ export function RoleDrawer({
                     mode="create"
                     step="credentials"
                     secretsLocked={secretsLocked}
-                    bucketAccess={bucketChoice}
+                    onConfirming={setConfirming}
                   />
                 </Stack>
               </Stepper.Step>
@@ -472,14 +456,9 @@ export function RoleDrawer({
               form={form}
               disabled={readOnly}
               mode="edit"
-              connectionLocked={
-                versioned
-                  ? lockReason !== undefined
-                  : initialRole?.sse_key_from_env === true
-              }
               lockReason={lockReason}
               secretsLocked={secretsLocked}
-              bucketAccess={bucketChoice}
+              onConfirming={setConfirming}
               invalidDeletePermission={
                 initialRole !== undefined &&
                 Object.prototype.hasOwnProperty.call(initialRole, "allow_delete") &&

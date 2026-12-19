@@ -117,10 +117,18 @@ describe("SettingsPage", () => {
     vi.mocked(getConfig).mockResolvedValue({
       ...baseConfig,
       is_read_only: true,
+      configuration: {
+        mode: "managed",
+        endpoint_policy: "strict",
+        key_state: "not-needed",
+        warnings: [],
+      },
     });
     renderPage();
     await waitFor(() =>
-      expect(screen.getByText(/mounted read-only/i)).toBeInTheDocument(),
+      expect(
+        screen.getByText(/managed by the operator's file/i),
+      ).toBeInTheDocument(),
     );
     // The entire sticky Save bar is unmounted in read-only mode (no
     // editing → no need for Save/Discard at all), so the page should

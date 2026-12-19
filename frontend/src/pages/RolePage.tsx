@@ -9,13 +9,12 @@ import { useConfig } from "@/hooks/useConfig";
 import { QueryErrorState } from "@/components/QueryErrorState/QueryErrorState";
 import { ApiError, getErrorCode, getErrorMessage } from "@/utils/apiError";
 
-/** No buckets: an administrator may have chosen exactly that (schema_version 2 only). */
+/** No buckets: an administrator may have chosen exactly that. */
 function NoBuckets({ roleId }: { roleId: string }) {
   const { data: config, isLoading } = useConfig();
   if (isLoading) return null;
   const role = config?.roles.find((r) => r.name === roleId);
-  const denied =
-    config?.schema_version === 2 && role?.allowed_buckets?.length === 0;
+  const denied = role?.allowed_buckets?.length === 0;
   return (
     <EmptyState
       title="No buckets accessible"
