@@ -152,7 +152,7 @@ def test_upload_content_length_over_limit_gets_413_and_metric(app_client):
     from another_s3_manager.metrics import upload_rejected_total
 
     cfg = config_module.load_config(force_reload=True)
-    cfg["max_file_size"] = 10
+    cfg["max_file_size"] = 1024
     save_config(cfg)
     headers = _login_headers(app_client)
     before = upload_rejected_total.labels(reason="size_limit")._value.get()
@@ -160,7 +160,7 @@ def test_upload_content_length_over_limit_gets_413_and_metric(app_client):
     response = app_client.post(
         "/api/buckets/guard-bucket/upload",
         data={"role": "Default", "key": "big.bin"},
-        files={"file": ("big.bin", b"x" * 1024, "application/octet-stream")},
+        files={"file": ("big.bin", b"x" * 2048, "application/octet-stream")},
         headers=headers,
     )
 

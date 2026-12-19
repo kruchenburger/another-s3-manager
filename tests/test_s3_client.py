@@ -411,7 +411,7 @@ def test_get_s3_client_without_roles_uses_default(mocker):
         {
             "roles": [],
             "enable_lazy_loading": True,
-            "max_file_size": 100,
+            "max_file_size": 1024,
         }
     )
 
@@ -427,7 +427,7 @@ def test_get_s3_client_missing_named_role_raises(mocker):
         {
             "roles": [{"name": "OnlyDefault", "type": "default"}],
             "enable_lazy_loading": True,
-            "max_file_size": 100,
+            "max_file_size": 1024,
         }
     )
 

@@ -286,7 +286,7 @@ def test_mcp_post_with_oversized_body_gets_413_via_http(app_client):
     from another_s3_manager.metrics import upload_rejected_total
 
     cfg = config_module.load_config(force_reload=True)
-    cfg["max_file_size"] = 10
+    cfg["max_file_size"] = 1024
     save_config(cfg)
     before = upload_rejected_total.labels(reason="size_limit")._value.get()
 

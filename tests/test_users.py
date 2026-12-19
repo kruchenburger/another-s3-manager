@@ -324,7 +324,7 @@ def test_get_available_roles(db_session, monkeypatch):
             {"name": "ReadOnly"},
         ],
         "enable_lazy_loading": True,
-        "max_file_size": 100,
+        "max_file_size": 1024,
     }
 
     save_config(config_data)
