@@ -91,7 +91,11 @@ def test_a_configuration_that_keeps_changing_is_a_503_and_writes_nothing(app_cli
     store, headers = open_store(), web_admin(app_client)
     started = before_write(monkeypatch, unrelated(store), every=True)
     response = create_member(app_client, headers)
-    assert response.status_code == 503 and response.json()["detail"]["code"] == "CONFIG_UNAVAILABLE"
+    assert response.status_code == 503
+    assert response.json()["detail"] == {
+        "code": "CONFIG_UNAVAILABLE",
+        "message": "The configuration is being changed. Try again in a moment.",
+    }
     assert users.get_user_by_username("member") is None
     assert len(started) == 3
 
@@ -161,21 +165,75 @@ def test_a_publication_waits_for_a_grant_write_and_prunes_its_result(monkeypatch
     """In one process the grants lock orders both: the grant is written first, then pruned."""
     store = DatabaseStore(monkeypatch, {"roles": [DEFAULT, TEAM]})
     boss = users.create_user("boss", "hash", is_admin=True, must_change_password=False)
-    waiting = Event()
+    lock, refused_entry = users.role_grants_lock, Event()
+
+    class Watched:
+        """The same lock for the publisher; tells when it was held by somebody else."""
+
+        def __enter__(self):
+            if not lock.acquire(blocking=False):
+                refused_entry.set()
+                lock.acquire()
+
+        def __exit__(self, *_error):
+            lock.release()
+
+    monkeypatch.setattr(access, "role_grants_lock", Watched())
 
     def publish():
-        waiting.set()
         return store.authority.publish_web({"roles": [DEFAULT]}, actor=boss, expected_generation=1)
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         with users.role_grants_lock:
             snapshot = config.load_config(force_reload=True)
             publication = pool.submit(publish)
-            assert waiting.wait(10)
+            assert refused_entry.wait(10)
             users.create_user("member", "hash", allowed_roles=["Default", "Team"], config=snapshot)
             assert not publication.done()
         assert publication.result(30).generation == 2
     assert users.get_user_by_username("member")["allowed_roles"] == ["Default"]
+
+
+# --- Local sign-in ---
+
+
+@pytest.fixture
+def local_sign_in(open_store, monkeypatch):
+    """A store with SSO on, so local sign-in may be turned off, and the count of password checks."""
+    sso_environment(monkeypatch)
+    store = open_store(auth=sso())
+    users.create_user("member", access.hash_password(PASSWORD), must_change_password=False)
+    original, checks = passwords.verify_password, []
+    monkeypatch.setattr(passwords, "verify_password", lambda *args: checks.append(None) or original(*args))
+    return store, checks
+
+
+@pytest.mark.parametrize(
+    "policy,code,failed_attempts", [("off", "LOCAL_LOGIN_DISABLED", 0), ("admins", "invalid_password", 1)]
+)
+def test_local_sign_in_checks_the_policy_again(local_sign_in, monkeypatch, policy, code, failed_attempts):
+    from another_s3_manager.access import service
+
+    store, checks = local_sign_in
+    before_write(monkeypatch, lambda: store.change(auth={**sso(), "local_login": policy}))
+    refused(code, access.authenticate_local, "member", PASSWORD, config.load_config())
+    assert service._login_attempts.get("member", {}).get("failed_count", 0) == failed_attempts
+    assert len(checks) == 1
+
+
+def test_local_sign_in_survives_an_unrelated_publication(local_sign_in, monkeypatch):
+    store, checks = local_sign_in
+    started = before_write(monkeypatch, unrelated(store))
+    assert access.authenticate_local("member", PASSWORD, config.load_config()).username == "member"
+    assert (len(checks), len(started)) == (1, 2)
+
+
+def test_web_sign_in_under_a_moving_configuration_is_a_503(app_client, local_sign_in, monkeypatch):
+    store, checks = local_sign_in
+    before_write(monkeypatch, unrelated(store), every=True)
+    response = app_client.post("/api/login", data={"username": "member", "password": PASSWORD})
+    assert response.status_code == 503 and response.json()["detail"]["code"] == "CONFIG_UNAVAILABLE"
+    assert "set-cookie" not in response.headers and len(checks) == 1
 
 
 # --- Personal tokens ---
@@ -230,12 +288,16 @@ def sso(*, email_linking=True, mode="initial", roles=("Default",)):
     return {"oidc": {"email_linking": email_linking, "role_mapping": {"mode": mode, "rules": rules}}}
 
 
-@pytest.fixture
-def linking(open_store, monkeypatch):
+def sso_environment(monkeypatch):
     monkeypatch.setenv("OIDC_ISSUER", h.ISSUER)
     monkeypatch.setenv("PUBLIC_URL", "https://asm.example")
     monkeypatch.setenv("OIDC_CLIENT_ID", "asm")
     monkeypatch.setenv("COOKIE_SECURE", "true")
+
+
+@pytest.fixture
+def linking(open_store, monkeypatch):
+    sso_environment(monkeypatch)
     return open_store(auth=sso()), h.admin()
 
 

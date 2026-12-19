@@ -2,6 +2,7 @@
 
 import json
 import os
+import sys
 from contextlib import contextmanager
 from copy import deepcopy
 
@@ -88,13 +89,18 @@ def before_write(monkeypatch, action, *, every=False):
     """Run `action` after the decision and just before its writer transaction starts.
 
     That is the window a publication can win. No sleeps and no threads: the publication is
-    complete when the writer begins. Returns the list of transactions started since.
+    complete when the writer begins. Account lookups open a writer transaction too and don't
+    count: they come before the decision. Returns the list of transactions started since.
     """
     original = users.write_scope
     started = []
 
-    @contextmanager
     def scope():
+        caller = sys._getframe(1).f_code.co_name
+        return original() if caller in ("get_user_by_username", "get_user_by_id") else deciding()
+
+    @contextmanager
+    def deciding():
         started.append(None)
         if every or len(started) == 1:
             action()

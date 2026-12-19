@@ -1212,7 +1212,7 @@ async def login(
         set_session_cookie(response, access_token, lifetime * 60)
 
         return {"user": {"username": username, "is_admin": user.get("is_admin", False)}}
-    except (HTTPException, config_module.ConfigInvalid):
+    except (HTTPException, config_module.ConfigInvalid, access_service.ConfigurationChanged):
         raise
     except Exception:
         # Log the full exception server-side; never echo str(e) back to the client

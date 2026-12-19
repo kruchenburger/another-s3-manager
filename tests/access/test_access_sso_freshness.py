@@ -139,6 +139,7 @@ def test_mode_switch_transition_table(applied, current, event):
         }
     }
     config.save_config(cfg)
+    cfg = config.load_config()  # a login commits under the published configuration only
     assert users.get_user_by_id(user["id"])["mapping_mode_applied"] == applied
     if event == "config":
         assert users.get_user_by_id(user["id"])["session_epoch"] == before["session_epoch"]

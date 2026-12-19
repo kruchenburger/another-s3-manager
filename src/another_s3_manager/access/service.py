@@ -418,11 +418,7 @@ def update_account_token(
 
 
 def authenticate_local(username: str, password: str, config: dict) -> Principal:
-    from .oidc.settings import oidc_settings
-
-    policy = oidc_settings(config).local_login
-    if policy == "off":
-        raise AuthenticationError("LOCAL_LOGIN_DISABLED", "Local sign-in is disabled")
+    policy = _require_local_login(config)
     if check_ban(username):
         # A ban answers exactly like a wrong password, after the same hashing work: only
         # existing non-admin accounts can be banned, so a distinct answer would tell an
@@ -447,8 +443,11 @@ def authenticate_local(username: str, password: str, config: dict) -> Principal:
         password_checked = True
         if not passwords.verify_password(password, user.get("password_hash", "")):
             raise AuthenticationError("invalid_password", INCORRECT_CREDENTIALS)
-        principal = _confirm_password_snapshot(user)
-    except AuthenticationError:
+        principal = _confirm_local_sign_in(user, config)
+    except AuthenticationError as error:
+        if error.code == "LOCAL_LOGIN_DISABLED":
+            # Turned off while the password was checked: today's refusal, not a failed attempt.
+            raise
         # The login door must not reveal account status or a concurrent revocation,
         # neither by its answer nor by skipping the password hash.
         if not password_checked:
@@ -459,6 +458,34 @@ def authenticate_local(username: str, password: str, config: dict) -> Principal:
     return principal
 
 
+def _require_local_login(config):
+    from .oidc.settings import oidc_settings
+
+    policy = oidc_settings(config).local_login
+    if policy == "off":
+        raise AuthenticationError("LOCAL_LOGIN_DISABLED", "Local sign-in is disabled")
+    return policy
+
+
+def _confirm_local_sign_in(user, config):
+    """Accept a verified password only under the configuration that still admits the account.
+
+    When it moved, the admission is decided again; the password was already checked.
+    """
+    try:
+        return _confirm_password_snapshot(user, config=config)
+    except ConfigurationChanged:
+        from another_s3_manager.config import load_config
+
+        def attempt():
+            current = load_config()
+            if not local_login_allowed(user, _require_local_login(current)):
+                raise AuthenticationError("invalid_password", INCORRECT_CREDENTIALS)
+            return _confirm_password_snapshot(user, config=current)
+
+        return users.retry_on_configuration_change(attempt)
+
+
 def _password_snapshot(user):
     return (*account_identity(user), user["session_epoch"], user["password_hash"])
 
@@ -466,7 +493,7 @@ def _password_snapshot(user):
 def _confirm_password_snapshot(snapshot, *, new_hash=None, config=None):
     """A proof of one hash never acquires a later generation or epoch.
 
-    `config` is the configuration whose policy accepted the new password.
+    `config` is the configuration that admitted the sign-in or accepted the new password.
     """
     from sqlalchemy import select
 
