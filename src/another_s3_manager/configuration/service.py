@@ -17,7 +17,7 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Dict, NamedTuple, Protocol
@@ -441,6 +441,8 @@ class Change:
 class Publication:
     generation: int
     changed: bool
+    # What this call published, whatever is stored by now. Holds secrets, so it has no repr.
+    snapshot: Snapshot = field(repr=False)
     removed_mapping_rules: tuple[int, ...] = ()
 
 
@@ -492,7 +494,9 @@ class DatabaseConfiguration:
     # two racing loads cost at most one more reload.
 
     def load(self, force_reload: bool = False) -> Snapshot:
-        loaded = self._load(force_reload)
+        return self._snapshot(self._load(force_reload))
+
+    def _snapshot(self, loaded: _Loaded) -> Snapshot:
         return Snapshot(
             deepcopy(loaded.config),
             Authority("database", loaded.generation),
@@ -670,7 +674,7 @@ class DatabaseConfiguration:
                     added, removed = self._role_name_changes(change.document, stored.document)
                     change = _without_role_references(change, removed)
                     if _same_document(change.document, stored.document):
-                        return Publication(stored.generation, changed=False)
+                        return Publication(stored.generation, False, self._snapshot(self._open(stored)))
                     if stored.generation >= _MAX_GENERATION:
                         raise document.DocumentError("CONFIG_SAVE_FAILED", "the configuration generation is exhausted")
                     generation = stored.generation + 1
@@ -700,7 +704,7 @@ class DatabaseConfiguration:
             len(added),
             len(removed),
         )
-        return Publication(generation, changed=True, removed_mapping_rules=change.removed_mapping_rules)
+        return Publication(generation, True, self._snapshot(loaded), change.removed_mapping_rules)
 
     def _role_name_changes(
         self, new: document.StoredDocument, old: document.StoredDocument

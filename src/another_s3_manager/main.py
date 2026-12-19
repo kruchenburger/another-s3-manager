@@ -2096,9 +2096,14 @@ def _expected_generation(request: Request) -> int | None:
     return int(match[1])
 
 
-def _stored_config_fields(config: Dict[str, Any], generation: int, *, admin: bool) -> Dict[str, Any]:
+def _set_config_version(response: Response, generation: int) -> None:
+    response.headers["ETag"] = _config_etag(generation)
+    response.headers["Cache-Control"] = "no-store"
+
+
+def _stored_config_fields(config: Dict[str, Any], *, admin: bool) -> Dict[str, Any]:
     """What GET /api/config adds when the settings are stored in the database."""
-    fields: Dict[str, Any] = {"schema_version": 2, "generation": str(generation)}
+    fields: Dict[str, Any] = {"schema_version": 2, "generation": str(config.authority.value)}
     if admin:
         strict = config_module.storage_endpoint_policy().strict
         kept_private_access = config.stored.endpoint_exception and not strict
@@ -2119,15 +2124,17 @@ async def get_config(
 ):
     """Get current configuration (filtered by user permissions)."""
     config = load_config(force_reload=force_reload)
+    if getattr(config, "stored", None) is not None:
+        _set_config_version(response, config.authority.value)
+    return _config_view(config, current_user)
+
+
+def _config_view(config: Dict[str, Any], current_user: Dict[str, Any]) -> Dict[str, Any]:
+    """The settings as this user may see them: what GET answers, and POST for what it has just stored."""
     is_admin = current_user.get("is_admin", False)
-    # Only a stored configuration has a version, an ETag and roles that can be unavailable.
+    # Only a stored configuration has a version and roles that can be unavailable.
     stored = getattr(config, "stored", None)
-    version_fields: Dict[str, Any] = {}
-    if stored is not None:
-        generation = config.authority.value
-        version_fields = _stored_config_fields(config, generation, admin=is_admin)
-        response.headers["ETag"] = _config_etag(generation)
-        response.headers["Cache-Control"] = "no-store"
+    version_fields = {} if stored is None else _stored_config_fields(config, admin=is_admin)
 
     # Check if deletion is disabled (from environment variable or config)
     disable_deletion = config_module.is_deletion_disabled(config)
@@ -2308,12 +2315,14 @@ async def _publish_stored_config(request: Request, response: Response, actor: Di
         raise _token_actor_error(error) from None
     except AccessDenied as error:
         raise _account_error(error) from None
-    response.headers["ETag"] = _config_etag(published.generation)
-    response.headers["Cache-Control"] = "no-store"
+    _set_config_version(response, published.generation)
     return {
         "message": "Configuration updated successfully",
         "removed_mapping_rules": list(published.removed_mapping_rules),
         "generation": str(published.generation),
+        # The page continues from this answer: a document it rebuilt itself would bring back
+        # what the publication removed.
+        "config": _config_view(published.snapshot, actor),
     }
 
 

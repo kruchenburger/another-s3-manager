@@ -7,7 +7,7 @@ import pytest
 from another_s3_manager import access, config, configuration
 from another_s3_manager.access import users
 from tests.configuration.stored_config import DatabaseStore, FileStore, rows, write_rows
-from tests.configuration.test_configuration_protection import KEY_1, KEY_2, PINNED
+from tests.configuration.test_configuration_protection import KEY_1, KEY_2, PINNED, VAULT
 from tests.test_web_user_lifecycle import authenticate
 
 DEFAULT = {"name": "Default", "type": "default"}
@@ -155,6 +155,7 @@ def test_the_first_of_two_administrators_wins(api):
         "message": "Configuration updated successfully",
         "removed_mapping_rules": [],
         "generation": "2",
+        "config": client.get("/api/config").json(),
     }
     before = rows()
     second = client.post("/api/config", json={**sent_back(page.json()), "max_file_size": 4096}, headers=saving)
@@ -165,6 +166,66 @@ def test_the_first_of_two_administrators_wins(api):
         "current_generation": "2",
     }
     assert rows() == before and config.load_config()["max_file_size"] == 2048
+
+
+def save_page(client, headers, body):
+    """Save over the version in `body` and return the page the answer carries."""
+    sent = {**headers, "If-Match": f'"asm-config-{body["generation"]}"'}
+    response = client.post("/api/config", json=sent_back(body), headers=sent)
+    assert response.status_code == 200, response.text
+    assert response.json()["config"] == client.get("/api/config").json()
+    return response.json()["config"]
+
+
+def test_a_removed_role_does_not_come_back_through_the_answer_to_its_removal(api):
+    """A page that goes on from that answer must not restore the SSO rule for a later namesake."""
+    team = {"name": "Team", "type": "default"}
+    client, headers, store = api(DEFAULT, team)
+    rules = [{"claim": "groups", "value": "team", "roles": ["Team"]}]
+    store.change(auth={"oidc": {"role_mapping": {"rules": rules}}})
+
+    page = client.get("/api/config").json()
+    assert page["auth"]["oidc"]["role_mapping"]["rules"] == rules
+    page = save_page(client, headers, {**page, "roles": [role_of(page, "Default")]})
+    assert page["auth"]["oidc"]["role_mapping"]["rules"] == []
+    page = save_page(client, headers, {**page, "max_file_size": 4096})
+    page = save_page(client, headers, {**page, "roles": [*page["roles"], team]})
+    assert role_of(page, "Team")["available"] is True
+    assert config.load_config()["auth"]["oidc"]["role_mapping"]["rules"] == []
+
+
+def test_the_answer_to_a_save_keeps_a_role_waiting_for_approval(api):
+    client, headers, _ = api(key=KEY_1)
+    page = client.get("/api/config").json()
+    page = save_page(client, headers, {**page, "roles": [*page["roles"], {**VAULT, "secret_access_key": SECRET}]})
+    assert SECRET not in json.dumps(page)
+    role_of(page, "Vault")["description"] = "edited"
+    page = save_page(client, headers, page)
+    # Nothing changed the last time, so the version stays.
+    assert save_page(client, headers, page) == page
+    vault = role_of(page, "Vault")
+    assert vault["description"] == "edited"
+    assert (vault["available"], vault["sse_approved"]) == (False, False)
+    assert vault["unavailable_code"] == "ROLE_OPERATOR_APPROVAL_REQUIRED"
+
+
+def test_the_answer_to_a_save_is_what_it_stored_not_what_came_after(api, monkeypatch):
+    client, headers, store = api()
+    publish = config.publish_web_update
+
+    def overtaken(*args, **kwargs):
+        published = publish(*args, **kwargs)
+        store.generation = published.generation
+        store.change(max_file_size=4096)
+        return published
+
+    monkeypatch.setattr(config, "publish_web_update", overtaken)
+    page = {**sent_back(client.get("/api/config").json()), "max_file_size": 2048}
+    saved = client.post("/api/config", json=page, headers=headers)
+    assert saved.headers["etag"] == '"asm-config-2"'
+    assert (saved.json()["config"]["generation"], saved.json()["config"]["max_file_size"]) == ("2", 2048)
+    later = client.get("/api/config").json()
+    assert (later["generation"], later["max_file_size"]) == ("3", 4096)
 
 
 def test_a_save_without_a_precondition_applies_to_the_latest_settings(api):
