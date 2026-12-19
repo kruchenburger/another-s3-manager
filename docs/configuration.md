@@ -337,6 +337,11 @@ The settings are checked too. A file with `"schema_version": 2` follows the same
 save on the admin pages. One without it keeps what
 [1.8 could use](#upgrade-from-1x).
 
+An export always has `"schema_version": 2`. If it carries a value from 1.x that the admin
+pages refuse, such as an upload limit below 1 KB, a switch of the mode or another
+installation refuses the file and names the setting. Nothing is changed; correct the value in
+the file and repeat the command.
+
 A file that is missing or wrong, also one with a single invalid setting, is never replaced
 by defaults or older settings.
 Sign-in and everything that needs the settings answer 503 until the file is
