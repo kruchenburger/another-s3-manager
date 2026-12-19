@@ -305,8 +305,9 @@ If ASM reports that it cannot use the table `app_config`, the database holds a
 table of that name that ASM did not create. ASM never changes or drops it: use
 a separate database for ASM.
 
-Server connections retry for up to 30 seconds. The migration lock has a
-60-second timeout. ASM refuses partial schemas, unknown revisions and missing
+Server connections retry for up to 30 seconds. If two processes start on one
+PostgreSQL or MySQL database, the second waits up to 60 seconds until the first has
+finished the migration, then goes on or stops with an error. ASM refuses partial schemas, unknown revisions and missing
 tables. For an interrupted first start, confirm the tables are empty and
 belong to ASM before recreating the database. If any contain data, restore a
 complete backup or select an empty database.
@@ -373,19 +374,32 @@ docker compose run --rm --no-deps app asm db downgrade \
   --to c180a001 --config-file /app/data/config.json
 ```
 
+On Kubernetes:
+
+```bash
+kubectl exec -it deploy/asm -- asm config prepare-rollback \
+  --to 1.8 --output /app/data/config.json &&
+kubectl exec -it deploy/asm -- asm db downgrade \
+  --to c180a001 --config-file /app/data/config.json
+```
+
 It worked if you see `Schema downgraded from c200a001 to c180a001.`
 Otherwise don't start 1.8.x: see the messages below. If you stay on 2.0, delete the
 file you wrote, because it holds all credentials in plain text.
 
 Before you start 1.8.x:
 
-1. **Keep private addresses closed.** If `prepare-rollback` printed a warning that ends
+1. **Set both lines that `prepare-rollback` printed** after
+   `Start ASM 1.8 with these settings:`, exactly as they are: `S3_FILE_MANAGER_CONFIG=…`
+   and `DATA_DIR=…`. Put them under `environment` in the Compose file, or under `env` in
+   the Deployment. Without `DATA_DIR`, 1.8 looks for its database beside the file.
+2. **Keep private addresses closed.** If `prepare-rollback` printed a warning that ends
    with `start it with ASM_ALLOWED_STORAGE_ORIGINS=…`, set exactly that. For 1.8.x an
    unset variable means that private addresses are allowed. Without the warning they
    were allowed before too.
-2. Change the image tag to the 1.8 release. `S3_FILE_MANAGER_CONFIG` must name the
-   file you wrote; the path above is the default of the image.
-3. Run `docker compose up -d` and open a bucket of every role.
+3. Change the image tag to the 1.8 release.
+4. Run `docker compose up -d`. On Kubernetes, restore the command and the probes and
+   apply the Deployment. Then open a bucket of every role.
 
 Accounts, tokens and connected MCP apps stay. 1.8 needs the credentials in the file in
 plain text. The settings are no longer in the database, so don't
@@ -393,9 +407,9 @@ delete the file. Upgrading again imports it like the first time.
 
 - `The output file already exists.` In [managed mode](configuration.md#managed-file),
   or when an old `config.json` is mounted, write another file, for example
-  `/app/data/config-1.8.json`, pass it to the downgrade, and set
-  `S3_FILE_MANAGER_CONFIG` to it for 1.8. In managed mode 1.8 can also go on with
-  your own file if it has no `schema_version` and no `${NAME}`.
+  `/app/data/config-1.8.json`, and pass the same file to the downgrade. In managed mode 1.8 can also go on with
+  your own file if it has no `schema_version` and no `${NAME}`: then keep your
+  `S3_FILE_MANAGER_CONFIG`, set the printed `DATA_DIR`, and delete the file you wrote.
 - `ASM 1.8 cannot represent No buckets.` For 1.8 an empty list means every bucket.
   Remove the listed roles or give them buckets, then run the command again.
 - `Rollback requires every SSE-C role to have a valid approval.`
@@ -413,7 +427,8 @@ ASM checks the file, the key and the data directory before it changes the databa
 after most failures 1.8 still starts. A later failure may have upgraded the schema, and
 even have recorded the settings. Then the message ends with the commands that go back:
 only the downgrade while no settings are recorded, otherwise `prepare-rollback` and the
-downgrade with `--config-file`. Run them with the 2.0 image and ASM stopped.
+downgrade with `--config-file`, and the `S3_FILE_MANAGER_CONFIG` and `DATA_DIR` lines to
+set for 1.8. Run them with the 2.0 image and ASM stopped.
 
 Once the first start is complete, a refusal names only its reason. If you no longer have
 the message, ask the database:

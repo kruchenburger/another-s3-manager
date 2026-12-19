@@ -513,7 +513,7 @@ Start with `asm config status` and the log. Each refusal to start is one
 
 Most of these refusals come before ASM changes the database, so 1.8 still starts. If the
 first start stopped later, the message adds
-`The database schema is already upgraded, so the previous version does not start on it.`
+`The database schema is already upgraded, so ASM 1.8 does not start on it.`
 and the commands that go back. See
 [After a failed first start](database.md#after-a-failed-first-start).
 
