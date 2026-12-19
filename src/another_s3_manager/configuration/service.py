@@ -258,7 +258,8 @@ def _publish_file_content(source: ConfigurationFile, config: Dict[str, Any], con
 
 def _effective(source: ConfigurationFile) -> Snapshot:
     """A private copy of the published file configuration."""
-    return deepcopy(_file_snapshot(source, source._config_cache, Authority("file", source._config_revision)))
+    authority = Authority("file", source._config_revision)  # before the cache, see _publish_file_content
+    return deepcopy(_file_snapshot(source, source._config_cache, authority))
 
 
 def _file_snapshot(source: ConfigurationFile, config: Dict[str, Any], authority: Authority) -> Snapshot:

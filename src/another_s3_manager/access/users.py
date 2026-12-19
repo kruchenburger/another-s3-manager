@@ -744,8 +744,8 @@ _ACCOUNT_BY_ID = (
 def get_user_by_id(user_id: int) -> Optional[Dict[str, Any]]:
     """Look up the account behind a running operation by immutable database identity.
 
-    Runs before every S3 request: one statement reads the account with its grants, and it takes the writer lock only to give a legacy row its
-    generation.
+    Runs before every S3 request: one statement reads the account with its grants, and only a
+    legacy row takes the writer lock, to get its generation.
     """
     with session_scope() as session:
         rows = session.execute(_ACCOUNT_BY_ID, {"account_id": user_id}).all()
