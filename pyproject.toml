@@ -450,6 +450,7 @@ source_modules = [
     "another_s3_manager.cli",
     "another_s3_manager.config",
     "another_s3_manager.constants",
+    "another_s3_manager.control_record",
     "another_s3_manager.database",
     "another_s3_manager.database_copy",
     "another_s3_manager.errors",
