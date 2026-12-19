@@ -57,11 +57,16 @@ class LocationError(RuntimeError):
     """The data directory is not certain. Nothing was opened or created; the text is for the operator."""
 
 
+def data_dir_line(directory: str | Path) -> str:
+    """The environment line that keeps ASM, also an older release, in this directory."""
+    return f"DATA_DIR={os.path.abspath(directory)}"
+
+
 def _other_data_dir(named: str) -> LocationError:
     return LocationError(
         "The configuration's data_dir differs from the resolved data directory.\n"
         "Set this environment line and restart:\n"
-        f"DATA_DIR={os.path.abspath(named)}"
+        f"{data_dir_line(named)}"
     )
 
 

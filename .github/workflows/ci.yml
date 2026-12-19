@@ -579,7 +579,9 @@ jobs:
               exit 1
             fi
           }
-          rollback_config=/app/data/config-1.8.json
+          # Outside the data directory, which nothing names explicitly until prepare-rollback does.
+          rollback_config=/app/data/rollback/config-1.8.json
+          docker run --rm -v "$volume:/app/data" --entrypoint mkdir asm:pr-check /app/data/rollback
           prepare=(config prepare-rollback --to 1.8 --output "$rollback_config" --yes)
           # Generation 1 is the first start, 2 and 3 are the fixture's two changes.
           asm config set /mcp_oauth/grant_days --value-json - --if-generation 3 --yes <<< 5
@@ -605,6 +607,10 @@ jobs:
           # start uses exactly what prepare-rollback prints.
           origins=$(sed -n 's/.*\(ASM_ALLOWED_STORAGE_ORIGINS=[^ ]*\)$/\1/p' "$lists/prepare")
           test "$origins" = ASM_ALLOWED_STORAGE_ORIGINS=none
+          file_setting=$(grep '^S3_FILE_MANAGER_CONFIG=' "$lists/prepare")
+          data_setting=$(grep '^DATA_DIR=' "$lists/prepare")
+          test "$file_setting" = "S3_FILE_MANAGER_CONFIG=$rollback_config"
+          test "$data_setting" = DATA_DIR=/app/data
 
           # The documented rollback (docs/database.md): with ASM stopped, the current
           # image downgrades the schema to the previous release's head first. Older
@@ -632,7 +638,7 @@ jobs:
             # it either stops at startup or answers config reads with 503. Either
             # way only the config reason counts, not an unrelated crash or 503.
             reason='Unsupported authentication setting|Invalid mapping rule'
-            run_image "$image" -e S3_FILE_MANAGER_CONFIG="$rollback_config"
+            run_image "$image" -e "$file_setting" -e "$data_setting"
             refused=
             for _ in $(seq 1 30); do
               if [ "$(docker inspect -f '{{.State.Running}}' asm-rollback)" != true ]; then
@@ -670,7 +676,7 @@ jobs:
             echo "$image accepts the 1.7 config unchanged; no downgrade transform"
           fi
 
-          start_image "$image" -e S3_FILE_MANAGER_CONFIG="$rollback_config" -e "$origins"
+          start_image "$image" -e "$file_setting" -e "$data_setting" -e "$origins"
           check_grant "after $image started"
           csrf=$(login admin "$ADMIN_PASSWORD")
           # Private storage stays refused on the base.
