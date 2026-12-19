@@ -70,17 +70,16 @@ def _read_ban(raw: object, where: str) -> dict:
 
 
 def _user_list(data: object) -> list:
-    """The raw users. An empty value means no accounts; anything else that is not a list of users may hide some."""
-    users = data.get("users") if isinstance(data, dict) and "users" in data else data
-    if not users:
-        return []
-    if not isinstance(users, list) or users is data:
-        raise LegacyAccountsInvalid("users.json has no list of users")
-    return users
+    """The raw users. Only an empty object or an empty list of users means no accounts, as in 1.8."""
+    if isinstance(data, dict):
+        users = data.get("users") if data else []
+        if isinstance(users, list):
+            return users
+    raise LegacyAccountsInvalid("users.json has no list of users")
 
 
 def read_legacy_accounts() -> LegacyAccounts:
-    """Read and validate both files before anything is written; missing or empty JSON means no accounts.
+    """Read and validate both files before anything is written; missing files mean no accounts.
 
     Raises json.JSONDecodeError or LegacyAccountsInvalid (both ValueError), or OSError.
     """
@@ -92,7 +91,7 @@ def read_legacy_accounts() -> LegacyAccounts:
         if len({user["username"] for user in users}) != len(users):
             raise LegacyAccountsInvalid("users.json names the same user twice")
     if bans_file.exists():
-        data = json.loads(bans_file.read_text(encoding="utf-8")) or {}
+        data = json.loads(bans_file.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise LegacyAccountsInvalid("bans.json is not an object")
         bans = {name: _read_ban(raw, f"bans.json, ban {i}") for i, (name, raw) in enumerate(data.items(), 1)}

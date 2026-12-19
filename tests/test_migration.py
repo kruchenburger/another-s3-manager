@@ -187,9 +187,9 @@ def test_import_keeps_grants_and_the_legacy_default_role(legacy):
     assert users.get_user_by_username("admin")["default_role"] is None
 
 
-@pytest.mark.parametrize("content", [{}, {"users": []}, {"users": None}, [], None], ids=str)
+@pytest.mark.parametrize("content", [{}, {"users": []}], ids=str)
 def test_empty_users_json_means_no_accounts(db_session, content):
-    """1.8 started with these files; there is no account in them to lose."""
+    """1.8 imported nothing from these files and retired them; there is no account in them to lose."""
     from another_s3_manager import migration, users
     from another_s3_manager.constants import get_users_file
 
@@ -204,12 +204,11 @@ def test_empty_users_json_means_no_accounts(db_session, content):
     assert users.get_user_by_username("admin")["is_admin"]
 
 
-@pytest.mark.parametrize("content", [{}, [], None], ids=str)
-def test_empty_bans_json_means_no_bans(legacy, content):
+def test_empty_bans_json_means_no_bans(legacy):
     from another_s3_manager import migration
     from another_s3_manager.constants import get_bans_file
 
-    get_bans_file().write_text(json.dumps(content))
+    get_bans_file().write_text("{}")
     migration.migrate_json_if_needed()
     names, bans = stored()
     assert len(names) == 2 and not bans
@@ -229,6 +228,11 @@ def test_zero_byte_file_is_refused_like_in_1_8(legacy, name):
 @pytest.mark.parametrize(
     "name,content",
     [
+        ("users.json", None),
+        ("users.json", []),
+        ("users.json", {"users": None}),
+        ("users.json", {"users": {}}),
+        ("users.json", {"users": ""}),
         ("users.json", [{"username": "a", "password_hash": "SECRET"}]),
         ("users.json", {"user": [{"username": "a", "password_hash": "SECRET"}]}),
         ("users.json", {"users": {"a": "SECRET"}}),
@@ -238,6 +242,8 @@ def test_zero_byte_file_is_refused_like_in_1_8(legacy, name):
         ("users.json", {"users": [{"username": "a", "password_hash": "SECRET", "is_admin": "yes"}]}),
         ("users.json", {"users": [{"username": "a", "password_hash": "SECRET", "allowed_roles": [1]}]}),
         ("users.json", {"users": [{"username": "a", "password_hash": "SECRET"}] * 2}),
+        ("bans.json", None),
+        ("bans.json", []),
         ("bans.json", ["SECRET"]),
         ("bans.json", {"eve": "SECRET"}),
         ("bans.json", {"eve": {"banned_until": "SECRET"}}),
@@ -247,14 +253,17 @@ def test_zero_byte_file_is_refused_like_in_1_8(legacy, name):
     ],
 )
 def test_one_invalid_file_imports_nothing(legacy, name, content):
-    from another_s3_manager import migration
+    from another_s3_manager import access, migration, users
 
     (legacy[0].parent / name).write_text(json.dumps(content))
     with pytest.raises(migration.LegacyAccountsInvalid) as error:
         migration.migrate_json_if_needed()
     assert name in str(error.value) and "SECRET" not in str(error.value)
+    with pytest.raises(access.AccessDenied, match="not imported yet"):
+        users.load_users()
     assert stored() == (set(), set())
     assert all(path.exists() for path in legacy)
+    assert json.dumps(content) == (legacy[0].parent / name).read_text()
 
 
 def test_no_default_admin_while_the_import_is_pending(legacy):

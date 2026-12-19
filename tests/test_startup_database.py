@@ -138,13 +138,15 @@ def test_stored_name_limits(startup, monkeypatch, kind, caplog):
 
 
 @pytest.mark.sqlite_only
-@pytest.mark.parametrize("cause", ["content", "database"])
+@pytest.mark.parametrize("cause", ["content", "null", "database"])
 def test_failed_legacy_import_stops_startup(startup, caplog, monkeypatch, cause):
     """Serving would offer a seeded default admin instead of the accounts still in users.json."""
     from another_s3_manager import migration
 
     content = '{"users": [{"username": "old", "password_hash": 5}]}'
-    if cause == "database":
+    if cause == "null":
+        content = "null"
+    elif cause == "database":
 
         def fail(*args):
             raise RuntimeError("INSERT ... MARK_HASH")
