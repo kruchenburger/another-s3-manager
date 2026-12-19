@@ -9,7 +9,6 @@ encryption and the base path, and keeps the names its callers use.
 import json
 import logging
 import os
-import re
 import sys
 import threading
 from collections.abc import Callable, Iterator
@@ -38,6 +37,7 @@ StoredNameInvalid = configuration.StoredNameInvalid
 ConfigUpdateError = configuration.ConfigUpdateError
 GrantPruningError = configuration.GrantPruningError
 ROLE_SECRET_FIELDS = configuration.ROLE_SECRET_FIELDS
+sse_key_env_for = storage.sse_key_env_for
 _DEFAULT_ROLE_PLACEHOLDER = configuration.DEFAULT_ROLE_PLACEHOLDER
 merge_role_security_fields = configuration.merge_role_security_fields
 _env_role_unchanged = configuration.env_role_unchanged
@@ -93,7 +93,7 @@ def env_bootstrap() -> accounts.EnvBootstrap:
             # Unsafe or malformed setups only: a missing SSE_KEY is a warning (the parser's)
             # and those roles refuse their requests.
             storage.check_encryption_fields(role)
-            key_env = _check_key_variable(role, True)
+            key_env = storage.check_key_variable(role, from_env=True)
             customer_key = _customer_key(key_env)
             if key_env is not None and customer_key is not None:
                 storage.check_customer_key(key_env, customer_key)
@@ -226,40 +226,6 @@ def resolve_global_read_cap(config: Dict[str, Any]):
     return config.get("mcp_global_max_read_bytes", access.MAX_READ_BYTES_CEILING)
 
 
-def sse_key_env_for(role_name: Any) -> str:
-    """The one variable a config.json role may read its SSE-C key from: ASM_SSE_KEY_<ROLE>.
-
-    <ROLE> is the role name upper-cased with every character outside A-Z and 0-9 turned
-    into `_` (`team-a` -> `ASM_SSE_KEY_TEAM_A`). Binding the variable to the role's own name
-    means an admin who controls a role's endpoint can't point it at another role's key,
-    the s3manager `SSE_KEY` or any other secret: ASM would send that value to the endpoint.
-    Renaming a role changes its variable. `SSE_KEY` belongs to the environment roles only.
-    """
-    return "ASM_SSE_KEY_" + re.sub(r"[^A-Z0-9]", "_", str(role_name).upper())
-
-
-def _check_key_variable(role: Dict[str, Any], from_env: Optional[bool]) -> Optional[str]:
-    """The SSE-C key variable a role may read (None unless SSE-C with a variable named)."""
-    key_env = role.get("sse_customer_key_env")
-    if role.get("sse_type") != "SSE-C" or key_env is None:
-        return None
-    if from_env is None:
-        from_env = role.get("name") in env_role_names()
-    if not from_env and not re.search(r"[A-Z0-9]", str(role.get("name")).upper()):
-        raise storage.InvalidEncryption(
-            "name",
-            "SSE-C reads its key from a variable named after the role, so the name needs "
-            "a letter A-Z or a digit; rename the role",
-        )
-    expected = "SSE_KEY" if from_env else sse_key_env_for(role.get("name"))
-    if key_env != expected:
-        raise storage.InvalidEncryption(
-            "sse_customer_key_env",
-            f"must be {expected}: a role reads its SSE-C key only from the variable named after it",
-        )
-    return key_env
-
-
 def _customer_key(key_env: Optional[str]) -> Optional[bytes]:
     value = os.environ.get(key_env, "") if key_env else ""
     # Raw bytes as the process received them (upstream uses []byte(SSE_KEY)).
@@ -275,7 +241,9 @@ def resolve_role_encryption(role: Dict[str, Any], *, from_env: Optional[bool] = 
     storage.InvalidEncryption (a ValueError) naming the field or variable, never a value;
     an SSE-C role whose variable isn't set is refused here, per request.
     """
-    key_env = _check_key_variable(role, from_env)
+    if from_env is None:
+        from_env = role.get("sse_type") == "SSE-C" and role.get("name") in env_role_names()
+    key_env = storage.check_key_variable(role, from_env=from_env)
     return storage.encryption_from_role(role, _customer_key(key_env))
 
 
@@ -294,7 +262,7 @@ def check_roles_encryption(roles: list) -> None:
         name = role.get("name")
         try:
             storage.check_encryption_fields(role)
-            key_env = _check_key_variable(role, False)
+            key_env = storage.check_key_variable(role, from_env=False)
             if key_env is not None:
                 customer_key = _customer_key(key_env)
                 if customer_key is not None:
