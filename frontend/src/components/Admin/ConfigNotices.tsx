@@ -1,4 +1,4 @@
-import { Alert, Button, Text } from "@mantine/core";
+import { Alert, Button, Stack, Text } from "@mantine/core";
 import { EmptyState } from "@/components/EmptyState/EmptyState";
 import {
   isManaged,
@@ -42,6 +42,33 @@ export function ConfigLoading() {
     <Text c="dimmed" role="status">
       Loading configuration…
     </Text>
+  );
+}
+
+/** The same inside an open drawer, whose draft stays until the configuration is back. */
+export function ConfigErrorAlert({
+  error,
+  onRetry,
+  retrying,
+}: {
+  error: unknown;
+  onRetry: () => void;
+  retrying: boolean;
+}) {
+  return (
+    <Alert color="red" title="Couldn't load the configuration">
+      <Stack gap="xs" align="flex-start">
+        <Text size="sm">{getErrorMessage(error)}</Text>
+        <Button
+          size="xs"
+          variant="default"
+          onClick={onRetry}
+          loading={retrying}
+        >
+          Retry
+        </Button>
+      </Stack>
+    </Alert>
   );
 }
 

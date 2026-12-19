@@ -168,6 +168,11 @@ export async function getConfig(): Promise<AppConfig> {
   return apiRequest<AppConfig>("/api/config");
 }
 
+export interface SaveConfigResponse {
+  /** The version this save created; absent for config.json. */
+  generation?: string;
+}
+
 /**
  * Save the configuration. `generation` is the version the page was loaded with: the
  * server answers 412 CONFIG_CONFLICT when another one is current. config.json has none.
@@ -175,8 +180,8 @@ export async function getConfig(): Promise<AppConfig> {
 export async function saveConfig(
   config: AppConfig,
   generation?: string | null,
-): Promise<void> {
-  await apiRequest<void>("/api/config", {
+): Promise<SaveConfigResponse> {
+  return apiRequest<SaveConfigResponse>("/api/config", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",

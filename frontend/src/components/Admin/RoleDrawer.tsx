@@ -377,7 +377,12 @@ export function RoleDrawer({
             >
               <Stepper.Step label="Choose type" description="Pick role kind">
                 <Stack gap="md" mt="md">
-                  <RoleFormFields form={form} mode="create" step="type" />
+                  <RoleFormFields
+                    form={form}
+                    disabled={readOnly}
+                    mode="create"
+                    step="type"
+                  />
                 </Stack>
               </Stepper.Step>
               <Stepper.Step
@@ -387,6 +392,7 @@ export function RoleDrawer({
                 <Stack gap="md" mt="md">
                   <RoleFormFields
                     form={form}
+                    disabled={readOnly}
                     mode="create"
                     step="credentials"
                     secretsLocked={secretsLocked}

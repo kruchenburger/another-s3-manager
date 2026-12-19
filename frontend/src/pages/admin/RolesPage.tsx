@@ -36,6 +36,7 @@ import {
   StaleDraftAlert,
 } from "@/components/Admin/ConfigConflict";
 import {
+  ConfigErrorAlert,
   ConfigErrorState,
   ConfigLoading,
   ConfigNotices,
@@ -193,7 +194,10 @@ export function RolesPage() {
 
   if (editor.isLoading) return <ConfigLoading />;
 
-  if (editor.error) {
+  // An open drawer keeps its draft: it shows the error itself and is locked.
+  const drawerError =
+    editor.draftKept && drawerMode !== null ? editor.error : null;
+  if (editor.error && !drawerError) {
     return (
       <ConfigErrorState
         title="Couldn't load roles"
@@ -229,8 +233,8 @@ export function RolesPage() {
 
   return (
     <Stack gap="md">
-      <ConfigNotices config={config} />
-      {config.roles.length === 0 ? (
+      {!drawerError && <ConfigNotices config={config} />}
+      {drawerError ? null : config.roles.length === 0 ? (
         <EmptyState
           title={
             isManaged(config)
@@ -458,12 +462,22 @@ export function RolesPage() {
         mode={renderMode}
         initialRole={editRole}
         config={config}
-        readOnly={readOnly || editor.locked}
+        readOnly={readOnly || editor.locked || drawerError !== null}
         onClose={() => navigate("/admin/roles")}
         onSubmit={onSubmitRole}
         loading={editor.saving}
-        notice={<StaleDraftAlert editor={editor} />}
-        saveBlocked={editor.stale}
+        notice={
+          drawerError ? (
+            <ConfigErrorAlert
+              error={drawerError}
+              onRetry={editor.retry}
+              retrying={editor.retrying}
+            />
+          ) : (
+            <StaleDraftAlert editor={editor} />
+          )
+        }
+        saveBlocked={editor.stale || drawerError !== null}
         revision={editor.revision}
         covered={editor.dialog !== null}
       />

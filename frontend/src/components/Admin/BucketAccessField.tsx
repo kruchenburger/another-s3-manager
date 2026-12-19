@@ -62,7 +62,8 @@ export function BucketAccessField({
       {access === "selected" && (
         <TagsInput
           label="Bucket names"
-          required
+          // Not `required`: the browser would block the save with its own message.
+          withAsterisk
           disabled={disabled}
           {...form.getInputProps("allowed_buckets")}
         />

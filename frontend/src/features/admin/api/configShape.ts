@@ -1,4 +1,20 @@
-import type { AppConfig } from "@/types/api";
+import type { AppConfig, AppRole } from "@/types/api";
+
+/**
+ * A role without the markers GET adds to it: the server never stores them. Everything else
+ * goes back as received, also of a role that can't be used now.
+ */
+function writableRole({
+  sse_kms_key_id_set: _set,
+  sse_key_from_env: _fromEnv,
+  available: _available,
+  unavailable_code: _code,
+  unavailable_reason: _reason,
+  sse_approved: _approved,
+  ...role
+}: AppRole): AppRole {
+  return role;
+}
 
 /**
  * Strip derived/runtime fields the backend adds to GET /api/config responses
@@ -19,22 +35,8 @@ export function toWritableConfig(config: AppConfig): AppConfig {
   return {
     // Roles set by environment variables are read-only and never persisted:
     // the server re-adds them on every read, so a save leaves them out.
-    // The markers below are response-only: the server never stores them. Everything else of
-    // a role goes back as received, also of one that can't be used now.
     ...(config.schema_version === 2 ? { schema_version: 2 } : {}),
-    roles: config.roles
-      .filter((r) => !r.managed_by_env)
-      .map(
-        ({
-          sse_kms_key_id_set: _set,
-          sse_key_from_env: _fromEnv,
-          available: _available,
-          unavailable_code: _code,
-          unavailable_reason: _reason,
-          sse_approved: _approved,
-          ...role
-        }) => role,
-      ),
+    roles: config.roles.filter((r) => !r.managed_by_env).map(writableRole),
     ...(config.auth !== undefined ? { auth: config.auth } : {}),
     ...(config.mcp_oauth !== undefined ? { mcp_oauth: config.mcp_oauth } : {}),
     enable_lazy_loading: config.enable_lazy_loading,
@@ -66,5 +68,54 @@ export function toWritableConfig(config: AppConfig): AppConfig {
     mcp_summary_prefix_scan_pages: config.mcp_summary_prefix_scan_pages,
     mcp_list_page_size: config.mcp_list_page_size,
     mcp_list_max_page_size: config.mcp_list_max_page_size,
+  };
+}
+
+/**
+ * What GET would answer right after a successful save: the saved document under the version
+ * the server gave it. The page goes on from it without waiting for another request.
+ * `previous` supplies what a save never carries. Typed secrets are left out, as in GET.
+ */
+export function publishedConfig(
+  previous: AppConfig,
+  saved: AppConfig,
+  generation: string,
+): AppConfig {
+  const before = new Map(previous.roles.map((role) => [role.name, role]));
+  return {
+    ...previous,
+    ...saved,
+    generation,
+    roles: [
+      ...previous.roles.filter((role) => role.managed_by_env),
+      ...saved.roles.map((role) => publishedRole(before.get(role.name), role)),
+    ],
+  };
+}
+
+function publishedRole(before: AppRole | undefined, saved: AppRole): AppRole {
+  if (
+    before &&
+    JSON.stringify(writableRole(before)) === JSON.stringify(saved)
+  ) {
+    return before;
+  }
+  const {
+    secret_access_key: _secret,
+    sse_kms_key_id,
+    sse_kms_key_id_clear,
+    ...role
+  } = saved;
+  const keyIdKept =
+    before?.sse_kms_key_id_set === true && sse_kms_key_id_clear !== true;
+  return {
+    ...role,
+    ...(role.sse_type === "SSE-KMS" && (sse_kms_key_id || keyIdKept)
+      ? { sse_kms_key_id_set: true }
+      : {}),
+    ...(before?.sse_key_from_env ? { sse_key_from_env: true } : {}),
+    // The server accepts a new or changed role only when it can be used.
+    available: true,
+    sse_approved: before?.sse_approved ?? false,
   };
 }

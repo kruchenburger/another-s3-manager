@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { getConfig, saveConfig } from "@/features/admin/api/adminApi";
+import { publishedConfig } from "@/features/admin/api/configShape";
 import { meQueryKey } from "@/features/auth/hooks/useMe";
 import { configQueryKey } from "@/hooks/useConfig";
 import type { AppConfig } from "@/types/api";
@@ -24,8 +25,17 @@ export function useSaveConfig(generation?: string | null) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (config: AppConfig) => saveConfig(config, generation),
-    onSuccess: () => {
-      const reloaded = qc.invalidateQueries({ queryKey: adminConfigQueryKey });
+    onSuccess: (response, saved) => {
+      // The save itself says which version is current now, so the page never depends on
+      // the refetch below to leave the previous one.
+      const published = response?.generation;
+      if (published) {
+        qc.setQueryData<AppConfig>(
+          adminConfigQueryKey,
+          (previous) => previous && publishedConfig(previous, saved, published),
+        );
+      }
+      qc.invalidateQueries({ queryKey: adminConfigQueryKey });
       // /api/me surfaces config-derived flags (currently disable_deletion;
       // future flags too). Invalidate so the FileBrowser disable-Delete UX
       // and any other useMe consumers reflect the new config without a
@@ -37,9 +47,6 @@ export function useSaveConfig(generation?: string | null) {
       // preview_text_extensions). Without this, those changes stay stale in an
       // open file-browser tab until useConfig's staleTime expires.
       qc.invalidateQueries({ queryKey: configQueryKey });
-      // A configuration with versions stays "saving" until the saved one is loaded:
-      // an edit based on the previous version would conflict with this very save.
-      return generation != null ? reloaded : undefined;
     },
   });
 }

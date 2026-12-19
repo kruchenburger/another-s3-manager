@@ -1,5 +1,8 @@
 import { describe, it, expect } from "vitest";
-import { toWritableConfig } from "@/features/admin/api/configShape";
+import {
+  publishedConfig,
+  toWritableConfig,
+} from "@/features/admin/api/configShape";
 import type { AppConfig } from "@/types/api";
 
 const config = {
@@ -77,6 +80,69 @@ describe("toWritableConfig with versions", () => {
 
   it("sends no version for config.json", () => {
     expect(toWritableConfig(config)).not.toHaveProperty("schema_version");
+  });
+});
+
+describe("publishedConfig", () => {
+  const before = {
+    ...config,
+    schema_version: 2,
+    generation: "7",
+    data_dir: "/app/data",
+    roles: [
+      { name: "local", type: "default", managed_by_env: true },
+      {
+        name: "Broken",
+        type: "azure",
+        available: false,
+        unavailable_code: "ROLE_INVALID",
+      },
+      {
+        name: "Keys",
+        type: "credentials",
+        access_key_id: "K",
+        sse_type: "SSE-KMS",
+        sse_kms_key_id_set: true,
+        available: false,
+        unavailable_code: "ROLE_CREDENTIAL_UNAVAILABLE",
+        sse_approved: false,
+      },
+      { name: "Gone", type: "default", available: true },
+    ],
+  } as unknown as AppConfig;
+
+  it("is the saved document under its new version, without the typed secret", () => {
+    const sent = toWritableConfig(before);
+    const saved = {
+      ...sent,
+      max_client_load: 5,
+      roles: sent.roles
+        .filter((role) => role.name !== "Gone")
+        .map((role) =>
+          role.name === "Keys" ? { ...role, secret_access_key: "typed" } : role,
+        ),
+    };
+    const after = publishedConfig(before, saved, "8");
+    expect(after).toMatchObject({
+      generation: "8",
+      max_client_load: 5,
+      data_dir: "/app/data",
+    });
+    expect(after.roles).toEqual([
+      before.roles[0],
+      // Untouched, so still unusable.
+      before.roles[1],
+      {
+        name: "Keys",
+        type: "credentials",
+        access_key_id: "K",
+        sse_type: "SSE-KMS",
+        sse_kms_key_id_set: true,
+        available: true,
+        sse_approved: false,
+      },
+    ]);
+    expect(JSON.stringify(after)).not.toContain("typed");
   });
 });
 

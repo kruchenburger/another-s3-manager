@@ -30,6 +30,14 @@ const conflict = () =>
     },
   });
 
+const outage = () =>
+  new ApiError(503, "Service Unavailable", {
+    detail: {
+      code: "CONFIG_UNAVAILABLE",
+      message: "The configuration is unavailable.",
+    },
+  });
+
 const files = {
   name: "Files",
   type: "default",
@@ -79,6 +87,10 @@ function stored(
 }
 
 function open(path: string) {
+  return openWithClient(path).user;
+}
+
+function openWithClient(path: string) {
   const qc = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
@@ -97,7 +109,7 @@ function open(path: string) {
       </MantineProvider>
     </QueryClientProvider>,
   );
-  return userEvent.setup();
+  return { user: userEvent.setup(), client: qc };
 }
 
 const maxLoad = () =>
@@ -137,13 +149,16 @@ describe("settings with versions", () => {
       await screen.findByText("Settings are stored in the database."),
     ).toBeInTheDocument();
     expect(
-      screen.getByText(/Controlled by the operator\. Use asm config set/),
+      // Mantine renders the panels of inactive tabs a moment later.
+      await screen.findByText(
+        /Controlled by the operator\. Use asm config set/,
+      ),
     ).toBeInTheDocument();
   });
 
   it("saves over the version it was loaded with", async () => {
     vi.mocked(getConfig).mockResolvedValue(stored());
-    vi.mocked(saveConfig).mockResolvedValue(undefined);
+    vi.mocked(saveConfig).mockResolvedValue({ generation: "8" });
     await editAndSave();
     await waitFor(() => expect(saveConfig).toHaveBeenCalledTimes(1));
     const [config, generation] = vi.mocked(saveConfig).mock.calls[0]!;
@@ -199,7 +214,7 @@ describe("settings with versions", () => {
       stored({ generation: "8", max_client_load: 900 }),
     );
     vi.mocked(saveConfig).mockRejectedValueOnce(conflict());
-    vi.mocked(saveConfig).mockResolvedValue(undefined);
+    vi.mocked(saveConfig).mockResolvedValue({ generation: "8" });
     const user = await editAndSave();
 
     const dialog = await screen.findByRole("dialog", {
@@ -228,15 +243,53 @@ describe("settings with versions", () => {
     expect(vi.mocked(saveConfig).mock.calls[1]![1]).toBe("8");
   });
 
-  it("offers Retry instead of a form when the configuration can't be loaded", async () => {
-    vi.mocked(getConfig).mockRejectedValueOnce(
-      new ApiError(503, "Service Unavailable", {
-        detail: {
-          code: "CONFIG_UNAVAILABLE",
-          message: "The configuration is unavailable.",
-        },
-      }),
+  it("goes on from the saved version even when reloading it fails", async () => {
+    vi.mocked(getConfig).mockResolvedValueOnce(stored());
+    vi.mocked(getConfig).mockRejectedValue(new TypeError("Failed to fetch"));
+    vi.mocked(saveConfig).mockResolvedValueOnce({ generation: "8" });
+    vi.mocked(saveConfig).mockResolvedValue({ generation: "9" });
+    const user = await editAndSave();
+    await waitFor(() => expect(getConfig).toHaveBeenCalledTimes(2));
+    expect(await maxLoad()).toHaveValue("500");
+
+    const input = await maxLoad();
+    await user.clear(input);
+    await user.type(input, "600");
+    await user.click(screen.getByRole("button", { name: "Save settings" }));
+    await waitFor(() => expect(saveConfig).toHaveBeenCalledTimes(2));
+    const [config, generation] = vi.mocked(saveConfig).mock.calls[1]!;
+    expect(generation).toBe("8");
+    expect(config.max_client_load).toBe(600);
+  });
+
+  it("hides the form during an outage and brings the draft back with its own version", async () => {
+    vi.mocked(getConfig).mockResolvedValueOnce(stored());
+    vi.mocked(getConfig).mockRejectedValueOnce(outage());
+    vi.mocked(getConfig).mockResolvedValue(
+      stored({ generation: "8", max_client_load: 900 }),
     );
+    vi.mocked(saveConfig).mockResolvedValue({ generation: "9" });
+    const { user, client } = openWithClient("/admin/settings");
+    const input = await maxLoad();
+    await user.clear(input);
+    await user.type(input, "500");
+    void client.invalidateQueries();
+
+    expect(
+      await screen.findByText("The configuration is unavailable."),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Save settings" }),
+    ).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await maxLoad()).toHaveValue("500");
+    await user.click(screen.getByRole("button", { name: "Save settings" }));
+    await waitFor(() => expect(saveConfig).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(saveConfig).mock.calls[0]![1]).toBe("7");
+  });
+
+  it("offers Retry instead of a form when the configuration can't be loaded", async () => {
+    vi.mocked(getConfig).mockRejectedValueOnce(outage());
     vi.mocked(getConfig).mockResolvedValue(stored());
     const user = open("/admin/settings");
     expect(
@@ -304,7 +357,7 @@ describe("bucket access of a role", () => {
 
   it("asks before it takes every bucket away, and sends an empty list", async () => {
     vi.mocked(getConfig).mockResolvedValue(stored());
-    vi.mocked(saveConfig).mockResolvedValue(undefined);
+    vi.mocked(saveConfig).mockResolvedValue({ generation: "8" });
     const user = open("/admin/roles/Files");
     await user.click(await screen.findByRole("radio", { name: "No buckets" }));
     const dialog = await screen.findByRole("dialog", {
@@ -339,7 +392,7 @@ describe("bucket access of a role", () => {
 
   it("sends null for every bucket", async () => {
     vi.mocked(getConfig).mockResolvedValue(stored());
-    vi.mocked(saveConfig).mockResolvedValue(undefined);
+    vi.mocked(saveConfig).mockResolvedValue({ generation: "8" });
     const user = open("/admin/roles/Files");
     await user.click(await screen.findByRole("radio", { name: "All buckets" }));
     await user.click(screen.getByRole("button", { name: /^save/i }));
@@ -388,7 +441,7 @@ describe("roles with versions", () => {
 
   it("sends an unusable role back as received when another one is saved", async () => {
     vi.mocked(getConfig).mockResolvedValue(stored({ roles: [files, broken] }));
-    vi.mocked(saveConfig).mockResolvedValue(undefined);
+    vi.mocked(saveConfig).mockResolvedValue({ generation: "8" });
     const user = open("/admin/roles/Files");
     const description = await screen.findByLabelText("Description");
     await user.clear(description);
@@ -415,7 +468,7 @@ describe("roles with versions", () => {
 
   it("lets only the three open fields of an approved connection change", async () => {
     vi.mocked(getConfig).mockResolvedValue(stored({ roles: [approved] }));
-    vi.mocked(saveConfig).mockResolvedValue(undefined);
+    vi.mocked(saveConfig).mockResolvedValue({ generation: "8" });
     const user = open("/admin/roles/Sealed");
     expect(
       await screen.findByText(/The operator approved this connection/),
@@ -477,6 +530,28 @@ describe("roles with versions", () => {
     expect(screen.getByRole("button", { name: /^save/i })).toBeEnabled();
   });
 
+  it("locks an open role form during an outage and keeps its draft", async () => {
+    vi.mocked(getConfig).mockResolvedValueOnce(stored());
+    vi.mocked(getConfig).mockRejectedValueOnce(outage());
+    vi.mocked(getConfig).mockResolvedValue(stored());
+    const { user, client } = openWithClient("/admin/roles/Files");
+    const description = await screen.findByLabelText("Description");
+    await user.clear(description);
+    await user.type(description, "draft");
+    void client.invalidateQueries();
+
+    expect(
+      await screen.findByText("The configuration is unavailable."),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText("Description")).toBeDisabled();
+    expect(screen.getByRole("button", { name: /^save/i })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() =>
+      expect(screen.getByLabelText("Description")).toBeEnabled(),
+    );
+    expect(screen.getByLabelText("Description")).toHaveValue("draft");
+  });
+
   it("does not retry a refused deletion", async () => {
     vi.mocked(getConfig).mockResolvedValueOnce(stored());
     vi.mocked(getConfig).mockResolvedValue(stored({ generation: "8" }));
@@ -518,7 +593,7 @@ describe("config.json, without versions", () => {
         roles: [{ name: "Files", type: "default", allowed_buckets: [] }],
       }),
     );
-    vi.mocked(saveConfig).mockResolvedValue(undefined);
+    vi.mocked(saveConfig).mockResolvedValue({});
     const user = open("/admin/roles/Files");
     const description = await screen.findByLabelText("Description");
     expect(

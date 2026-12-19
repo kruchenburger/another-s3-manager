@@ -13,6 +13,10 @@ export type ConflictDialog = "conflict" | "discard" | null;
 const isConflict = (error: unknown): boolean =>
   getErrorCode(error) === "CONFIG_CONFLICT";
 
+/** The server answers, but has no usable configuration. */
+const isOutage = (error: unknown): boolean =>
+  getErrorCode(error)?.startsWith("CONFIG_") === true;
+
 /**
  * The configuration an admin page edits, and the only way the page saves it.
  *
@@ -36,6 +40,10 @@ export function useConfigEditor(editing: boolean) {
   // Moves on every deliberate reload: the page drops its draft when it changes.
   const [revision, setRevision] = useState(0);
   const stale = refused !== null && config?.generation === refused;
+  // With versions and a loaded document only the server saying "unavailable" closes the
+  // page: after a lost connection the version still protects the next save.
+  const error =
+    config?.generation != null && !isOutage(query.error) ? null : query.error;
 
   const submit = (
     next: AppConfig,
@@ -43,7 +51,11 @@ export function useConfigEditor(editing: boolean) {
     onSuccess?: () => void,
     onConflict?: () => void,
   ): void => {
-    if (stale) return;
+    if (error) return;
+    if (stale) {
+      setDialog("conflict");
+      return;
+    }
     runWithToasts(save, next, successMessage, onSuccess, {
       handled: isConflict,
       onError: (error) => {
@@ -77,9 +89,11 @@ export function useConfigEditor(editing: boolean) {
   return {
     config,
     isLoading: query.isLoading,
-    // A failed background refetch must not take an open draft away.
-    error: pinned ? null : query.error,
+    error,
+    /** A draft is open: an error hides or locks its form, but must not drop it. */
+    draftKept: pinned,
     retry: () => void query.refetch(),
+    retrying: query.isFetching,
     submit,
     saving: save.isPending,
     /** A page with versions locks its fields while a save is on its way. */
