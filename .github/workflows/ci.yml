@@ -554,6 +554,17 @@ jobs:
           docker run --rm -v "$volume:/app/data" --entrypoint asm asm:pr-check \
             db downgrade --to "$ROLLBACK_DB_REVISION" --yes | tee "$lists/downgrade"
           grep -Fxq 'Dropped: app_config.' "$lists/downgrade"
+          # The fixture's OAuth grant must survive the downgrade and the start of the base.
+          check_grant() { # check_grant <moment>
+            local rows
+            rows=$(docker run --rm -v "$volume:/app/data" --entrypoint python asm:pr-check -c \
+              'import sqlite3; print(sqlite3.connect("/app/data/another_s3_manager.db").execute("SELECT count(*) FROM oauth_grants").fetchone()[0])')
+            if [ "$rows" != 1 ]; then
+              echo "::error::expected the seeded OAuth grant $1, found $rows"
+              exit 1
+            fi
+          }
+          check_grant "after the downgrade"
 
           # Bases older than 1.7.0 refuse 1.7 config keys (admit, email_linking):
           # prove the refusal, then apply the documented downgrade transform.
@@ -602,6 +613,7 @@ jobs:
           fi
 
           start_image "$image"
+          check_grant "after $image started"
           login admin "$ADMIN_PASSWORD" >/dev/null
           login pending "$password" >/dev/null
           # The merged account's PAT still authenticates by bearer. MCP checks the
