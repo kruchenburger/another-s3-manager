@@ -7,13 +7,14 @@ from another_s3_manager.configuration import document
 from tests.settings_store import merge_update, prepare_update
 
 
-def test_second_security_merge_is_not_a_noop_when_clearing_and_switching_mode():
+def test_second_security_merge_is_a_noop_when_clearing_and_switching_mode():
     old = [{"name": "a", "sse_type": "SSE-KMS", "sse_kms_key_id": "alias/old"}]
     roles = [{"name": "a", "sse_type": "SSE-S3", "sse_kms_key_id": "", "sse_kms_key_id_clear": True}]
     config.merge_role_security_fields(roles, old)
     assert "sse_kms_key_id" not in roles[0]
-    with pytest.raises(KeyError, match="sse_kms_key_id"):
-        config.merge_role_security_fields(roles, old)
+    merged = [dict(roles[0])]
+    config.merge_role_security_fields(roles, old)
+    assert roles == merged
 
 
 @pytest.mark.parametrize(
@@ -52,32 +53,20 @@ def test_second_security_merge_is_not_a_noop_when_clearing_and_switching_mode():
             400,
             "Role must have 'name' and 'type'",
         ),
-        (
-            {
-                "roles": [
-                    {
-                        "name": "a",
-                        "type": "default",
-                        "sse_type": "SSE-S3",
-                        "sse_kms_key_id": "",
-                        "sse_kms_key_id_clear": True,
-                    }
-                ]
-            },
-            None,
-            "sse_kms_key_id",
-        ),
     ],
 )
 def test_the_first_error_is_the_answer(payload, status, detail):
     old = {"roles": [{"name": "a", "type": "default", "sse_type": "SSE-KMS", "sse_kms_key_id": "alias/old"}]}
-    # A contradictory clear-and-switch is not a rule violation: it has no status of its own.
-    with pytest.raises(config.ConfigUpdateError if status else KeyError) as error:
+    with pytest.raises(config.ConfigUpdateError) as error:
         prepare_update(payload, old)
-    if status:
-        assert (error.value.status_code, error.value.detail) == (status, detail)
-    else:
-        assert error.value.args == (detail,)
+    assert (error.value.status_code, error.value.detail) == (status, detail)
+
+
+def test_clearing_the_key_id_while_switching_kms_off_is_no_contradiction():
+    old = {"roles": [{"name": "a", "type": "default", "sse_type": "SSE-KMS", "sse_kms_key_id": "alias/old"}]}
+    role = {"name": "a", "type": "default", "sse_type": "SSE-S3", "sse_kms_key_id": "", "sse_kms_key_id_clear": True}
+    (saved,) = prepare_update({"roles": [role]}, old)["roles"]
+    assert saved["sse_type"] == "SSE-S3" and not saved.keys() & {"sse_kms_key_id", "sse_kms_key_id_clear"}
 
 
 def test_prepare_resolves_only_missing_limits_and_normalizes_the_private_copy(monkeypatch):

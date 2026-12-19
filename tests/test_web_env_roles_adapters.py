@@ -338,15 +338,6 @@ def test_startup_refuses_unstorable_names_on_server(monkeypatch, tmp_path, main_
         set_env(monkeypatch, {**LOCAL, "S3_1_NAME": name})
     elif source == "file":
         config.CONFIG_FILE.write_text(json.dumps({"roles": [{"type": "default", "name": name}]}))
-        # SQLite can't run the server's locking statement, so the pretended server begins after it.
-        monkeypatch.setattr(database.get_engine().dialect, "name", "sqlite")
-        activate = config.activate
-
-        def activated(clear_clients):
-            activate(clear_clients)
-            monkeypatch.setattr(database.get_engine().dialect, "name", "mysql")
-
-        monkeypatch.setattr(config, "activate", activated)
     else:
         set_env(
             monkeypatch,

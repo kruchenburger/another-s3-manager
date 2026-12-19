@@ -12,8 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Settings move from `config.json` into the database.** The first start imports a
   writable `config.json` and renames it to `config.json.migrated.bak`. Editing the
   file afterwards changes nothing: use the admin pages or `asm config`. Accounts and
-  role grants stay as they are. A file that can't be imported stops the start and
-  names the reason; nothing is changed, so 1.8 still starts on the same data.
+  role grants stay as they are. A file that can't be imported, or a configuration key that
+  can't be read or created, stops the start before the database changes, so 1.8 still starts
+  on the same data. If the start stops after the database was upgraded, the message names the
+  command that goes back.
 - **A read-only `config.json` stays in charge** (managed mode), for example a mounted
   ConfigMap. ASM follows its changes without a restart and never writes it; the admin
   pages only show it. A file that becomes invalid or disappears is never replaced by
@@ -23,8 +25,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **New installations refuse storage on private addresses** until
   `ASM_ALLOWED_STORAGE_ORIGINS` lists them, for example `http://minio:9000`.
 - **Upgraded installations keep access to private addresses**, with a warning in the
-  log and on the Settings page. Set `ASM_ALLOWED_STORAGE_ORIGINS`, or run
-  `asm config apply --endpoint-default strict`, to end it.
+  log and on the Settings page. To end it, set `ASM_ALLOWED_STORAGE_ORIGINS`, or run
+  `asm config apply --from FILE --if-generation N --endpoint-default strict` (`--force` instead of
+  `--if-generation N` skips the check for newer changes). In managed mode only
+  `ASM_ALLOWED_STORAGE_ORIGINS` ends it. Switching to managed mode, or going back to 1.8 and
+  upgrading again, allows private addresses again on an upgraded installation.
 - **An empty `allowed_buckets` list means No buckets** in settings with
   `"schema_version": 2`. In a `config.json` without it `[]` still means every bucket, and the
   import keeps that meaning. A script that saves settings without `schema_version` is refused
@@ -38,14 +43,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ASM_CONFIG_KEY_FILE`. Without the key, only the roles that hold a credential stop working.
 - **Downloads of the settings in the browser contain no credentials.** A complete copy is
   `asm config export --include-secrets`.
-- **A `data_dir` in `config.json` that names another directory stops the start.** Set
-  `DATA_DIR` to the line that the message shows before you upgrade.
+- **Without `DATA_DIR`, a `data_dir` in `config.json` that names another directory stops the
+  start.** Set `DATA_DIR` to the line that the message shows before you upgrade.
+- **ASM stops when its data directory can't be written to any more.** Without `DATA_DIR` it
+  used to continue in another directory, with an empty database. Restore the access or set
+  `DATA_DIR`.
+- **A `config.json` inside the application package is used for the first start only.** If
+  `S3_FILE_MANAGER_CONFIG` names a file that later disappears, the one in the package no longer
+  replaces it.
+- **Scripts that call `/api/config`:** the `detail` of a `CONFIG_INVALID` answer is now an object
+  with `code` and `message`, not a text. A body that is not valid JSON answers 400
+  `CONFIG_INVALID_JSON` instead of 422. A change of a setting that only the operator may change
+  answers 422 `CONFIG_OPERATOR_ONLY`, and every save in managed mode 403 `CONFIG_MANAGED`.
 - **Changing the mode and maintenance of the key need downtime**: stop ASM for
   `asm config switch-mode`, `rekey` and `recover`.
 - **Going back to 1.8** needs a current plaintext export and a schema downgrade, both
   with the new image and ASM stopped: `asm config prepare-rollback --to 1.8 --output FILE`, then
-  `asm db downgrade --to c180a001 --config-file FILE`. See
-  [Going back](docs/database.md#going-back).
+  `asm db downgrade --to c180a001 --config-file FILE`. Start 1.8 with
+  `S3_FILE_MANAGER_CONFIG` set to that file, and with `ASM_ALLOWED_STORAGE_ORIGINS` as
+  `prepare-rollback` prints it (`none`, or your list) if private addresses were refused: 1.8
+  allows them by default. See [Going back](docs/database.md#going-back).
 
 ### Added
 
@@ -56,7 +73,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **No buckets** is a choice of its own in the role form, next to All buckets and
   Selected buckets.
 - A managed file can take credentials from the environment: write `${NAME}` as the
-  value of `secret_access_key`.
+  value of `access_key_id`, `secret_access_key` or `sse_kms_key_id`.
 - The plaintext `config.json.migrated.bak` is private (0600), and the Settings page warns until
   you secure or remove it.
 

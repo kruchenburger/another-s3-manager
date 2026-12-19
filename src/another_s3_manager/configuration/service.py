@@ -13,8 +13,9 @@ import json
 import logging
 import os
 import threading
+import traceback
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -50,6 +51,7 @@ class ConfigurationFile(document.UpdateEnvironment, Protocol):
     """
 
     CONFIG_FILE: Path
+    LEGACY_CONFIG_FILE: Path
     # The managed file as it was loaded last; None until that worked, and again after it failed.
     _managed: "ManagedFile | None"
     # Advances when a load publishes changed content or the file becomes unusable; never stored.
@@ -62,6 +64,7 @@ class ConfigurationFile(document.UpdateEnvironment, Protocol):
     def load_config(self, force_reload: bool = False) -> Dict[str, Any]: ...
     def storage_endpoint_policy(self) -> Any: ...  # accounts.EndpointPolicy
     def customer_key_problem(self, role: Dict[str, Any], /) -> str | None: ...
+    def follow_source(self, control: control_record.ControlRecord, /) -> None: ...
     def _get_default_config(self) -> Dict[str, Any]: ...
     def _migrate_config(self, config: Dict[str, Any], /) -> None: ...
 
@@ -102,12 +105,24 @@ class Snapshot(dict[str, Any]):
         check: Callable[[Authority, Session], None],
         unavailable_roles: dict[str, tuple[str, str]] | None = None,
         stored: StoredState | None = None,
+        hold: Callable[[Authority], AbstractContextManager] | None = None,
     ):
         super().__init__(config)
         self.authority = authority
         self.unavailable_roles = unavailable_roles or {}
         self.stored = stored
         self._check = check
+        self._hold = hold
+
+    def hold(self) -> AbstractContextManager:
+        """Around a write decided on this configuration, entered before its transaction starts.
+
+        A managed file is compared here, because an edit tells nobody: `access.ConfigurationChanged`
+        when it was edited or can't be used any more. Inside the block this process follows no newer
+        one. The stored configuration needs nothing here: `recheck` reads its generation. The
+        caller holds `access.role_grants_lock`.
+        """
+        return nullcontext() if self._hold is None else self._hold(self.authority)
 
     def recheck(self, session: Session) -> None:
         """Raise `access.ConfigurationChanged` when this is no longer the published configuration.
@@ -120,7 +135,8 @@ class Snapshot(dict[str, Any]):
         self._check(self.authority, session)
 
     def __deepcopy__(self, memo: dict) -> "Snapshot":
-        return Snapshot(deepcopy(dict(self), memo), self.authority, self._check, self.unavailable_roles, self.stored)
+        config = deepcopy(dict(self), memo)
+        return Snapshot(config, self.authority, self._check, self.unavailable_roles, self.stored, self._hold)
 
 
 def load(source: ConfigurationFile, force_reload: bool = False) -> Dict[str, Any]:
@@ -137,8 +153,10 @@ def current(source: ConfigurationFile) -> Snapshot:
     difference costs a reload.
     """
     stored = source._database_configuration
-    if stored is not None:
-        return stored.current()
+    return _current_managed(source) if stored is None else stored.current()
+
+
+def _current_managed(source: ConfigurationFile) -> Snapshot:
     authority = Authority("managed", source._config_revision)
     managed = source._managed
     try:
@@ -220,7 +238,12 @@ def load_managed(source: ConfigurationFile, force_reload: bool = False) -> Dict[
                 # No decision made with the older settings may commit any more.
                 source._managed = None
                 source._config_revision += 1
-                logger.error("The managed configuration can't be used, so nothing that needs it works: %s", error)
+                # The path is for the log only: the web and MCP answer with the reason alone.
+                logger.error(
+                    "The managed configuration file %s can't be used, so nothing that needs it works: %s",
+                    source.CONFIG_FILE,
+                    str(error),  # the log filter hides what an exception object says
+                )
             raise
         for role in config["roles"]:
             if "allow_delete" in role and type(role["allow_delete"]) is not bool:
@@ -266,14 +289,28 @@ def managed_settings(
     return config, resolved
 
 
-def check_managed_roles_encryption(source: ConfigurationFile) -> None:
-    """ValueError for unsafe encryption in the managed file; any other problem is not reported here."""
+def check_managed_roles(source: ConfigurationFile) -> None:
+    """What a managed file may not hold when ASM starts.
+
+    StoredNameInvalid for a role name this database can't store. ValueError for unsafe or malformed
+    encryption: an HTTP endpoint, certificate checks off, a wrong key length, two roles with one
+    variable, an invalid value. A missing customer key is none of these: that role refuses its
+    requests. Any other invalid content isn't reported here: it answers with its reason until it is fixed.
+    """
     try:
         parsed = _parse_managed(_read_managed_content(source.CONFIG_FILE))
         config, _ = document.resolve_references(parsed.config, os.environ)
     except (document.ConfigInvalid, document.DocumentError):
         return
+    _check_role_names(config["roles"])
     source.check_roles_encryption(config["roles"])
+
+
+def _check_role_names(roles: list) -> None:
+    for role in roles:
+        name = role.get("name")
+        if isinstance(name, str) and (problem := access.stored_name_problem(name)):
+            raise document.StoredNameInvalid(f"Role name {problem}")
 
 
 def validate_file_settings(source: ConfigurationFile, config: Dict[str, Any]) -> None:
@@ -282,10 +319,7 @@ def validate_file_settings(source: ConfigurationFile, config: Dict[str, Any]) ->
         access.oidc_settings(config)
         access.mcp_oauth_settings(config)
         document.check_env_role_conflicts(config, source.env_bootstrap())
-        for role in config.get("roles", []):
-            name = role.get("name")
-            if isinstance(name, str) and (problem := access.stored_name_problem(name)):
-                raise document.StoredNameInvalid(f"Role name {problem}")
+        _check_role_names(config.get("roles", []))
         document.normalize_allowed_buckets(config.get("roles", []))
         source.check_roles_encryption(config.get("roles", []))
     except ValueError as error:
@@ -309,7 +343,19 @@ def _managed_snapshot(source: ConfigurationFile, managed: ManagedFile, authority
         if source._config_revision != seen.value:
             raise access.ConfigurationChanged
 
-    return Snapshot(document.with_env_roles(managed.config, source.env_bootstrap()), authority, check)
+    @contextmanager
+    def hold(seen: Authority) -> Iterator[None]:
+        with source._config_lock:
+            try:
+                now = _current_managed(source).authority
+            except document.ConfigInvalid:
+                now = None  # the next attempt reads the file again and says what is wrong with it
+            if now != seen:
+                raise access.ConfigurationChanged
+            yield
+
+    config = document.with_env_roles(managed.config, source.env_bootstrap())
+    return Snapshot(config, authority, check, hold=hold)
 
 
 def redacted_export(source: ConfigurationFile) -> str:
@@ -579,7 +625,7 @@ class DatabaseConfiguration:
             logger.error("The stored configuration can't be read (%s)", type(error).__name__)
             raise document.ConfigUnavailable("the database can't be read") from None
         except document.ConfigUnavailable as error:
-            logger.error("The stored configuration was refused: %s", error)
+            logger.error("The stored configuration was refused: %s", str(error))
             raise
         try:
             self._install(loaded)
@@ -600,7 +646,7 @@ class DatabaseConfiguration:
         try:
             return protection.read_key_ring(self._key_source)
         except protection.KeySourceError as error:
-            logger.error("The configuration key can't be used: %s", error)
+            logger.error("The configuration key can't be used: %s", str(error))
             return None
 
     def _open(self, stored: _Stored) -> _Loaded:
@@ -665,7 +711,7 @@ class DatabaseConfiguration:
         """
 
         def prepare(stored: document.StoredDocument, ring: protection.KeyRing | None) -> Change:
-            opened = protection.open_document(stored, ring)
+            opened = _with_customer_keys(self._source, protection.open_document(stored, ring))
             candidate = document.prepare_web_publication(
                 new,
                 stored.config,
@@ -680,12 +726,20 @@ class DatabaseConfiguration:
                 protection.protect_update(dict(candidate), stored, ring), tuple(candidate.removed_mapping_rules)
             )
 
-        return self.publish(
-            prepare,
-            expected_generation=expected_generation,
-            updated_by=f"user:{int(actor['id'])}",
-            check_writer=lambda session: access.require_current_admin(session, actor),
-        )
+        try:
+            return self.publish(
+                prepare,
+                expected_generation=expected_generation,
+                updated_by=f"user:{int(actor['id'])}",
+                check_writer=lambda session: access.require_current_admin(session, actor),
+            )
+        except (document.DocumentError, document.ConfigInvalid, document.ConfigUpdateError, access.AccessDenied):
+            raise
+        except Exception as error:
+            # A defect of ASM. Its text may quote the settings, so the log gets the place only.
+            at = traceback.extract_tb(error.__traceback__)[-1]
+            logger.error("The configuration could not be saved (%s in %s:%s)", type(error).__name__, at.name, at.lineno)
+            raise document.DocumentError("CONFIG_SAVE_FAILED", "an unexpected error") from None
 
     def publish(
         self,
@@ -751,8 +805,10 @@ class DatabaseConfiguration:
         except (SQLAlchemyError, database.DatabaseError):
             raise document.ConfigUnavailable("the database can't be read") from None
 
-    def initialize(self, stored: document.StoredDocument | None, imported: dict | None = None) -> bool:
+    def initialize(self, stored: document.StoredDocument | None, origin_file: dict | None = None) -> bool:
         """Record the first authority: `stored` as generation 1, or managed mode without a document.
+
+        `origin_file` is what the control record remembers about the adopted file.
 
         Grants stay as they are: every name keeps the users it already has. False, with nothing
         changed, when another process was faster.
@@ -772,23 +828,23 @@ class DatabaseConfiguration:
                 session.execute(
                     insert(AppConfig).values(id=1, document=text, schema_version=document.SCHEMA_VERSION, **stamp)
                 )
-            control = replace(state.control, mode="managed" if stored is None else "database", source=imported)
+            control = replace(state.control, mode="managed" if stored is None else "database", source=origin_file)
             session.execute(update(AppConfig).where(AppConfig.id == 0).values(control=control.dump(), **stamp))
         logger.info(
             "Configuration initialized mode=%s generation=%d origin=%s", control.mode, generation, control.origin
         )
         return True
 
-    def record_retirement(self, imported: dict, retirement: str) -> None:
-        """Remember what happened to the imported file. Not a change of the configuration."""
-        if imported["retirement"] == retirement:
+    def record_source(self, seen: dict, source: dict | None) -> None:
+        """Remember what became of the adopted file. Not a change of the configuration."""
+        if seen == source:
             return
         with self._writing() as writer:
             state = _read_state(writer.session)
-            if state.control.source != imported:
+            if state.control.source != seen:
                 return
             writer.written = True
-            control = replace(state.control, source={**imported, "retirement": retirement})
+            control = replace(state.control, source=source)
             writer.session.execute(update(AppConfig).where(AppConfig.id == 0).values(control=control.dump()))
 
     @contextmanager
@@ -842,6 +898,11 @@ class DatabaseConfiguration:
             return protection.ring_for_new_values(stored, ring, self._key_source)
         except protection.KeySourceError as error:
             raise document.DocumentError("CONFIG_KEY_UNAVAILABLE", str(error)) from None
+
+
+def imported_file(source: ConfigurationFile, control: control_record.ControlRecord) -> Path:
+    """The file the first configuration was imported from."""
+    return source.LEGACY_CONFIG_FILE if control.from_package else source.CONFIG_FILE
 
 
 def _with_customer_keys(source: ConfigurationFile, opened: protection.OpenedDocument) -> protection.OpenedDocument:
@@ -1035,9 +1096,11 @@ class Console:
         try:
             database.get_engine(existing=True)
             with database.session_scope() as session:
-                return _read_state(session)
+                state = _read_state(session)
         except (SQLAlchemyError, database.DatabaseError):
             raise document.ConfigUnavailable("the database can't be read") from None
+        self._source.follow_source(state.control)
+        return state
 
     def _database_state(self, expected_generation: int | None = None) -> tuple[_State, document.StoredDocument]:
         """The stored configuration a command changes; refused in every other mode."""
@@ -1137,7 +1200,8 @@ class Console:
             result["warnings"].append(f"{self._source.CONFIG_FILE} is ignored: the database holds the configuration.")
         if mode == "database":
             result["warnings"] += [
-                f"{PLAINTEXT_LEFT} File: {path}" for path in plaintext_leftovers(self._source.CONFIG_FILE)
+                f"{PLAINTEXT_LEFT} File: {path}"
+                for path in plaintext_leftovers(imported_file(self._source, state.control))
             ]
         return result
 
@@ -1223,7 +1287,17 @@ class Console:
         """The complete configuration as the config.json ASM 1.8 reads, secrets in plain text."""
         state = self._state()
         config, resolved = self._rollback_settings(state)
-        return Export(document.dump_rollback(config), state.generation, document.secret_fields(config), resolved)
+        opened = None if state.document is None else protection.open_document(state.document, self._ring())
+        policy = self._endpoint_policy(state.control, opened)
+        warnings: tuple[str, ...] = ()
+        if policy["effective"] == "strict":
+            origins = ",".join(policy["allowed_origins"]) or "none"
+            warnings = (
+                "ASM 1.8 allows storage on private addresses unless its environment forbids it. To keep them refused, "
+                f"start it with ASM_ALLOWED_STORAGE_ORIGINS={origins}",
+            )
+        secrets = document.secret_fields(config)
+        return Export(document.dump_rollback(config), state.generation, secrets, resolved, warnings)
 
     def _rollback_settings(self, state: _State) -> tuple[dict, tuple[tuple[str, str], ...]]:
         resolved: tuple[tuple[str, str], ...] = ()
@@ -1270,6 +1344,7 @@ class Console:
         already marked the table or moved the revision.
         """
         state = _state_of(query(_ROWS_SQL), finishing=True)
+        self._source.follow_source(state.control)
         _require_generation(state, expected_generation)
         config, _ = self._rollback_settings(state)
         limit = document.MAX_STORED_BYTES
@@ -1389,7 +1464,7 @@ class Console:
         config = self._with_defaults(parsed.config) if parsed.legacy else parsed.config
 
         def prepare(stored: document.StoredDocument, ring: protection.KeyRing | None, new_ring: _NewRing) -> Change:
-            opened = protection.open_document(stored, ring)
+            opened = _with_customer_keys(self._source, protection.open_document(stored, ring))
             unavailable = {role.name for role in opened.roles if role.unavailable and role.name is not None}
             candidate = document.prepare_console_publication(
                 config,
@@ -1659,7 +1734,8 @@ class Console:
                 session.execute(
                     insert(AppConfig).values(id=1, document=text, schema_version=document.SCHEMA_VERSION, **stamp)
                 )
-            control = replace(state.control, mode=switch.mode).dump()
+            # Where the first configuration came from says nothing about the new authority.
+            control = replace(state.control, mode=switch.mode, source=None).dump()
             session.execute(update(AppConfig).where(AppConfig.id == 0).values(control=control, **stamp))
         _log_pruned(pruned)
         logger.info(

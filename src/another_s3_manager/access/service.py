@@ -499,8 +499,7 @@ def _confirm_password_snapshot(snapshot, *, new_hash=None, config=None, sign_in_
 
     from another_s3_manager.models import User
 
-    with users.write_scope() as session:
-        users.confirm_configuration(session, config)
+    with users.write_scope(config) as session:
         row = session.execute(select(User).where(User.id == snapshot["id"])).scalar_one_or_none()
         if row is None:
             raise AuthenticationError("ACCOUNT_REPLACED", "Invalid authentication credentials")
@@ -578,8 +577,7 @@ def _lifecycle(actor, username, changes, *, deleting=False, config=None):
 
     from another_s3_manager.models import User
 
-    with users.write_scope() as session:
-        users.confirm_configuration(session, config)
+    with users.write_scope(config) as session:
         acting = _admin_actor(session, actor)
         row = session.execute(select(User).where(User.username == username)).scalar_one_or_none()
         if row is None:
@@ -900,8 +898,7 @@ def recover_local_account(username, *, password=None, enable=False, expected_ide
     expected_identity = expected_identity or account_identity(snapshot)
 
     def write(config, new_hash=None):
-        with users.write_scope() as session:
-            users.confirm_configuration(session, config)
+        with users.write_scope(config) as session:
             row = session.scalar(select(User).where(User.username == username))
             if row is None or account_identity(users._user_to_dict(row)) != expected_identity:
                 raise AuthenticationError("ACCOUNT_REPLACED", "Account changed")
@@ -946,8 +943,7 @@ def _link_context():
     def enter():
         with ExitStack() as stack:
             config = stack.enter_context(security_snapshot())
-            session = stack.enter_context(users.write_scope())
-            users.confirm_configuration(session, config)
+            session = stack.enter_context(users.write_scope(config))
             return config, session, stack.pop_all()
 
     @contextmanager

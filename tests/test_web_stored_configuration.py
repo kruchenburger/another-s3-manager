@@ -341,6 +341,21 @@ def test_what_a_web_client_may_not_send(api, body, expected):
     assert rows()[0][0] == 1
 
 
+def test_a_broken_customer_key_costs_only_its_role(api, monkeypatch):
+    """Every other setting can still be saved, and the role keeps what is stored."""
+    monkeypatch.setenv("ASM_SSE_KEY_VAULT", "k" * 31)
+    client, headers, _ = api(key=KEY_1, pinned=True)
+    before = json.loads(rows()[2])
+    body = {**sent_back(client.get("/api/config").json()), "max_client_load": 77}
+    response = client.post("/api/config", json=body, headers=headers)
+    assert response.status_code == 200, response.text
+    after = json.loads(rows()[2])
+    assert after["config"]["max_client_load"] == 77
+    vault = [role for role in before["config"]["roles"] if role["name"] == "Vault"]
+    assert [role for role in after["config"]["roles"] if role["name"] == "Vault"] == vault
+    assert after["protection"] == before["protection"]
+
+
 def test_a_new_secret_waits_for_the_right_key(api):
     client, headers, _ = api(key=KEY_2, pinned=True)
     body = sent_back(client.get("/api/config").json())

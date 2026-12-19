@@ -7,7 +7,8 @@ import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
-from another_s3_manager import s3_client, storage
+from another_s3_manager import configuration, control_record, s3_client, storage, users
+from another_s3_manager.configuration import service
 from tests.configuration.stored_config import rows
 from tests.settings_store import import_settings, own_settings, sent_back
 from tests.test_main import login
@@ -164,37 +165,44 @@ def test_a_role_created_on_the_web_never_gets_the_key_of_the_environment(
         s3_client.admit("minio", {"username": "admin", "is_admin": True}, "bucket")
 
 
+# Refused for every SSE-C role, before the approval is looked at.
+NO_TLS = "role 'minio': endpoint: SSE-C sends the key with every request; use an HTTPS endpoint"
+NO_CHECKS = (
+    "role 'minio': verify_ssl: SSE-C sends the key with every request; keep certificate checks on "
+    "(trust a self-signed endpoint with AWS_CA_BUNDLE)"
+)
+
+
 @pytest.mark.parametrize(
-    "change",
+    "change,detail",
     [
-        {"endpoint_url": "https://attacker.example"},
-        {"use_ssl": False},
-        {"verify_ssl": False},
-        {"region": "us-west-2"},
-        {"addressing_style": "path"},
-        {"access_key_id": "OTHER"},
-        {"secret_access_key": "other-secret"},
-        {"sse_type": "SSE-S3", "sse_customer_key_env": None},
-        {"profile_name": "prod"},
+        ({"endpoint_url": "https://attacker.example"}, OPERATOR_ONLY),
+        ({"use_ssl": False}, NO_TLS),
+        ({"verify_ssl": False}, NO_CHECKS),
+        ({"region": "us-west-2"}, OPERATOR_ONLY),
+        ({"addressing_style": "path"}, OPERATOR_ONLY),
+        ({"access_key_id": "OTHER"}, OPERATOR_ONLY),
+        ({"secret_access_key": "other-secret"}, OPERATOR_ONLY),
+        ({"sse_type": "SSE-S3", "sse_customer_key_env": None}, OPERATOR_ONLY),
+        ({"profile_name": "prod"}, OPERATOR_ONLY),
         # The S3 client reads these as false, so they change a missing (true) flag.
-        {"verify_ssl": ""},
-        {"verify_ssl": "off"},
-        {"use_ssl": "0"},
-        {"path_style": "true"},
+        ({"verify_ssl": ""}, NO_CHECKS),
+        ({"verify_ssl": "off"}, NO_CHECKS),
+        ({"use_ssl": "0"}, NO_TLS),
+        ({"path_style": "true"}, OPERATOR_ONLY),
         # The approval covers the stored definition, so even a default spelled out is a change.
-        {"verify_ssl": True},
-        {"addressing_style": "auto"},
+        ({"verify_ssl": True}, OPERATOR_ONLY),
+        ({"addressing_style": "auto"}, OPERATOR_ONLY),
     ],
 )
-def test_web_cannot_change_connection_of_an_approved_role(app_client, config, monkeypatch, change):
+def test_web_cannot_change_connection_of_an_approved_role(app_client, config, monkeypatch, change, detail):
     monkeypatch.setenv("ASM_SSE_KEY_MINIO", KEY)
     store(config, monkeypatch, compat_role(**MANAGED))
     before = rows()
     edited = {key: value for key, value in {**compat_role(**MANAGED), **change}.items() if value is not None}
     response = _post_roles(app_client, config, [edited])
     assert response.status_code == 422, response.text
-    # Switching certificate checks or TLS off is refused for every SSE-C role, before the approval is looked at.
-    assert response.json()["detail"] == OPERATOR_ONLY or change.keys() & {"verify_ssl", "use_ssl"}
+    assert response.json()["detail"] == detail
     assert rows() == before
 
 
@@ -341,7 +349,41 @@ def test_clear_flag_must_be_boolean(app_client, config, monkeypatch):
     assert _saved_role(config)["sse_kms_key_id"] == KMS_ID
 
 
+def test_switching_kms_off_may_also_clear_the_key_id(app_client, config, monkeypatch):
+    store(config, monkeypatch, compat_role(sse_type="SSE-KMS", sse_kms_key_id=KMS_ID))
+    change = {"sse_type": "SSE-S3", "sse_kms_key_id": "", "sse_kms_key_id_clear": True}
+    response = _post_roles(app_client, config, [compat_role(**change)])
+    assert response.status_code == 200, response.text
+    saved = _saved_role(config)
+    assert saved["sse_type"] == "SSE-S3" and not saved.keys() & {"sse_kms_key_id", "sse_kms_key_id_clear"}
+
+
+def test_an_unexpected_failure_of_a_save_changes_nothing_and_says_so(app_client, config, monkeypatch, caplog):
+    team = {"name": "Team", "type": "default"}
+    store(config, monkeypatch, compat_role(), team)
+    login(app_client)  # the first sign-in creates the administrator
+    users.create_user("member", "hash", allowed_roles=["Team"], must_change_password=False)
+    before = rows()
+
+    def fail(*_args):
+        raise KeyError(SECRET)
+
+    monkeypatch.setattr(service, "_write", fail)  # after the grants of the removed role are gone
+    response = _post_roles(app_client, config, [compat_role()])
+    assert response.status_code == 500
+    assert response.json() == {
+        "detail": {"code": "CONFIG_SAVE_FAILED", "message": "Failed to update configuration. See the server logs."}
+    }
+    assert rows() == before and users.get_user_by_username("member")["allowed_roles"] == ["Team"]
+    assert "The configuration could not be saved (KeyError in fail:" in caplog.text and SECRET not in caplog.text
+
+
 # ---- Startup (smoke finding) ----
+
+
+def check_startup(config):
+    """What a start in managed mode refuses, before it touches the schema."""
+    config.check_startup(control_record.ControlRecord("managed", control_record.FRESH))
 
 
 def test_missing_key_never_stops_startup(config, monkeypatch):
@@ -349,7 +391,7 @@ def test_missing_key_never_stops_startup(config, monkeypatch):
     monkeypatch.delenv("ASM_SSE_KEY_MINIO", raising=False)
     write(config, [compat_role(**MANAGED)])
     config.load_config(force_reload=True)
-    config.check_managed_roles_encryption()
+    check_startup(config)
     assert config.missing_sse_keys(own_settings()["roles"]) == [("minio", "ASM_SSE_KEY_MINIO")]
 
 
@@ -363,15 +405,15 @@ def test_missing_key_never_stops_startup(config, monkeypatch):
 )
 def test_unsafe_or_malformed_setups_stop_startup(config, fields):
     write(config, [compat_role(**{**MANAGED, **fields})])
-    with pytest.raises(ValueError, match="role 'minio'"):
-        config.check_managed_roles_encryption()
+    with pytest.raises(configuration.OperatorRefusal, match="^The managed configuration file .*: role 'minio'"):
+        check_startup(config)
 
 
 def test_short_key_stops_startup(config, monkeypatch):
     monkeypatch.setenv("ASM_SSE_KEY_MINIO", "k" * 31)
     write(config, [compat_role(**MANAGED)])
-    with pytest.raises(ValueError, match="exactly 32 bytes"):
-        config.check_managed_roles_encryption()
+    with pytest.raises(configuration.OperatorRefusal, match="exactly 32 bytes"):
+        check_startup(config)
 
 
 def test_env_sse_c_without_key_starts_with_a_warning(config, monkeypatch):
@@ -387,7 +429,7 @@ def test_env_sse_c_without_key_starts_with_a_warning(config, monkeypatch):
 
 def test_startup_check_ignores_unparsable_files(config):
     config.CONFIG_FILE.write_text("{not json", encoding="utf-8")
-    config.check_managed_roles_encryption()
+    check_startup(config)
 
 
 def test_presign_service_answers_for_a_role_without_its_key(config, monkeypatch):

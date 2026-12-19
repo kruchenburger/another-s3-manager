@@ -133,9 +133,15 @@ def test_stored_name_limits(startup, monkeypatch, kind, caplog):
     with pytest.raises(SystemExit) as caught:
         startup.run_startup_tasks()
     assert caught.value.code == 1
-    assert [r.message for r in caplog.records if r.levelno == logging.CRITICAL] == [
-        f"{what} '{name[:40]}…' is {len(name)} characters; on PostgreSQL and MySQL the limit is 255."
-    ]
+    message = f"{what} '{name[:40]}…' is {len(name)} characters; on PostgreSQL and MySQL the limit is 255."
+    if kind == "file":
+        # The database of this test is an upgraded one at head that has recorded no mode yet.
+        message = (
+            f"The managed configuration file {os.environ['S3_FILE_MANAGER_CONFIG']}: {message}\n"
+            "The database schema is already upgraded, so ASM 1.8 does not start on it. To go back instead, stop "
+            "ASM and run: asm db downgrade --to c180a001 --yes"
+        )
+    assert [r.message for r in caplog.records if r.levelno == logging.CRITICAL] == [message]
 
 
 @pytest.mark.sqlite_only

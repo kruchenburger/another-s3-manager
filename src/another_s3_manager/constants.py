@@ -36,6 +36,11 @@ def _resolve_config_file() -> Path:
 CONFIG_FILE = _resolve_config_file()
 
 
+def configured_config_file() -> Path:
+    """The path the deployment names, whether the file exists or not."""
+    return Path(os.getenv("S3_FILE_MANAGER_CONFIG") or LEGACY_CONFIG_FILE)
+
+
 def legacy_config_in_use() -> bool:
     """True when S3_FILE_MANAGER_CONFIG is set but the legacy file was chosen."""
     configured = os.getenv("S3_FILE_MANAGER_CONFIG")
@@ -62,6 +67,8 @@ def _other_data_dir(named: str) -> LocationError:
 
 # The generated session signing key in the data directory (Access owns its content).
 JWT_SECRET_FILE_NAME = "jwt_secret"
+# The generated configuration key there: protection.DEFAULT_KEY_FILE_NAME, which imports nothing of ASM.
+CONFIG_KEY_FILE_NAME = "config.key"
 
 # The directory this process settled on, with the settings it was resolved from.
 _resolved_data_dir: tuple[tuple, Path] | None = None
@@ -145,7 +152,30 @@ def _default_data_dir() -> Path:
     if not configured:
         return BASE_DIR
     candidates = [Path(configured).parent, IMAGE_DATA_DIR, BASE_DIR]
-    return next((candidate for candidate in candidates if _can_use_dir(candidate)), candidates[0])
+    for candidate in candidates:
+        if _can_use_dir(candidate):
+            return candidate
+        if (found := _installation_file(candidate)) is not None:
+            # Going on to the next one would start an empty ASM beside the real one.
+            raise LocationError(
+                f"The data directory {candidate} holds an ASM installation ({found}), but ASM cannot write to it. "
+                "No other directory was used.\n"
+                "Restore write access to that directory, or set DATA_DIR to the directory ASM should use."
+            )
+    return candidates[0]
+
+
+def _installation_file(directory: Path) -> str | None:
+    """The name of a file only a started ASM leaves there. One that can't be looked up counts as present."""
+    for name in (_DB_FILENAME, JWT_SECRET_FILE_NAME, CONFIG_KEY_FILE_NAME):
+        try:
+            os.lstat(directory / name)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            pass
+        return name
+    return None
 
 
 # The image's writable data dir (Dockerfile: chown app /app/data).

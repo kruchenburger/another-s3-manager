@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import quote, quote_plus
 
 from alembic import command
@@ -381,14 +382,48 @@ def database_status(*, url: URL | None = None, allow_unfinished: bool = False) -
 
     An unfinished schema step is refused unless the caller is the command that finishes it.
     """
+    return _inspect(
+        lambda cursor, backend, target: _read_status(cursor, backend, target, allow_unfinished=allow_unfinished), url
+    )
+
+
+class StartupControl(NamedTuple):
+    # What the database records, or what its upgrade is going to record.
+    control: control_record.ControlRecord
+    # The schema is at this version already, so the previous release no longer starts on it.
+    upgraded: bool
+
+
+def startup_control() -> StartupControl:
+    """What the configuration steps of this start will find once the schema is upgraded. Changes nothing."""
+
+    def read(cursor, backend: str, _target: str) -> StartupControl:
+        def query(sql):
+            cursor.execute(sql)
+            return cursor.fetchall()
+
+        names = set() if cursor is None else {row[0] for row in query(_TABLE_QUERIES[backend])}
+        revision = _classify(backend, names, query) if names else None
+        recorded = None
+        if revision is not None and _APP_CONFIG.name in names:
+            recorded = _check_app_config(query, revision).control
+        control = recorded or control_record.new(_classify_origin(backend, names, query))
+        return StartupControl(control, revision == database.SCHEMA_HEAD)
+
+    return _inspect(read)
+
+
+def _inspect[T](read: Callable[..., T], url: URL | None = None) -> T:
+    """`read(cursor, backend, target)` over a read-only connection. The cursor is None without a SQLite file."""
     try:
         url = url or database.resolve_database_url(read_only=True)
         backend = url.get_backend_name()
         if backend == "sqlite":
-            return _sqlite_status(url.database, allow_unfinished=allow_unfinished)
+            with database.sqlite_reader(Path(url.database)) as cursor:
+                return read(cursor, backend, f"sqlite at {url.database}")
         target = database.database_target(url).split("://", 1)[1]
         with database.server_reader(url) as (cursor, version):
-            return _read_status(cursor, backend, f"{backend} {version} at {target}", allow_unfinished=allow_unfinished)
+            return read(cursor, backend, f"{backend} {version} at {target}")
     except DatabaseStartupError:
         raise
     except database.DatabaseError as error:
@@ -533,14 +568,19 @@ def _recorded_state(connection: Connection, revision: str | None) -> control_rec
 
 
 def _upgrade_origin(connection: Connection) -> str:
+    names = set(inspect(connection).get_table_names())
+    return _classify_origin(connection.dialect.name, names, _query(connection))
+
+
+def _classify_origin(backend: str, names: set[str], query) -> str:
     """Classify the installation before 2.0 touches it (control_record.ORIGINS).
 
     Reads rows and files directly: an account loader would seed the default admin and turn
     a fresh database into an old one.
     """
-    if inspect(connection).has_table("users") and connection.exec_driver_sql("SELECT 1 FROM users LIMIT 1").first():
+    if "users" in names and query("SELECT 1 FROM users LIMIT 1"):
         return control_record.LEGACY_DATABASE
-    if connection.dialect.name != "sqlite":
+    if backend != "sqlite":
         return control_record.FRESH
     # Deferred: accounts are not needed to inspect or check a schema.
     from another_s3_manager import migration

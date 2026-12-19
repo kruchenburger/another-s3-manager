@@ -327,7 +327,7 @@ def merge_role_security_fields(new_roles: list[dict], old_roles: list[dict]) -> 
             if "sse_kms_key_id" in kept or not (isinstance(sent, str) and sent.strip() not in ("", _REDACTED_SECRET)):
                 role.pop("sse_kms_key_id", None)
         if "sse_kms_key_id" in kept and role.get("sse_type") != "SSE-KMS":
-            del role["sse_kms_key_id"]
+            role.pop("sse_kms_key_id", None)  # already gone when the clear above dropped it
         if "sse_customer_key_env" in kept and role.get("sse_type") != "SSE-C":
             del role["sse_customer_key_env"]
 
@@ -562,7 +562,7 @@ def prepare_update(new: dict, old: dict, env: UpdateEnvironment, *, compatible: 
     roles = candidate["roles"]
     try:
         _prepare_mcp_settings(candidate, old, env)
-        # Keep the second pass: clearing a blank KMS ID while switching modes can fail only here.
+        # A second pass over the prepared roles: it changes nothing that the first one settled.
         merge_role_security_fields(roles, old_roles)
     except ValueError as error:
         raise ConfigUpdateError(422, str(error)) from None

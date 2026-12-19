@@ -24,7 +24,9 @@ from another_s3_manager.constants import (
     DEFAULT_MAX_FILE_SIZE,
     DEFAULT_PRESIGNED_URL_DEFAULT_TTL,
     DEFAULT_PRESIGNED_URL_MAX_TTL,
+    LEGACY_CONFIG_FILE,  # noqa: F401 -- part of configuration.ConfigurationFile
     PRESIGNED_URL_HARD_CEILING,
+    configured_config_file,
     legacy_config_in_use,
     resolve_data_dir,
 )
@@ -104,17 +106,33 @@ operation = configuration.operation
 _ENV_SSE_VARIABLES = {"sse_type": "SSE_TYPE", "sse_kms_key_id": "SSE_KEY", "sse_customer_key_env": "SSE_KEY"}
 
 
-def check_startup(recorded_mode: str) -> None:
-    """Refuse a configuration source that `activate` would refuse, while the schema is still unchanged."""
-    mode = configuration.requested_mode(os.environ)
-    configuration.check(_source, mode, recorded_mode, fallback=legacy_config_in_use())
+def follow_source(control: control_record.ControlRecord) -> None:
+    """Which file this process reads. The one inside the package is only ever the source of a first adoption.
+
+    Afterwards the configured path is the only one, missing or not. An installation that was
+    adopted in managed mode from the package file has no other source, so it keeps that one until
+    there is a file at the configured path.
+    """
+    global CONFIG_FILE
+    keeps_package_file = control.mode == "managed" and control.from_package
+    if legacy_config_in_use() and control.mode != "uninitialized" and not keeps_package_file:
+        CONFIG_FILE = configured_config_file()
+
+
+def check_startup(control: control_record.ControlRecord) -> None:
+    """Refuse a source or a key that `activate` would refuse, while the schema is still unchanged.
+
+    `control`: what this database records, or will record once its schema is upgraded.
+    """
+    follow_source(control)
+    configuration.check(_source, configuration_key_source(), configuration.requested_mode(os.environ), control)
 
 
 def activate(clear_clients: Callable[[], None]) -> None:
     """Follow the recorded authority of this database; its first start records one and imports the file."""
     stored = configuration.DatabaseConfiguration(_source, configuration_key_source(), clear_clients)
     mode = configuration.requested_mode(os.environ)
-    control = configuration.activate(_source, stored, configuration_key_source(), mode, fallback=legacy_config_in_use())
+    control = configuration.activate(_source, stored, configuration_key_source(), mode, package=legacy_config_in_use())
     _follow(control, stored)
 
 
@@ -131,8 +149,14 @@ def follow_recorded_authority() -> None:
 
 def _follow(control: control_record.ControlRecord, stored: configuration.DatabaseConfiguration) -> None:
     global _database_configuration, _managed_compatibility
+    follow_source(control)
     _managed_compatibility = control.origin != control_record.FRESH
     _database_configuration = stored if control.mode == "database" else None
+
+
+def authority_name() -> str:
+    """What the configuration is read from, for the log. Never part of an answer: it may hold a path."""
+    return f"configuration file {CONFIG_FILE}" if _database_configuration is None else "stored configuration"
 
 
 def retire_imported_source() -> None:
@@ -140,8 +164,8 @@ def retire_imported_source() -> None:
     global _plaintext_leftovers
     if _database_configuration is None:
         return
-    configuration.retire_source(_source, _database_configuration)
-    _plaintext_leftovers = configuration.plaintext_leftovers(CONFIG_FILE)
+    imported = configuration.retire_source(_source, _database_configuration)
+    _plaintext_leftovers = configuration.plaintext_leftovers(imported)
 
 
 def source_warnings() -> list[str]:
@@ -396,18 +420,6 @@ def check_roles_encryption(roles: list) -> None:
                     f"'{variables[key_env]}'; rename one of them"
                 )
             variables[key_env] = name
-
-
-def check_managed_roles_encryption() -> None:
-    """Startup refusal for unsafe or malformed encryption in a managed file (ValueError naming the role).
-
-    HTTP endpoints, certificate checks off, a wrong key length, variable collisions and invalid
-    values stop startup; a missing key does not (see `missing_sse_keys`). Any other invalid
-    content keeps answering with ConfigInvalid until it is fixed. A stored role with such a
-    problem is unavailable instead, and the others work.
-    """
-    if _database_configuration is None:
-        configuration.check_managed_roles_encryption(_source)
 
 
 def missing_sse_keys(roles: list) -> list[tuple[str, str]]:

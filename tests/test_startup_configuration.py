@@ -6,8 +6,8 @@ import logging
 import pytest
 from sqlalchemy import inspect
 
-from another_s3_manager import cli, config, constants, control_record, users
-from another_s3_manager.configuration import source_file
+from another_s3_manager import cli, config, configuration, constants, control_record, database, schema, users
+from another_s3_manager.configuration import protection, source_file
 from tests.test_schema_upgrade import BEFORE_CONFIG, HEAD, control_of, empty_database, previous_release_schema
 
 assert empty_database  # the fixture, used by name
@@ -15,6 +15,17 @@ assert empty_database  # the fixture, used by name
 SECRET = "example-only-secret"
 TEAM = {"name": "Team", "type": "default"}
 KEYED = {"name": "Keyed", "type": "credentials", "access_key_id": "AKIA" + "A" * 16, "secret_access_key": SECRET}
+UNSAFE = {
+    **KEYED,
+    "type": "s3_compatible",
+    "endpoint_url": "http://store.example.com",
+    "sse_type": "SSE-C",
+    "sse_customer_key_env": "ASM_SSE_KEY_KEYED",
+}
+WAY_BACK = (
+    "\nThe database schema is already upgraded, so ASM 1.8 does not start on it. To go back instead, stop ASM and "
+    "run: asm db downgrade --to c180a001 --yes"
+)
 
 
 @pytest.fixture
@@ -103,13 +114,121 @@ def test_a_managed_start_without_its_file_stops_before_the_schema_changes(engine
     assert revision(engine) == BEFORE_CONFIG
 
 
+def broken_key(monkeypatch):
+    monkeypatch.setenv("ASM_CONFIG_KEY", "not a key")
+    write(KEYED)
+
+
+def no_new_key(monkeypatch):
+    def full(_source):
+        raise protection.KeySourceError("the configuration key can't be created")
+
+    monkeypatch.setattr(protection, "create_default_key", full)
+    write(TEAM)  # the upgrade itself needs a key: it signs the kept private access
+
+
+def unsafe_managed_role(monkeypatch):
+    monkeypatch.setenv("ASM_CONFIG_MODE", "managed")
+    write(UNSAFE)
+
+
+def unstorable_managed_name(monkeypatch):
+    monkeypatch.setenv("ASM_CONFIG_MODE", "managed")
+    write({**TEAM, "name": "x" * 300})
+
+
+@pytest.mark.parametrize(
+    ("prepare", "reason"),
+    [
+        (broken_key, "key"),
+        (no_new_key, "can't be created. Nothing was imported."),
+        (unsafe_managed_role, "config.json: role 'Keyed': endpoint: SSE-C"),
+        (unstorable_managed_name, "config.json: Role name"),
+    ],
+)
+def test_what_can_be_checked_stops_before_the_schema_changes(engine, caplog, monkeypatch, prepare, reason):
+    if prepare is unstorable_managed_name and engine.dialect.name == "sqlite":
+        pytest.skip("SQLite stores every name")
+    previous_release_schema(engine, BEFORE_CONFIG)
+    prepare(monkeypatch)
+    before = config.CONFIG_FILE.read_bytes()
+    message = refused(caplog)
+    assert reason in message and "asm db downgrade" not in message
+    assert revision(engine) == BEFORE_CONFIG and "app_config" not in inspect(engine).get_table_names()
+    assert config.CONFIG_FILE.read_bytes() == before and not has_key()
+
+
+def failing_activation(monkeypatch):
+    def fail(_clear_clients):
+        raise configuration.OperatorRefusal("CONFIG_UNAVAILABLE", "The database is gone.")
+
+    monkeypatch.setattr(config, "activate", fail)
+
+
+@pytest.mark.parametrize("upgrade", [True, False])
+def test_a_failure_after_the_migration_names_the_way_back(engine, caplog, monkeypatch, upgrade):
+    if upgrade:
+        previous_release_schema(engine, BEFORE_CONFIG)
+    write(TEAM)
+    failing_activation(monkeypatch)
+    assert refused(caplog) == "The database is gone." + (WAY_BACK if upgrade else "")
+    assert revision(engine) == HEAD
+
+
+def test_the_named_way_back_works(engine, caplog, monkeypatch, capsys):
+    previous_release_schema(engine, BEFORE_CONFIG)
+    write(TEAM)
+    failing_activation(monkeypatch)
+    command = refused(caplog).rpartition("run: asm ")[2].split()
+    assert cli.main(command) == 0, capsys.readouterr().err
+    assert revision(engine) == BEFORE_CONFIG and "app_config" not in inspect(engine).get_table_names()
+
+
+def test_no_start_skips_the_check(engine, caplog, monkeypatch):
+    """The database could not be inspected before the schema step, so the check follows it."""
+    inspect_database, failures = schema.startup_control, [schema.DatabaseStartupError("busy")]
+
+    def unstable():
+        if failures:
+            raise failures.pop()
+        return inspect_database()
+
+    unsafe_managed_role(monkeypatch)
+    monkeypatch.setattr(schema, "startup_control", unstable)
+    assert refused(caplog).startswith(f"The managed configuration file {config.CONFIG_FILE}: role 'Keyed'")
+    assert control_of(engine).mode == "uninitialized"
+
+
+@pytest.mark.parametrize("content", [None, "{broken"], ids=["missing", "invalid"])
+def test_the_log_names_a_managed_file_that_can_not_be_used(engine, caplog, monkeypatch, content):
+    """At the start and while ASM runs. The answer of the web and of MCP does not name it."""
+    monkeypatch.setenv("ASM_CONFIG_MODE", "managed")
+
+    def damage():
+        config.CONFIG_FILE.unlink() if content is None else config.CONFIG_FILE.write_text(content)
+
+    write(TEAM)
+    start()
+    config.load_config()
+    damage()
+    with pytest.raises(configuration.ConfigInvalid) as error:
+        config.load_config()
+    assert str(config.CONFIG_FILE) not in error.value.public_message()
+    # Alembic's fileConfig may have disabled the logger; the start below enables the handler again.
+    caplog.clear()
+    logging.getLogger("another_s3_manager").disabled = False
+    start()
+    assert f"The configuration file {config.CONFIG_FILE} can't be used" in caplog.text
+
+
 def test_an_explicit_migration_keeps_the_evidence_for_a_later_import(engine, caplog, capsys):
     """`asm db migrate` runs first; the import fails, is repaired and still counts as an upgrade."""
     previous_release_schema(engine, BEFORE_CONFIG)
     assert cli.main(["db", "migrate"]) == 0
     assert control_of(engine) == control_record.new(control_record.LEGACY_DATABASE)
     config.CONFIG_FILE.write_text("{broken", encoding="utf-8")
-    assert "cannot be imported" in refused(caplog)
+    message = refused(caplog)
+    assert "cannot be imported" in message and message.endswith(WAY_BACK)
     assert control_of(engine) == control_record.new(control_record.LEGACY_DATABASE)
     write(TEAM)
     start()
@@ -185,6 +304,38 @@ def test_another_data_dir_in_the_file_stops_before_anything_is_created(monkeypat
         start()
     assert f"DATA_DIR={named}" in caplog.text
     assert sorted(tmp_path.rglob("*")) == before
+
+
+@pytest.mark.sqlite_only
+def test_a_restart_never_starts_an_empty_asm_in_another_directory(monkeypatch, tmp_path, caplog):
+    """The configuration file is retired, so only the database shows where the installation is."""
+    from another_s3_manager import main
+
+    home, image = tmp_path / "home", tmp_path / "image"
+    home.mkdir()
+    for name in ("DATA_DIR", "DATABASE_URL", "ASM_CONFIG_MODE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("S3_FILE_MANAGER_CONFIG", str(home / "config.json"))
+    for module in (constants, config):
+        monkeypatch.setattr(module, "CONFIG_FILE", home / "config.json")
+    monkeypatch.setattr(constants, "IMAGE_DATA_DIR", image)
+    monkeypatch.setattr(constants, "_resolved_data_dir", None)
+    monkeypatch.setattr(main, "LocationError", constants.LocationError)  # other tests reload `constants`
+    monkeypatch.setattr(main.logger, "handlers", [caplog.handler])
+    monkeypatch.setattr(main.logger, "propagate", False)
+    database.reset_engine_for_tests()
+    write(TEAM)
+    start()
+    assert (home / "another_s3_manager.db").exists() and not config.CONFIG_FILE.exists()
+
+    database.reset_engine_for_tests()
+    monkeypatch.setattr(constants, "_resolved_data_dir", None)
+    can_use = constants._can_use_dir
+    monkeypatch.setattr(constants, "_can_use_dir", lambda path: path != home and can_use(path))
+    message = refused(caplog)
+    assert f"The data directory {home} holds an ASM installation (another_s3_manager.db)" in message
+    assert "Restore write access to that directory, or set DATA_DIR" in message
+    assert not image.exists()
 
 
 @pytest.mark.sqlite_only
