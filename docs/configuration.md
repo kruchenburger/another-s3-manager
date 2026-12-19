@@ -54,9 +54,9 @@ Check these cases before you upgrade:
   [managed mode](#managed-file). Nothing is imported or renamed. To move such an
   installation into the database, see
   [the Kubernetes runbook](#move-a-configmap-installation-into-the-database).
-- **`config.json` contains `data_dir`.** If it names another directory than the
-  one ASM uses, ASM stops and prints the `DATA_DIR=…` line to set. Set it before
-  the upgrade and nothing changes.
+- **`config.json` contains `data_dir` and `DATA_DIR` is not set.** If the two
+  directories (that one and the directory of `config.json`) differ, ASM stops and prints the `DATA_DIR=…` line to set. You can set
+  it before the upgrade.
 - **`ASM_DB_MIGRATE_ON_START=false`.** Stop ASM, run `asm db migrate` with the new
   image, then start it.
 - **SSE-C roles.** The import approves a role when its `ASM_SSE_KEY_…` variable is
