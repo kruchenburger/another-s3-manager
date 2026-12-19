@@ -619,7 +619,7 @@ def test_target_changed(disposable_database, source, capsys, monkeypatch):
     out, err = capsys.readouterr()
     assert out.strip() == (
         "Now in the target, to be deleted: users 1, user_roles 1, bans 1, api_tokens 1, user_identities 1, "
-        "oidc_login_transactions 0."
+        "oidc_login_transactions 0.\nThe stored configuration of the target is deleted too: managed mode, generation 0."
     )
     assert err.strip() == (
         "The target database changed since you confirmed (oidc_login_transactions: 0 rows, now 1). "
@@ -850,6 +850,7 @@ def configure_target(engine, generation=7):
 def test_stored_configuration_travels_unchanged(disposable_database, source, capsys, monkeypatch):
     seed(source, 1)
     stored = configure_source(source, monkeypatch)
+    monkeypatch.setenv("ASM_SSE_KEY_VAULT", "k" * 32)
     run(capsys, "--from", str(source), "--yes")
     with disposable_database.connect() as conn:
         rows = conn.execute(select(AppConfig.generation, AppConfig.document).order_by(AppConfig.id)).all()
@@ -924,4 +925,4 @@ def test_replacing_names_the_configuration_it_deletes(disposable_database, sourc
         )
         assert stored_control(disposable_database) == CONFIGURED
     else:
-        assert stored_control(disposable_database) == control_record.new(control_record.FRESH)
+        assert stored_control(disposable_database) == MANAGED

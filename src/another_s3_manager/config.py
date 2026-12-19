@@ -342,7 +342,7 @@ def resolve_role_encryption(role: Dict[str, Any], *, from_env: Optional[bool] = 
     """A role's server-side encryption, with its SSE-C key read from the variable it names.
 
     The only environment read for SSE. An environment (s3manager) role reads `SSE_KEY`; a
-    config.json role reads only `sse_key_env_for(name)`. `from_env=None` decides by the role
+    configured role reads only `sse_key_env_for(name)`. `from_env=None` decides by the role
     name (a file role can never share a name with an environment role). Raises
     storage.InvalidEncryption (a ValueError) naming the field or variable, never a value;
     an SSE-C role whose variable isn't set is refused here, per request.
@@ -484,30 +484,17 @@ def resolve_move_max_objects(config: Optional[Dict[str, Any]] = None) -> int:
         raise ValueError(str(error)) from None
 
 
-def _migrate_config(config: Dict[str, Any]) -> bool:
-    """Migrate `config` in place by adding missing fields with default values.
-
-    Takes the dict to migrate as an explicit argument (rather than reaching
-    for the module-level `_config_cache`) so callers can migrate a LOCAL,
-    not-yet-published dict to completion before ever exposing it as
-    `_config_cache` — see load_config's atomic-rebind comment for why that
-    matters under concurrent readers.
-    """
-    config_modified = False
-
+def _migrate_config(config: Dict[str, Any]) -> None:
+    """Give every omitted setting its default, in place. Only for a private copy, never for shared settings."""
     if "move_max_objects" not in config:
         config["move_max_objects"] = resolve_move_max_objects({})
-        config_modified = True
 
     if "enable_lazy_loading" not in config:
         config["enable_lazy_loading"] = default_lazy_loading()
-        config_modified = True
     if "max_file_size" not in config:
         config["max_file_size"] = resolve_max_file_size({})
-        config_modified = True
     if "max_client_load" not in config:
         config["max_client_load"] = resolve_max_client_load({})
-        config_modified = True
     # Split the legacy `auto_inline_extensions` key (which conflated two unrelated
     # features) into two:
     #   - preview_text_extensions: which TEXT files preview inline in the web UI
@@ -540,68 +527,50 @@ def _migrate_config(config: Dict[str, Any]) -> bool:
                 ]
             else:
                 config["upload_inline_extensions"] = list(DEFAULT_UPLOAD_INLINE_EXTENSIONS)
-        # Drop the obsolete legacy keys so config.json stops carrying them.
+        # Drop the obsolete legacy keys so nothing carries them on.
         config.pop("auto_inline_extensions", None)
         config.pop("_auto_inline_seeded", None)
-        config_modified = True
     # Password policy defaults — added Phase 4d. Conservative baseline:
     # require length+uppercase+lowercase+digit, leave special opt-in.
     if "password_min_length" not in config:
         config["password_min_length"] = 8
-        config_modified = True
     if "password_min_uppercase" not in config:
         config["password_min_uppercase"] = 1
-        config_modified = True
     if "password_min_lowercase" not in config:
         config["password_min_lowercase"] = 1
-        config_modified = True
     if "password_min_digits" not in config:
         config["password_min_digits"] = 1
-        config_modified = True
     if "password_min_special" not in config:
         config["password_min_special"] = 0
-        config_modified = True
     # MCP server defaults — added Phase 5
     if "mcp_enabled" not in config:
         config["mcp_enabled"] = True
-        config_modified = True
     if "mcp_disable_writes" not in config:
         config["mcp_disable_writes"] = False
-        config_modified = True
     if "mcp_text_extensions" not in config:
         config["mcp_text_extensions"] = []
-        config_modified = True
     if "mcp_global_max_read_bytes" not in config:
         config["mcp_global_max_read_bytes"] = access.MAX_READ_BYTES_CEILING
-        config_modified = True
     # MCP big-bucket ergonomics — added 2026-07-12.
     if "mcp_summary_max_keys" not in config:
         config["mcp_summary_max_keys"] = 50_000
-        config_modified = True
     if "mcp_summary_prefix_scan_pages" not in config:
         config["mcp_summary_prefix_scan_pages"] = 20
-        config_modified = True
     if "mcp_list_page_size" not in config:
         config["mcp_list_page_size"] = 1000
-        config_modified = True
     if "mcp_list_max_page_size" not in config:
         config["mcp_list_max_page_size"] = 10_000
-        config_modified = True
     if "presigned_url_default_ttl" not in config or "presigned_url_max_ttl" not in config:
         if "presigned_url_default_ttl" not in config:
             config["presigned_url_default_ttl"] = int(
                 os.getenv("PRESIGNED_URL_DEFAULT_TTL", str(DEFAULT_PRESIGNED_URL_DEFAULT_TTL))
             )
-            config_modified = True
         if "presigned_url_max_ttl" not in config:
             config["presigned_url_max_ttl"] = int(
                 os.getenv("PRESIGNED_URL_MAX_TTL", str(DEFAULT_PRESIGNED_URL_MAX_TTL))
             )
-            config_modified = True
     # Note: data_dir is not migrated automatically - it should be set explicitly if needed
     # Note: default_role is optional and not migrated automatically - it should be set explicitly if needed
-
-    return config_modified
 
 
 def _get_default_config() -> Dict[str, Any]:

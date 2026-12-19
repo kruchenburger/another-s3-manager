@@ -255,8 +255,11 @@ def test_external_file_reload_serializes_with_callback_grants(oidc, monkeypatch,
 
     from another_s3_manager.access import users
     from another_s3_manager.access.oidc import identities
+    from tests.settings_store import import_settings
     from tests.test_web_user_lifecycle import authenticate
 
+    if publication == "post":
+        import_settings(monkeypatch)
     actor = users.create_user("publisher", "hash", is_admin=True, must_change_password=False)
     headers = authenticate(app_client, actor)
     entered, release, attempted = Event(), Event(), Event()

@@ -149,7 +149,7 @@ def test_a_snapshot_is_private_and_its_copies_are_still_checked(stored):
         confirm(copied)
 
 
-# --- config.json ---
+# --- The managed file ---
 
 
 def test_a_file_edit_is_visible_inside_an_operation(filed):
@@ -169,7 +169,7 @@ def test_only_changed_file_content_is_another_configuration(filed):
     confirm(seen)
     config.CONFIG_FILE.write_text(json.dumps({**content, "max_file_size": 2000}), encoding="utf-8")
     current = config.load_config()
-    assert current.authority.mode == "file" and current.authority.value > seen.authority.value
+    assert current.authority.mode == "managed" and current.authority.value > seen.authority.value
     confirm(current)
     with pytest.raises(access.ConfigurationChanged):
         confirm(seen)
@@ -235,7 +235,7 @@ def test_an_unusable_stored_configuration_is_a_503(app_client, stored):
         (
             configuration.ConfigInvalid("reason"),
             "CONFIG_INVALID",
-            "config.json is invalid and was not applied; fix the file: reason",
+            "Configuration is invalid and was not applied: reason.",
         ),
         (configuration.ConfigUnavailable("reason"), "CONFIG_UNAVAILABLE", UNAVAILABLE),
         (

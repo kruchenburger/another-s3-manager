@@ -5,7 +5,9 @@ import logging
 
 import pytest
 
-from tests.settings_store import merge_update, own_settings, save_config
+from another_s3_manager.access import users
+from tests.configuration.stored_config import rows
+from tests.settings_store import import_settings, merge_update, own_settings
 
 ENV = {
     "S3_1_NAME": "local",
@@ -57,11 +59,11 @@ def test_load_config_prepends_env_roles(config, env):
     }
 
 
-def test_cache_and_file_stay_file_only(config, env):
+def test_loaded_settings_and_file_stay_without_env_roles(config, env):
     write(config, {"roles": [FILE_ROLE]})
     loaded = config.load_config(force_reload=True)
     loaded["roles"].append({"name": "mutated"})
-    assert names(config._config_cache) == ["Files"]
+    assert names(config._managed.config) == ["Files"]
     assert names(config.load_config()) == ["local", "Files"]
     assert "local" not in config.CONFIG_FILE.read_text(encoding="utf-8")
 
@@ -73,8 +75,9 @@ def test_default_config_has_no_placeholder_when_env_roles(config, env, monkeypat
     assert config._get_default_config()["roles"] == [PLACEHOLDER]
 
 
-def test_missing_file_shows_only_env_roles(config, env):
+def test_a_first_start_without_a_file_shows_only_env_roles(config, env, monkeypatch):
     config.CONFIG_FILE.unlink()
+    import_settings(monkeypatch)
     assert names(config.load_config()) == ["local"]
 
 
@@ -94,23 +97,23 @@ def test_conflicting_file_role_is_config_invalid(config, env):
     with pytest.raises(config.ConfigInvalid) as caught:
         config.load_config(force_reload=True)
     assert str(caught.value) == (
-        "role 'local' is defined in config.json and by environment variables (S3_1_*); rename or remove one"
+        "role 'local' is defined in the configuration and by environment variables (S3_1_*); rename or remove one"
     )
-    # Never applied: the cache still holds the previous file, and every read keeps refusing.
-    assert names(config._config_cache) == ["Files"] and names(previous) == ["local", "Files"]
+    # Never applied, and every read keeps refusing.
+    assert config._managed is None and names(previous) == ["local", "Files"]
     with pytest.raises(config.ConfigInvalid):
         config.load_config()
 
 
-def test_save_strips_env_roles_and_warns_names_only(config, env, caplog):
+def test_a_save_stores_no_env_role(config, env, caplog, monkeypatch):
     write(config, {"roles": [FILE_ROLE]})
-    loaded = config.load_config(force_reload=True)
-    with caplog.at_level(logging.WARNING, logger="another_s3_manager.config"):
-        save_config(loaded)
-    saved = config.CONFIG_FILE.read_text(encoding="utf-8")
-    assert names(json.loads(saved)) == ["Files"]
+    import_settings(monkeypatch)
+    actor = users.create_user("boss", "hash", is_admin=True, must_change_password=False)
+    with caplog.at_level(logging.INFO):
+        config.publish_web_update({**config.load_config(), "max_client_load": 7}, actor=actor, expected_generation=None)
+    saved = rows()[2]
+    assert names(json.loads(saved)["config"]) == ["Files"] and json.loads(saved)["config"]["max_client_load"] == 7
     assert SECRET not in saved and "smokeadmin" not in saved
-    assert "dropped environment role(s) local from a config save" in caplog.text
     assert SECRET not in caplog.text
 
 
@@ -186,12 +189,13 @@ def test_file_config_excludes_env_roles(config, env):
     assert SECRET not in json.dumps(exported)
 
 
-def test_readonly_config_still_overlays(config, env, monkeypatch):
+@pytest.mark.parametrize("mode", ["managed", "database"])
+def test_both_modes_overlay_env_roles(config, env, monkeypatch, mode):
     write(config, {"roles": [FILE_ROLE]})
-    monkeypatch.setattr(config, "is_config_writable", lambda: False)
-    assert names(config.load_config(force_reload=True)) == ["local", "Files"]
-    with pytest.raises(PermissionError):
-        save_config(config.load_config())
+    if mode == "database":
+        import_settings(monkeypatch)
+    for read in (config.load_config, config.current_config):
+        assert names(read()) == ["local", "Files"]
 
 
 def test_env_change_takes_effect_on_next_read_without_cache_reset(config, env, monkeypatch):
@@ -210,21 +214,26 @@ UNNUMBERED = {"ACCESS_KEY_ID": "AK", "SECRET_ACCESS_KEY": "unnumbered-secret-val
 
 def test_save_keeps_untouched_placeholder_hidden_by_env_default(config, monkeypatch):
     write(config, {"roles": [PLACEHOLDER, FILE_ROLE]})
+    import_settings(monkeypatch)
+    actor = users.create_user("boss", "hash", is_admin=True, must_change_password=False)
     for key, value in UNNUMBERED.items():
         monkeypatch.setenv(key, value)
     loaded = config.load_config(force_reload=True)
     assert loaded["roles"][0]["description"] == "Set by environment variables (unnumbered)"
     # The SPA sends file roles only; a load -> save round trip carries the env role.
     for payload_roles in ([FILE_ROLE, {"name": "New", "type": "default"}], loaded["roles"]):
-        save_config({**loaded, "roles": payload_roles})
-        saved = json.loads(config.CONFIG_FILE.read_text(encoding="utf-8"))
-        assert saved["roles"][0] == PLACEHOLDER
-        assert "unnumbered-secret-value" not in config.CONFIG_FILE.read_text(encoding="utf-8")
+        config.publish_web_update({**loaded, "roles": payload_roles}, actor=actor, expected_generation=None)
+        saved = json.loads(rows()[2])["config"]
+        assert PLACEHOLDER in saved["roles"]
+        assert "unnumbered-secret-value" not in rows()[2]
 
 
 def test_save_without_placeholder_does_not_invent_one(config, monkeypatch):
     write(config, {"roles": [FILE_ROLE]})
+    import_settings(monkeypatch)
+    actor = users.create_user("boss", "hash", is_admin=True, must_change_password=False)
     for key, value in UNNUMBERED.items():
         monkeypatch.setenv(key, value)
-    save_config(config.load_config(force_reload=True))
-    assert names(json.loads(config.CONFIG_FILE.read_text(encoding="utf-8"))) == ["Files"]
+    changed = {**config.load_config(force_reload=True), "max_client_load": 7}
+    config.publish_web_update(changed, actor=actor, expected_generation=None)
+    assert names(json.loads(rows()[2])["config"]) == ["Files"]

@@ -575,7 +575,7 @@ def test_export_config_requires_admin(app_client):
     assert response.status_code == status.HTTP_403_FORBIDDEN
 
 
-def test_update_config(app_client):
+def test_update_config(app_client, stored_settings):
     _, headers = login(app_client)
     payload = {
         "roles": [
@@ -592,13 +592,11 @@ def test_update_config(app_client):
     assert response.status_code == status.HTTP_200_OK, response.json()
 
 
-def test_update_config_clears_s3_client_cache(app_client):
+def test_update_config_clears_s3_client_cache(app_client, stored_settings):
     """POST /api/config must clear the S3 client cache so subsequent requests
     re-create clients with the new config (region, endpoint, credentials).
 
-    Regression: prior to this fix the monkey-patch on `config_module.save_config`
-    was dead code (main.py imported `save_config` directly, bypassing the patch),
-    so admin edits to a broken role's region required a container restart.
+    Otherwise an admin's edit of a broken role's region would need a container restart.
     """
     from another_s3_manager import s3_client
 
@@ -620,7 +618,7 @@ def test_update_config_clears_s3_client_cache(app_client):
     assert s3_client._s3_clients_cache == {}
 
 
-def test_update_config_clears_boto3_credential_cache(app_client, monkeypatch):
+def test_update_config_clears_boto3_credential_cache(app_client, stored_settings, monkeypatch):
     """POST /api/config must also flush boto3/botocore's credential cache.
 
     The bare _s3_clients_cache dict clear is insufficient for `assume_role` /
@@ -1061,7 +1059,7 @@ def test_me_returns_allowed_roles(app_client, monkeypatch):
     """/api/me must include allowed_roles for the React sidebar."""
     monkeypatch.setenv("ADMIN_PASSWORD", "test-pw")
     from another_s3_manager.auth import hash_password
-    from another_s3_manager.config import load_config, save_config
+    from another_s3_manager.config import load_config
     from another_s3_manager.users import save_users
 
     cfg = load_config(force_reload=True)
@@ -1161,9 +1159,9 @@ def test_unban_expired_ban_is_not_found(app_client):
     assert response.json()["detail"] == "User is not banned"
 
 
-def test_get_config_admin_read_only(app_client, mocker):
+def test_get_config_admin_read_only(app_client):
+    """The operator's file is never written, whatever its permissions are."""
     _, headers = login(app_client)
-    mocker.patch("another_s3_manager.config.is_config_writable", return_value=False)
     response = app_client.get("/api/config", headers=headers)
     assert response.status_code == status.HTTP_200_OK
     assert response.json()["is_read_only"] is True
@@ -1280,7 +1278,7 @@ def test_list_bans_includes_remaining_minutes(app_client, mocker):
     assert data["remaining_minutes"] >= 1
 
 
-def test_update_config_requires_admin(app_client):
+def test_update_config_requires_admin(app_client, stored_settings):
     create_user("viewer", is_admin=False)
     login_response = app_client.post("/api/login", data={"username": "viewer", "password": "password"})
     assert login_response.status_code == status.HTTP_200_OK
@@ -1294,24 +1292,24 @@ def test_update_config_requires_admin(app_client):
     assert response.status_code == status.HTTP_403_FORBIDDEN
 
 
-def test_update_config_read_only(app_client, mocker):
+def test_update_config_read_only(app_client):
     _, headers = login(app_client)
-    mocker.patch("another_s3_manager.config.is_config_writable", return_value=False)
     response = app_client.post(
         "/api/config",
         json={"roles": []},
         headers=headers,
     )
     assert response.status_code == status.HTTP_403_FORBIDDEN
+    assert response.json()["detail"]["code"] == "CONFIG_MANAGED"
 
 
-def test_update_config_invalid_structure(app_client):
+def test_update_config_invalid_structure(app_client, stored_settings):
     _, headers = login(app_client)
     response = app_client.post("/api/config", json={}, headers=headers)
     assert response.status_code == status.HTTP_400_BAD_REQUEST
 
 
-def test_update_config_enable_lazy_loading_not_bool(app_client):
+def test_update_config_enable_lazy_loading_not_bool(app_client, stored_settings):
     _, headers = login(app_client)
     payload = {
         "roles": [],
@@ -1321,7 +1319,7 @@ def test_update_config_enable_lazy_loading_not_bool(app_client):
     assert response.status_code == status.HTTP_400_BAD_REQUEST
 
 
-def test_update_config_max_file_size_invalid(app_client):
+def test_update_config_max_file_size_invalid(app_client, stored_settings):
     _, headers = login(app_client)
     payload = {
         "roles": [],
@@ -1331,7 +1329,7 @@ def test_update_config_max_file_size_invalid(app_client):
     assert response.status_code == status.HTTP_400_BAD_REQUEST
 
 
-def test_update_config_credentials_invalid_access_key(app_client):
+def test_update_config_credentials_invalid_access_key(app_client, stored_settings):
     _, headers = login(app_client)
     payload = {
         "roles": [
@@ -1347,7 +1345,7 @@ def test_update_config_credentials_invalid_access_key(app_client):
     assert response.status_code == status.HTTP_400_BAD_REQUEST
 
 
-def test_update_config_credentials_missing_secret(app_client):
+def test_update_config_credentials_missing_secret(app_client, stored_settings):
     _, headers = login(app_client)
     payload = {
         "roles": [
@@ -1362,7 +1360,7 @@ def test_update_config_credentials_missing_secret(app_client):
     assert response.status_code == status.HTTP_400_BAD_REQUEST
 
 
-def test_update_config_profile_requires_name(app_client):
+def test_update_config_profile_requires_name(app_client, stored_settings):
     _, headers = login(app_client)
     payload = {
         "roles": [
@@ -1376,7 +1374,7 @@ def test_update_config_profile_requires_name(app_client):
     assert response.status_code == status.HTTP_400_BAD_REQUEST
 
 
-def test_update_config_assume_role_requires_arn(app_client):
+def test_update_config_assume_role_requires_arn(app_client, stored_settings):
     _, headers = login(app_client)
     payload = {
         "roles": [
@@ -1390,7 +1388,7 @@ def test_update_config_assume_role_requires_arn(app_client):
     assert response.status_code == status.HTTP_400_BAD_REQUEST
 
 
-def test_update_config_s3_compatible_success(app_client):
+def test_update_config_s3_compatible_success(app_client, stored_settings):
     _, headers = login(app_client)
     payload = {
         "roles": [
@@ -1415,7 +1413,7 @@ def test_update_config_s3_compatible_success(app_client):
     assert response.status_code == status.HTTP_200_OK
 
 
-def test_update_config_s3_compatible_missing_endpoint_url(app_client):
+def test_update_config_s3_compatible_missing_endpoint_url(app_client, stored_settings):
     _, headers = login(app_client)
     payload = {
         "roles": [
@@ -1432,7 +1430,7 @@ def test_update_config_s3_compatible_missing_endpoint_url(app_client):
     assert "endpoint_url" in response.json()["detail"].lower()
 
 
-def test_update_config_s3_compatible_missing_access_key_id(app_client):
+def test_update_config_s3_compatible_missing_access_key_id(app_client, stored_settings):
     _, headers = login(app_client)
     payload = {
         "roles": [
@@ -1449,7 +1447,7 @@ def test_update_config_s3_compatible_missing_access_key_id(app_client):
     assert "access_key_id" in response.json()["detail"].lower()
 
 
-def test_update_config_s3_compatible_missing_secret(app_client):
+def test_update_config_s3_compatible_missing_secret(app_client, stored_settings):
     _, headers = login(app_client)
     payload = {
         "roles": [
@@ -1466,7 +1464,7 @@ def test_update_config_s3_compatible_missing_secret(app_client):
     assert "secret_access_key" in response.json()["detail"].lower()
 
 
-def test_update_config_s3_compatible_empty_endpoint_url(app_client):
+def test_update_config_s3_compatible_empty_endpoint_url(app_client, stored_settings):
     _, headers = login(app_client)
     payload = {
         "roles": [
@@ -1484,7 +1482,7 @@ def test_update_config_s3_compatible_empty_endpoint_url(app_client):
     assert "endpoint_url" in response.json()["detail"].lower()
 
 
-def test_update_config_s3_compatible_empty_access_key_id(app_client):
+def test_update_config_s3_compatible_empty_access_key_id(app_client, stored_settings):
     _, headers = login(app_client)
     payload = {
         "roles": [
@@ -1502,7 +1500,7 @@ def test_update_config_s3_compatible_empty_access_key_id(app_client):
     assert "access_key_id" in response.json()["detail"].lower()
 
 
-def test_update_config_s3_compatible_preserves_secret_on_edit(app_client):
+def test_update_config_s3_compatible_preserves_secret_on_edit(app_client, stored_settings):
     _, headers = login(app_client)
     # First, create a role with secret
     payload = {
@@ -1974,7 +1972,7 @@ def test_admin_can_clear_user_allowed_roles(app_client):
 
 def test_admin_can_partially_update_user_omitting_roles(app_client):
     """If allowed_roles key is absent, existing roles must be preserved."""
-    from another_s3_manager.config import load_config, save_config
+    from another_s3_manager.config import load_config
 
     cfg = load_config(force_reload=True)
     cfg["roles"].append({"name": "RoleA", "type": "default"})
@@ -2029,7 +2027,7 @@ def test_get_config_includes_mcp_fields(app_client):
     assert "mcp_global_max_read_bytes" in body
 
 
-def test_post_config_persists_mcp_fields(app_client):
+def test_post_config_persists_mcp_fields(app_client, stored_settings):
     """POST /api/config must accept and persist all 4 MCP fields."""
     _, headers = login(app_client)
     initial = app_client.get("/api/config", headers=headers).json()
@@ -2046,7 +2044,7 @@ def test_post_config_persists_mcp_fields(app_client):
     assert after["mcp_global_max_read_bytes"] == 2_097_152
 
 
-def test_post_config_validates_mcp_global_max_read_bytes_range(app_client):
+def test_post_config_validates_mcp_global_max_read_bytes_range(app_client, stored_settings):
     """POST /api/config must reject mcp_global_max_read_bytes > 10MB."""
     _, headers = login(app_client)
     cfg = app_client.get("/api/config", headers=headers).json()
@@ -2055,7 +2053,7 @@ def test_post_config_validates_mcp_global_max_read_bytes_range(app_client):
     assert resp.status_code == 422
 
 
-def test_post_config_preserves_mcp_fields_when_omitted(app_client):
+def test_post_config_preserves_mcp_fields_when_omitted(app_client, stored_settings):
     """POST /api/config without MCP fields must preserve previously saved values."""
     _, headers = login(app_client)
     cfg = app_client.get("/api/config", headers=headers).json()
@@ -2091,7 +2089,7 @@ def test_get_config_includes_big_bucket_mcp_fields(app_client):
     assert body["mcp_list_max_page_size"] == 10_000
 
 
-def test_post_config_persists_big_bucket_mcp_fields(app_client):
+def test_post_config_persists_big_bucket_mcp_fields(app_client, stored_settings):
     """POST /api/config must accept and persist all four keys."""
     _, headers = login(app_client)
     cfg = app_client.get("/api/config", headers=headers).json()
@@ -2108,7 +2106,7 @@ def test_post_config_persists_big_bucket_mcp_fields(app_client):
     assert after["mcp_list_max_page_size"] == 2000
 
 
-def test_post_config_rejects_invalid_big_bucket_mcp_fields(app_client):
+def test_post_config_rejects_invalid_big_bucket_mcp_fields(app_client, stored_settings):
     """Non-int, boolean, zero and over-ceiling values are rejected with 422."""
     _, headers = login(app_client)
     base = app_client.get("/api/config", headers=headers).json()
@@ -2136,7 +2134,7 @@ def test_post_config_rejects_invalid_big_bucket_mcp_fields(app_client):
         assert resp.status_code == 422, f"{key}={bad!r} should be rejected, got {resp.status_code}"
 
 
-def test_post_config_preserves_big_bucket_mcp_fields_when_omitted(app_client):
+def test_post_config_preserves_big_bucket_mcp_fields_when_omitted(app_client, stored_settings):
     """POST without the four keys must preserve previously saved values."""
     _, headers = login(app_client)
     cfg = app_client.get("/api/config", headers=headers).json()
@@ -2405,7 +2403,7 @@ def test_get_config_returns_presigned_ttl_fields(app_client):
     assert body["presigned_url_max_ttl"] == 604800
 
 
-def test_update_config_persists_presigned_ttls(app_client):
+def test_update_config_persists_presigned_ttls(app_client, stored_settings):
     """Admin can save valid default + max presigned TTL."""
     _, headers = login(app_client)
     cfg = app_client.get("/api/config").json()
@@ -2418,7 +2416,7 @@ def test_update_config_persists_presigned_ttls(app_client):
     assert after["presigned_url_max_ttl"] == 86400
 
 
-def test_update_config_rejects_default_over_max(app_client):
+def test_update_config_rejects_default_over_max(app_client, stored_settings):
     """default > max → 400."""
     _, headers = login(app_client)
     cfg = app_client.get("/api/config").json()
@@ -2428,7 +2426,7 @@ def test_update_config_rejects_default_over_max(app_client):
     assert save.status_code == 400
 
 
-def test_update_config_rejects_max_over_ceiling(app_client):
+def test_update_config_rejects_max_over_ceiling(app_client, stored_settings):
     """max above the 7-day ceiling → 400."""
     _, headers = login(app_client)
     cfg = app_client.get("/api/config").json()
@@ -2437,7 +2435,7 @@ def test_update_config_rejects_max_over_ceiling(app_client):
     assert save.status_code == 400
 
 
-def test_update_config_rejects_below_minimum_ttl(app_client):
+def test_update_config_rejects_below_minimum_ttl(app_client, stored_settings):
     """default below the 60s floor → 400."""
     _, headers = login(app_client)
     cfg = app_client.get("/api/config").json()
@@ -2463,7 +2461,7 @@ def test_presigned_endpoint_accepts_expires_in_exactly_max(app_client, mocker):
     assert resp.json()["expires_in"] == 604800
 
 
-def test_update_config_preserves_omitted_ttl_field(app_client):
+def test_update_config_preserves_omitted_ttl_field(app_client, stored_settings):
     """Saving only max_ttl preserves the existing default_ttl (preserve-on-omit)."""
     _, headers = login(app_client)
     cfg = app_client.get("/api/config").json()
@@ -2741,7 +2739,7 @@ def test_get_config_exposes_extension_lists_for_non_admin(app_client):
     assert response_with_roles.json()["preview_text_extensions"] == ["ts", "tsx"]
 
 
-def test_clearing_extension_lists_persists_across_reload(app_client):
+def test_clearing_extension_lists_persists_across_reload(app_client, stored_settings):
     """End-to-end: admin clears both extension lists to [] via POST /api/config;
     the empty lists must stick across a reload (no re-seed) — key presence is the
     migrated marker now."""

@@ -254,7 +254,7 @@ def test_web_download_sse_c_object_without_key_is_a_409(app_client, mocker):
     assert response.json()["detail"]["code"] == "SSE_C_KEY_REQUIRED"
 
 
-def test_web_never_echoes_an_unparseable_storage_response(app_client):
+def test_web_never_echoes_an_unparseable_storage_response(app_client, stored_settings):
     """C-01: a role endpoint answering non-XML (IMDS JSON) must not come back in the API answer."""
     import http.server
     import threading

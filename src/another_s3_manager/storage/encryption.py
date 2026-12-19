@@ -132,7 +132,7 @@ def check_encryption_fields(role: Mapping) -> None:
 
 
 def sse_key_env_for(role_name: object) -> str:
-    """The one variable a config.json role may read its SSE-C key from: ASM_SSE_KEY_<ROLE>.
+    """The one variable a configured role may read its SSE-C key from: ASM_SSE_KEY_<ROLE>.
 
     <ROLE> is the role name upper-cased with every character outside A-Z and 0-9 turned
     into `_` (`team-a` -> `ASM_SSE_KEY_TEAM_A`). Binding the variable to the role's own name

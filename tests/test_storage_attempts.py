@@ -781,7 +781,7 @@ def test_a_check_costs_one_small_read_of_each_source(store, alice, job, monkeypa
         with monkeypatch.context() as patch:
             for module in (service, document):
                 patch.setattr(module, "deepcopy", expensive)
-            patch.setattr(service, "load_file", expensive)
+            patch.setattr(service, "managed_settings", expensive)
             patch.setattr(service.DatabaseConfiguration, "_open", expensive)
             with pytest.raises(AssertionError):
                 config.load_config()  # the guards are in place

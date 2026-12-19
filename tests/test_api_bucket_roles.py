@@ -72,7 +72,7 @@ def test_bucket_role_validation_codes(app_client, mocker, role, actor, expected)
     _assert_bucket_role_validation(app_client, mocker, "files", role, actor, expected)
 
 
-def test_invalid_allowlist_rejected_before_save_or_grant_pruning(app_client, mocker):
+def test_invalid_allowlist_rejected_before_save_or_grant_pruning(app_client, stored_settings, mocker):
     from another_s3_manager import config
 
     _, headers = login(app_client)
@@ -91,7 +91,8 @@ def test_invalid_allowlist_rejected_before_save_or_grant_pruning(app_client, moc
 
 
 def test_explicit_role_lists_configured_buckets(app_client, mocker):
-    from another_s3_manager.config import load_config, save_config
+    from another_s3_manager.config import load_config
+    from tests.settings_store import save_config
 
     config = load_config()
     config["roles"][0]["allowed_buckets"] = [" Test-Bucket "]
@@ -108,7 +109,8 @@ def test_explicit_role_lists_configured_buckets(app_client, mocker):
 
 @pytest.mark.parametrize("endpoint", [e for e in ENDPOINTS if e != "buckets"])
 def test_bucket_scope_is_enforced(app_client, mocker, endpoint):
-    from another_s3_manager.config import load_config, save_config
+    from another_s3_manager.config import load_config
+    from tests.settings_store import save_config
 
     config = load_config()
     config["roles"][0]["allowed_buckets"] = ["other-bucket"]

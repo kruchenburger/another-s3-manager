@@ -6,6 +6,7 @@ import socket
 import pytest
 
 from another_s3_manager import config
+from tests.configuration.stored_config import rows
 from tests.settings_store import prepare_update
 from tests.test_main import login
 
@@ -54,13 +55,13 @@ def test_new_endpoint_answers_422(monkeypatch, url, message):
     assert (caught.value.status_code, caught.value.detail) == (422, message)
 
 
-def test_web_save_refuses_metadata_without_publishing(app_client):
+def test_web_save_refuses_metadata_without_publishing(app_client, stored_settings):
     _, headers = login(app_client)
-    before = config.CONFIG_FILE.read_bytes()
+    before = rows()
     response = app_client.post("/api/config", json={"roles": [role("http://metadata")]}, headers=headers)
     assert response.status_code == 422
     assert response.json()["detail"] == NEVER
-    assert config.CONFIG_FILE.read_bytes() == before
+    assert rows() == before
 
 
 def test_strict_save_without_dns_preserves_path(monkeypatch):
@@ -96,9 +97,8 @@ def test_existing_s3_endpoint_is_compared_after_trimming(monkeypatch):
     assert updated["roles"][0]["endpoint_url"] == "http://localhost"
 
 
-@pytest.mark.parametrize(("writable", "marker"), [(False, False), (True, True)])
-def test_file_role_cannot_claim_exemption(monkeypatch, writable, marker):
-    monkeypatch.setattr(config, "is_config_writable", lambda: writable)
+@pytest.mark.parametrize("marker", [False, True])
+def test_file_role_cannot_claim_exemption(marker):
     sent = {"name": "store", "type": "default", "endpoint_url": "http://metadata", "managed_by_env": marker}
     with pytest.raises(config.ConfigUpdateError) as caught:
         prepare_update({"roles": [sent]}, {})

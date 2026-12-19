@@ -199,7 +199,7 @@ def test_web_delete_reports_objects_deleted_before_revocation(app_client, monkey
     }
 
 
-def test_config_post_rejects_inherited_invalid_delete_permission(app_client):
+def test_config_post_rejects_inherited_invalid_delete_permission(app_client, stored_settings):
     from another_s3_manager import config
 
     _, headers = login(app_client)

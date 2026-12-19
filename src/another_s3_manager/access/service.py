@@ -1210,7 +1210,7 @@ def link_sso_pending(actor, user_id, *, email, days, confirm=None) -> dict:
         row = _link_target(session, user_id)
         reason = _pending_unavailable(settings, row)
         if reason == "EMAIL_LINKING_OFF":
-            raise _link_denied(reason, "Turn on auth.oidc.email_linking in config.json first.")
+            raise _link_denied(reason, "The operator has to turn on auth.oidc.email_linking first.")
         if reason == "SSO_NOT_CONFIGURED":
             raise _link_denied(reason, "SSO is not configured.")
         dead = _require_linkable_target(session, row, settings, now)

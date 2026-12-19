@@ -453,7 +453,7 @@ def test_route_config_exposes_max_client_load(app_client, moto_s3):
     assert response.json()["max_client_load"] == 10000
 
 
-def test_update_config_preserves_max_client_load_when_omitted(app_client, moto_s3):
+def test_update_config_preserves_max_client_load_when_omitted(app_client, stored_settings, moto_s3):
     """POST /api/config without max_client_load keeps the saved value.
 
     Every other config field has a preserve-on-omit block in update_config;

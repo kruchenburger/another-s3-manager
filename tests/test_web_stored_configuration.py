@@ -72,15 +72,31 @@ def test_an_administrator_reads_the_version_and_the_state(api):
     assert role_of(body, "Default") == {**DEFAULT, "available": True, "sse_approved": False}
 
 
-def test_config_json_answers_as_before(api):
-    client, headers, _ = api(CLOSED, store=FileStore)
+def test_a_managed_file_is_shown_without_a_generation(api):
+    client, _, _ = api(CLOSED, store=FileStore)
     response = client.get("/api/config")
-    assert "etag" not in response.headers and not VERSION_FIELDS & response.json().keys()
-    # An empty list in the file is every bucket, shown as such.
-    assert response.json()["roles"] == [{**CLOSED, "allowed_buckets": None}]
-    saved = client.post("/api/config", json={"roles": [DEFAULT]}, headers={**headers, "If-Match": "anything"})
-    assert saved.status_code == 200 and saved.json().keys() == {"message", "removed_mapping_rules"}
-    assert client.post("/api/config", content=b"{", headers=headers).status_code == 422
+    body = response.json()
+    assert "etag" not in response.headers
+    assert (body["schema_version"], body["generation"], body["is_read_only"]) == (2, None, True)
+    assert body["configuration"] == {
+        "mode": "managed",
+        "endpoint_policy": "compatible",
+        "key_state": "not-needed",
+        "warnings": ["ENDPOINT_COMPATIBILITY"],
+    }
+    # An empty list in a file without a schema_version is every bucket, shown as such.
+    assert body["roles"] == [{**CLOSED, "allowed_buckets": None, "available": True}]
+
+
+@pytest.mark.parametrize(
+    "body", [{"roles": [DEFAULT]}, {"schema_version": 2, "roles": [{**DEFAULT, "allowed_buckets": []}]}]
+)
+def test_a_managed_file_is_never_saved_over(api, body):
+    client, headers, _ = api(store=FileStore)
+    before = config.CONFIG_FILE.read_bytes()
+    response = client.post("/api/config", json=body, headers=headers)
+    assert refusal(response) == (403, "CONFIG_MANAGED")
+    assert config.CONFIG_FILE.read_bytes() == before
 
 
 def test_an_unusable_role_is_shown_to_administrators_as_stored_and_to_others_as_a_name(api):
@@ -303,18 +319,15 @@ def test_a_body_that_is_not_one_json_object_is_refused(api, content):
     assert response.json()["detail"]["message"] == "Configuration must be a valid JSON object."
 
 
-@pytest.mark.parametrize("store,expected", [(DatabaseStore, dict), (FileStore, str)])
-def test_a_body_over_the_limit_is_refused(api, store, expected):
+@pytest.mark.parametrize("store", [DatabaseStore, FileStore])
+def test_a_body_over_the_limit_is_refused(api, store):
     client, headers, _ = api(store=store)
     response = client.post("/api/config", json={"roles": [], "x": "a" * (1024 * 1024)}, headers=headers)
     assert response.status_code == 413
-    detail = response.json()["detail"]
-    assert isinstance(detail, expected)
-    if expected is dict:
-        assert detail == {
-            "code": "CONFIG_TOO_LARGE",
-            "message": "Configuration exceeds the supported size limit.",
-        }
+    assert response.json()["detail"] == {
+        "code": "CONFIG_TOO_LARGE",
+        "message": "Configuration exceeds the supported size limit.",
+    }
 
 
 @pytest.mark.parametrize(
@@ -437,16 +450,6 @@ def test_an_old_page_saves_what_it_was_shown(api):
     assert config.load_config()["roles"] == [{**DEFAULT, "allowed_buckets": None}]
 
 
-def test_a_versioned_save_is_refused_while_config_json_is_the_authority(api):
-    """The file would read its empty list as every bucket."""
-    client, headers, _ = api(store=FileStore)
-    before = config.CONFIG_FILE.read_bytes()
-    body = {"schema_version": 2, "roles": [{**DEFAULT, "allowed_buckets": []}]}
-    response = client.post("/api/config", json=body, headers=headers)
-    assert refusal(response) == (422, "CONFIG_VERSION_UNSUPPORTED")
-    assert config.CONFIG_FILE.read_bytes() == before
-
-
 # --- Export ---
 
 
@@ -460,7 +463,7 @@ def exported(client):
     return response.text, body
 
 
-def test_the_export_of_config_json_has_no_secret_and_the_new_bucket_meaning(api):
+def test_the_export_of_a_managed_file_has_no_secret_and_the_new_bucket_meaning(api):
     keyed = {**KEYED, "secret_access_key": SECRET, "allowed_buckets": []}
     client, _, _ = api(DEFAULT, keyed, store=FileStore)
     text, body = exported(client)

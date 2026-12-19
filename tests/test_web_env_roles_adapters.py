@@ -48,7 +48,7 @@ def test_get_config_marks_env_roles_and_hides_secret(app_client, monkeypatch):
     assert SECRET not in str(body)
 
 
-def test_post_config_without_env_role_keeps_grants(app_client, monkeypatch):
+def test_post_config_without_env_role_keeps_grants(app_client, stored_settings, monkeypatch):
     set_env(monkeypatch, LOCAL)
     member(("local",))
     _, headers = login(app_client)
@@ -64,7 +64,7 @@ def test_post_config_without_env_role_keeps_grants(app_client, monkeypatch):
     assert "local" not in config.CONFIG_FILE.read_text(encoding="utf-8")
 
 
-def test_post_config_edited_env_role_answers_422(app_client, monkeypatch):
+def test_post_config_edited_env_role_answers_422(app_client, stored_settings, monkeypatch):
     set_env(monkeypatch, LOCAL)
     _, headers = login(app_client)
     payload = config.load_config(force_reload=True)
@@ -155,7 +155,7 @@ def test_allow_delete_false_blocks_web_delete(app_client, moto_s3, monkeypatch):
     assert moto_s3.get_object(Bucket="env-bucket", Key="keep.txt")["Body"].read() == b"x"
 
 
-def test_post_config_env_role_with_other_secret_answers_422(app_client, monkeypatch):
+def test_post_config_env_role_with_other_secret_answers_422(app_client, stored_settings, monkeypatch):
     set_env(monkeypatch, LOCAL)
     _, headers = login(app_client)
     payload = app_client.get("/api/config", headers=headers).json()
@@ -165,7 +165,7 @@ def test_post_config_env_role_with_other_secret_answers_422(app_client, monkeypa
     assert "another-secret-value" not in response.text
 
 
-def test_post_config_env_role_as_get_shows_it_is_accepted(app_client, monkeypatch):
+def test_post_config_env_role_as_get_shows_it_is_accepted(app_client, stored_settings, monkeypatch):
     set_env(monkeypatch, LOCAL)
     _, headers = login(app_client)
     payload = app_client.get("/api/config", headers=headers).json()
@@ -294,7 +294,7 @@ def test_startup_without_yield_has_no_default_warning(monkeypatch, tmp_path, mai
     assert "role Default now uses" not in main_log.text
 
 
-def test_compat_off_after_saves_gives_default_and_grants_back(app_client, monkeypatch):
+def test_compat_off_after_saves_gives_default_and_grants_back(app_client, stored_settings, monkeypatch):
     current = own_settings()
     current["roles"] = [dict(config._DEFAULT_ROLE_PLACEHOLDER), {"name": "Files", "type": "default"}]
     save_config(current)

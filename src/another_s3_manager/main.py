@@ -838,7 +838,7 @@ async def http_exception_handler(request: Request, exc: HTTPException):
 async def config_invalid_handler(
     request: Request, exc: config_module.ConfigInvalid | access_service.ConfigurationChanged
 ):
-    # The edited config file is never applied; requests that read it are refused until it is fixed.
+    # An unusable configuration is never applied; requests that read it are refused until it is fixed.
     return JSONResponse(status_code=503, content={"detail": exc.public_detail()})
 
 
@@ -2204,7 +2204,7 @@ def _config_view(config: Dict[str, Any], current_user: Dict[str, Any]) -> Dict[s
     # Check if deletion is disabled (from environment variable or config)
     disable_deletion = config_module.is_deletion_disabled(config)
 
-    # Get enable_lazy_loading from config file, fallback to environment variable, then default
+    # Get enable_lazy_loading from the configuration, fallback to environment variable, then default
     enable_lazy_loading = config.get("enable_lazy_loading")
     if enable_lazy_loading is None:
         enable_lazy_loading = os.getenv("ENABLE_LAZY_LOADING", "true").lower() == "true"

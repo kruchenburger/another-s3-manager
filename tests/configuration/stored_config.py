@@ -1,4 +1,4 @@
-"""A stored configuration for tests (not a test module). Nothing at runtime installs one yet."""
+"""Both configuration authorities for tests, without the import of a first start (not a test module)."""
 
 import json
 import os
@@ -70,7 +70,7 @@ class DatabaseStore:
 
 
 class FileStore:
-    """config.json is the authority. `change` edits the file and publishes the edit."""
+    """The managed file is the authority. `change` edits the file and publishes the edit."""
 
     def __init__(self, _monkeypatch, settings):
         self.settings = deepcopy(settings)

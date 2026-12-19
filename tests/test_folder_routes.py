@@ -214,7 +214,7 @@ def test_unsupported_nested_key_and_destination_length_are_400(session):
     assert response.json()["detail"]["code"] == "KEY_TOO_LONG"
 
 
-def test_move_limit_config_is_preserved_and_validated(session):
+def test_move_limit_config_is_preserved_and_validated(stored_settings, session):
     client, _, headers = session
     cfg = moves.config.load_config()
     cfg["move_max_objects"] = 17

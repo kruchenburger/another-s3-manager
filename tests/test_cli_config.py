@@ -36,7 +36,7 @@ KEYED = {"name": "Keyed", "type": "credentials", "access_key_id": "AKIA" + "A" *
 MANAGED = control_record.ControlRecord("managed", control_record.FRESH).dump()
 
 UNINITIALIZED = (
-    "ASM reads its configuration from config.json; the database holds none yet. Edit that file instead. "
+    "No configuration is recorded yet: ASM records one when it starts. Start ASM once, then run the command again. "
     "Nothing was changed."
 )
 OPERATOR_FILE = "Configuration is managed by the operator's file. Change that file to update settings."
@@ -194,7 +194,7 @@ def change_commands(write):
     ]
 
 
-def test_nothing_changes_while_config_json_is_the_authority(run, write, tmp_path):
+def test_nothing_changes_before_a_start_recorded_the_authority(run, write, tmp_path):
     before, file_before = table(), config.CONFIG_FILE.read_bytes()
     assert [row[0] for row in before] == [0]
     for command in change_commands(write):
@@ -202,9 +202,7 @@ def test_nothing_changes_while_config_json_is_the_authority(run, write, tmp_path
         assert (refused.out, refused.err.rstrip()) == ("", UNINITIALIZED)
     for mode in ("database", "managed"):
         refused = run("config", "switch-mode", mode, "--from", config.CONFIG_FILE, "--yes", code=1)
-        assert refused.err.rstrip() == (
-            "ASM reads its configuration from config.json and no mode is recorded yet. Nothing was changed."
-        )
+        assert refused.err.rstrip() == UNINITIALIZED
     output = tmp_path / "rollback.json"
     refused = run("config", "prepare-rollback", "--to", "1.8", "--output", output, "--yes", code=1)
     assert "There is nothing to prepare." in refused.err and not output.exists()
@@ -212,7 +210,7 @@ def test_nothing_changes_while_config_json_is_the_authority(run, write, tmp_path
     assert not (tmp_path / "data" / protection.DEFAULT_KEY_FILE_NAME).exists()
 
 
-def test_looking_works_while_config_json_is_the_authority(run, tmp_path):
+def test_looking_works_before_a_start_recorded_the_authority(run, tmp_path):
     status = json.loads(run("config", "status", "--json").out)
     assert (status["mode"], status["generation"]) == ("uninitialized", 0)
     assert status["endpoint_policy"]["effective"] == "compatible"
@@ -221,15 +219,15 @@ def test_looking_works_while_config_json_is_the_authority(run, tmp_path):
     assert document.parse_interchange(output.read_bytes()).config["roles"][0]["name"] == "Default"
 
 
-@pytest.mark.parametrize("version", [{}, {"schema_version": 2}], ids=["plain", "versioned"])
-def test_an_empty_bucket_list_of_config_json_is_exported_as_every_bucket(run, tmp_path, version):
-    """As the server reads that file, whatever version it declares."""
+@pytest.mark.parametrize("version,meaning", [({}, None), ({"schema_version": 2}, [])], ids=["plain", "versioned"])
+def test_an_empty_bucket_list_of_the_file_is_exported_with_its_meaning(run, tmp_path, version, meaning):
+    """Every bucket in a 1.x file, no buckets in a schema-2 file: as the first start would read it."""
     config.CONFIG_FILE.write_text(json.dumps({**version, "roles": [{**TEAM, "allowed_buckets": []}]}))
     redacted, full = tmp_path / "redacted.json", tmp_path / "full.json"
     run("config", "export", "--output", redacted)
     run("config", "export", "--output", full, "--include-secrets", "--yes")
     for path in (redacted, full):
-        assert json.loads(path.read_text(encoding="utf-8"))["roles"] == [{**TEAM, "allowed_buckets": None}]
+        assert json.loads(path.read_text(encoding="utf-8"))["roles"] == [{**TEAM, "allowed_buckets": meaning}]
 
 
 def test_the_console_and_the_web_download_write_the_same_export(run, tmp_path, monkeypatch):
@@ -275,6 +273,7 @@ def test_an_unusable_stored_configuration_has_no_fallback(run):
 
 def test_status_shows_the_mode_key_roles_and_endpoint_policy(run, monkeypatch):
     store_pinned(monkeypatch)
+    monkeypatch.setenv("ASM_SSE_KEY_VAULT", "k" * 32)
     ignored = f"{config.CONFIG_FILE} is ignored: the database holds the configuration."
     result = run("config", "status", "--json")
     assert json.loads(result.out) == {
@@ -820,6 +819,7 @@ def test_a_managed_switch_is_refused_when_a_role_could_not_be_used(run):
 
 
 def test_rekey_moves_everything_to_the_first_key(run, monkeypatch):
+    monkeypatch.setenv("ASM_SSE_KEY_VAULT", "k" * 32)
     store_pinned(monkeypatch, f"{KEY_2} {KEY_1}")
     result = run("config", "rekey", answer="y")
     assert result.prompts == ["Re-encrypt configuration with the first key in the configured key source? [y/N] "]

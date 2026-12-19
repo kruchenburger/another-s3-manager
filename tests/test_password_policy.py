@@ -283,7 +283,7 @@ def test_get_config_includes_password_policy_fields(app_client):
         assert field in body, f"GET /api/config missing {field}"
 
 
-def test_post_config_persists_password_policy_fields(app_client):
+def test_post_config_persists_password_policy_fields(app_client, stored_settings):
     """POST /api/config saves the 5 policy fields and they round-trip via GET."""
     _, headers = login(app_client)
     payload = {
@@ -303,7 +303,7 @@ def test_post_config_persists_password_policy_fields(app_client):
     assert fresh["password_min_special"] == 1
 
 
-def test_post_config_rejects_out_of_range_policy(app_client):
+def test_post_config_rejects_out_of_range_policy(app_client, stored_settings):
     """POST /api/config returns 400 for policy values outside [0, 50]."""
     _, headers = login(app_client)
     payload = {
