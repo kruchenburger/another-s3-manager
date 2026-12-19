@@ -48,11 +48,13 @@ def test_accounts_package_stays_pure_and_other_contexts_never_import_it():
     } <= set(pure["forbidden_modules"])
     access_no_adapters = contracts["access-no-adapters"]
     assert "another_s3_manager.accounts" in access_no_adapters["forbidden_modules"]
-    # Only config's edges are exempt (the Accounts overlay and the Storage encryption rule);
+    # Only the edges of config and its update rules are exempt (the Accounts and Storage rules);
     # a direct Access -> Accounts or Access -> Storage import still breaks it.
     assert access_no_adapters["ignore_imports"] == [
         "another_s3_manager.config -> another_s3_manager.accounts",
         "another_s3_manager.config -> another_s3_manager.storage",
+        "another_s3_manager.configuration.document -> another_s3_manager.accounts",
+        "another_s3_manager.configuration.document -> another_s3_manager.storage",
     ]
     assert "another_s3_manager.accounts" in contracts["access-api-only"]["source_modules"]
     assert "another_s3_manager.accounts" in contracts["storage-api-only"]["source_modules"]
