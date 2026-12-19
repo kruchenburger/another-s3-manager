@@ -85,10 +85,16 @@ if [[ "$result" == 0 ]]; then
   stop_stack
   export PUBLIC_URL='http://127.0.0.1:8080' E2E_BASE_URL='http://127.0.0.1:8080'
   export MCP_OAUTH_ENABLED=true OIDC_OAUTH_E2E=1
-  cat > "$S3_FILE_MANAGER_CONFIG" <<'JSON'
-{"roles": [], "auth": {"oidc": {"role_mapping": {"rules": [{"claim": "groups", "value": "data-team", "admin": true}]}}},
+  cat > "$private_dir/oauth.json" <<'JSON'
+{"schema_version": 2, "roles": [], "auth": {"oidc": {"role_mapping": {"rules": [{"claim": "groups", "value": "data-team", "admin": true}]}}},
  "mcp_oauth": {"enabled": true, "clients": [{"id": "adm_e2e", "name": "E2E client", "redirect_uris": ["http://127.0.0.1/callback"]}]}}
 JSON
+  # The first start imported config.json, so the operator's command changes the settings now.
+  if ! uv run asm config apply --from "$private_dir/oauth.json" --force --yes >"$private_dir/apply.log" 2>&1; then
+    printf 'asm config apply failed; sanitized tail:\n'
+    python3 scripts/ci/oidc_sanitize.py "$private_dir/apply.log" 20 || true
+    exit 1
+  fi
   start_stack
   (cd frontend && npx playwright test --project=oidc-oauth) >>"$private_dir/browser.log" 2>&1 || result=$?
 fi
