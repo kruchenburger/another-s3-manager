@@ -44,7 +44,8 @@ There are two layers:
 - Server-level `mcp_disable_writes` config (admin-only, kill-switch
   for all writes regardless of per-token settings)
 
-Either being on blocks all write operations.
+Either being on blocks all write operations. Turning on `mcp_disable_writes` also stops an
+upload, copy or delete that is already running, at its next write request to S3.
 
 ### Tools
 
@@ -447,7 +448,8 @@ The file's extension or content sniff suggests it's binary. Either:
 - `READ_ONLY_TOKEN`: your token was created with read-only flag set. Make
   a new token with read-only off.
 - `READ_ONLY_SERVER`: server config has `mcp_disable_writes=true`. An
-  admin must change it in Settings.
+  admin must change it in Settings. A tool that was already running can end with
+  it too.
 
 ### `FILE_TOO_LARGE`
 

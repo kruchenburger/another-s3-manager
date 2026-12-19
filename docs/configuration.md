@@ -47,8 +47,9 @@ run `export MSYS_NO_PATHCONV=1` first, or it rewrites paths such as `/app/data`.
 5. [Back up](database.md#backups) again. The first start created `config.key`, and
    [you need it](#the-configuration-key) to read the credentials in the database.
 6. Delete `config.json.migrated.bak`, which is beside the old `config.json`: it holds your
-   credentials in plain text. With the standard path:
-   `docker compose exec app rm /app/data/config.json.migrated.bak`
+   credentials in plain text. If you upgraded, went back and upgraded again, there is also a
+   `config.json.migrated.bak.2`. With the standard path, this deletes all of them:
+   `docker compose exec app sh -c 'rm /app/data/config.json.migrated.bak*'`
 
 The first start reads `config.json`, stores it in the database and renames the
 file to `config.json.migrated.bak`. Users and grants stay as they are. From then
@@ -68,12 +69,13 @@ Check these cases before you upgrade:
 - **SSE-C roles.** The import approves a role when its `ASM_SSE_KEY_…` variable is
   set at that moment. Others wait for [an approval](encryption.md#approve-an-sse-c-role).
   A key that is set but not exactly 32 bytes stops the import.
-- **An invalid setting**, such as a limit, a link lifetime, the password policy, a list of
-  file extensions or an MCP option, stops the import, and the message names the field. 1.x
-  may have ignored it. A number written as text (`"12"`) is accepted.
+- **Unusual values in the settings**, such as limits, link lifetimes, the password policy,
+  lists of file extensions and MCP options. A file without `schema_version` keeps every
+  setting that 1.8 could use, with the value 1.8 used, and the log says so. Only a setting
+  that 1.8 could not work with stops the import, and the message names it.
 - **An incomplete role**, for example one without its secret key, doesn't stop the upgrade.
-  Only that role is unavailable, as in 1.x. Complete or delete it in **Admin Console →
-  Roles**.
+  Only that role is unavailable, as in 1.x. The log names it: `role '…' is imported, but it
+  can't be used: …`. Complete or delete it in **Admin Console → Roles**.
 - **Storage on private addresses** (`http://minio:9000`) keeps working, with a
   warning. Read what that [allows and how to end it](endpoint-policy.md#upgraded-installations).
 - **`config.json` is mounted as a single writable file.** ASM can't rename a
@@ -96,8 +98,10 @@ names the reason and leaves the file and the database as they are, so 1.8 still 
 **Admin Console → Roles** and **Settings**. Two admins can't overwrite each
 other: the second save is refused until that admin reloads.
 
-**Download redacted config** on the Settings page has no credentials in it. It is
-good for review, not as a backup.
+**Download redacted config** on the Settings page leaves the credentials out. It is
+good for review, not as a backup. Endpoint URLs stay as they are stored. If one may contain a
+credential, the page warns `The download may contain credentials` and names the roles: treat
+the file as a secret and correct those endpoints.
 
 ### With `asm config`
 
@@ -151,6 +155,9 @@ rm -f settings.json
 - A file with the credentials of an SSE-C role is refused while the `ASM_SSE_KEY_…`
   variable of that role is set but not exactly 32 bytes. Correct the variable and restart
   ASM first.
+- A file with `"schema_version": 2`, such as an export, is checked like a save on the admin
+  pages. A wrong setting refuses the whole file, and the message names it. A number written
+  as text (`"12"`) is accepted.
 - A 1.x `config.json` needs `--legacy`. It has no `schema_version`, so an empty
   `allowed_buckets` list means every bucket in it. In a file with
   `"schema_version": 2` the empty list means
@@ -264,7 +271,9 @@ docker compose up -d
 ```
 
 Back up the database with the new key. Keep the old key with the older backups: they can
-only be read with it.
+only be read with it. `rekey` and `recover` write a log line that starts with
+`Configuration key maintenance`, with the new generation and the number of credentials and
+approvals concerned, never a key.
 
 With `ASM_CONFIG_KEY_FILE` or `ASM_CONFIG_KEY` the steps are the same, but you edit the
 keys in your secret or environment.
@@ -324,6 +333,10 @@ every save with `CONFIG_MANAGED`; users, grants and tokens are still managed the
   back under the same name is available to the same users again.
 - **SSE-C roles** need no approval: whoever writes the file is the operator.
 
+The settings are checked too. A file with `"schema_version": 2` follows the same rules as a
+save on the admin pages. One without it keeps what
+[1.8 could use](#upgrade-from-1x).
+
 A file that is missing or wrong, also one with a single invalid setting, is never replaced
 by defaults or older settings.
 Sign-in and everything that needs the settings answer 503 until the file is
@@ -359,8 +372,9 @@ To switch an installation that already runs 2.0, stop ASM, run the command, set
 **First, if roles use private addresses, add
 [`ASM_ALLOWED_STORAGE_ORIGINS`](endpoint-policy.md#choose-a-mode)** with their origins to
 the environment in `docker-compose.yml`, and keep it there. The database mode refuses
-other private addresses, and the switch already checks that. Leave `ASM_CONFIG_MODE` as
-it is for now.
+other private addresses. The switch itself refuses only an IP address: a host name such as
+`minio` passes it, and then the first request for a bucket fails. Leave `ASM_CONFIG_MODE`
+as it is for now.
 
 Then export the file and switch. If the file uses `${NAME}`, the first command writes the
 real values:
@@ -517,7 +531,8 @@ Upgrade to 2.0 first and [back up](database.md#backups). Then change the Deploym
   and leave `ASM_CONFIG_MODE` as it is for now.
 - If roles use private addresses, add
   [`ASM_ALLOWED_STORAGE_ORIGINS`](endpoint-policy.md#choose-a-mode) with their origins **in
-  the same change**, and keep it. The switch refuses other private addresses.
+  the same change**, and keep it. The switch refuses only an IP address that is not listed.
+  A host name such as `minio` passes it, and then the first request for a bucket fails.
 
 After the rollout, export the file with its real credentials, and switch:
 

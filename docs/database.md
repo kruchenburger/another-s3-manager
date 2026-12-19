@@ -374,6 +374,37 @@ For live SQLite backups use `sqlite3 .backup`. Copying a running database file a
 can miss committed WAL changes. A backup with its key is a credential: keep it as
 safe as one. Back up objects separately at the provider.
 
+### Restore a backup
+
+**This replaces everything in `DATA_DIR`.** The old content is deleted first, so check that
+the file is complete before you start:
+
+```bash
+tar -tf asm-data.tar
+```
+
+It must finish without an error. A 2.0 backup in database mode lists `config.key`, and with
+SQLite also `another_s3_manager.db`. The image must be the version
+the backup was made with, or a newer one, which upgrades the database at its start. Also put
+back the keys and variables that were set then. Then, with SQLite:
+
+```bash
+docker compose stop app &&
+docker compose run --rm --no-deps -T app sh -c \
+  'umask 077; find /app/data -mindepth 1 -delete && tar -C /app/data -xf -' < asm-data.tar &&
+docker compose up -d
+```
+
+- **With PostgreSQL or MySQL**, run the block without its last line. Load the dump from the
+  **same** backup into an empty database with `psql` or `mysql`, then start ASM. The dump holds
+  the settings, and `config.key` from `DATA_DIR` reads their credentials: one without the
+  other gives roles with **Credentials unavailable**.
+- **In managed mode, or with a 1.x backup**, also put the configuration file back if it was
+  outside `DATA_DIR`. A 1.x backup and managed mode have no `config.key`.
+
+A restore also brings back old passwords, tokens and grants. Check them before you let users
+in.
+
 ## Going back
 
 Run the commands with the image you are leaving, with ASM **stopped**, and with the
