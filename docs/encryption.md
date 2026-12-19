@@ -1,15 +1,16 @@
 ---
 title: "Server-side encryption per role in ASM"
-description: "Turn on SSE-S3, SSE-KMS or SSE-C for a storage role: config.json fields, the key variable for SSE-C, what ASM refuses and what changes for links."
+description: "Turn on SSE-S3, SSE-KMS or SSE-C for a storage role: the settings, the key variable and the approval for SSE-C, what ASM refuses and what changes for links."
 ---
 
 # Server-side encryption per role
 
 A [role](users-roles-permissions.md) can encrypt what ASM writes through it:
 uploads, copies, moves and new folders, from the web UI and MCP. Set it in
-**Admin Console → Roles → Encryption** or in `config.json`.
+**Admin Console → Roles → Encryption**, or in the
+[settings file](configuration.md) you apply or manage.
 
-| Mode    | `config.json`                                                         | Notes                                                                  |
+| Mode    | In a file                                                             | Notes                                                                  |
 | ------- | --------------------------------------------------------------------- | ---------------------------------------------------------------------- |
 | SSE-S3  | `"sse_type": "SSE-S3"`                                                | The storage service manages the keys.                                  |
 | SSE-KMS | `"sse_type": "SSE-KMS"`, optional `"sse_kms_key_id": "<id>"`          | Without a key ID the bucket's default KMS key is used.                 |
@@ -28,7 +29,7 @@ turning on SSE-KMS or SSE-C.
 
 ## SSE-C key
 
-The key never lives in `config.json`. Each role reads it from one variable
+The key is never stored. Each role reads it from one variable
 named after the role: `ASM_SSE_KEY_` plus the role name in upper case, with
 every character other than A-Z and 0-9 replaced by `_`.
 
@@ -45,12 +46,39 @@ environment:
 - A role saved in the UI can't use `SSE_KEY` or another role's variable.
   `SSE_KEY` belongs to the [s3manager environment roles](migrating-from-s3manager.md).
 
-<!-- prettier-ignore -->
-!!! warning "Check the role's endpoint before setting its key variable"
-    The key goes to the role's endpoint with every request, and a role created
-    in the UI may point anywhere. Read the endpoint in `config.json` first.
-    Startup logs one line per SSE-C role:
-    `role 'billing': server-side encryption SSE-C, type s3_compatible, key from ASM_SSE_KEY_BILLING, endpoint s3.example.com`.
+### Approve an SSE-C role
+
+ASM sends the key to the role's endpoint with every request, and a role created in
+the UI may point anywhere. So a role in the database gets its key only after you, the
+operator, have approved its endpoint on the command line. Until then the Roles page
+shows **Operator approval required**.
+
+1. Create the role in the UI and set its `ASM_SSE_KEY_…` variable. Recreate the
+   container.
+2. Read the endpoint that `asm config status` prints for the role, and check that it
+   is your storage.
+3. Approve exactly that endpoint. Use `aws` for a role without an endpoint:
+
+```bash
+docker compose exec app asm config status
+docker compose exec app asm config approve-sse billing --endpoint https://s3.example.com
+```
+
+The role works at once. If the command says `the endpoint differs from the stored
+one`, somebody changed the role: check it again.
+
+An approved role is locked in the UI: only its description, bucket access and delete
+switch can change there, and it can be deleted. To change the endpoint, TLS settings,
+credentials or encryption, use
+[`asm config apply`](configuration.md#with-asm-config) and approve again.
+
+- [Upgrading from 1.x](configuration.md#upgrade-from-1x) approves the roles whose
+  variable is set at that moment.
+- Roles in a [managed file](configuration.md#managed-file) need no approval. Check the
+  endpoint in the file before you set the variable.
+- [Recovering from a lost key](configuration.md#if-the-key-is-lost) and
+  [moving from a managed file to the database](configuration.md#choose-or-switch-the-mode)
+  remove all approvals.
 
 ### The endpoint needs HTTPS with certificate checks on
 
@@ -65,17 +93,6 @@ environment:
 volumes:
   - ./ca.crt:/certs/ca.crt:ro
 ```
-
-### Once the variable is set, the role is operator-managed
-
-- The Roles page marks it "key from environment".
-- Only its description, buckets and delete switch can change in the UI. For
-  the endpoint, TLS settings, credentials or encryption, edit `config.json`
-  and restart.
-- The UI can delete it but can't create one.
-
-Choosing SSE-C in the UI before the variable exists works. The form shows
-the variable name and says to set it to exactly 32 bytes and restart ASM.
 
 ### No temporary links
 
@@ -92,15 +109,14 @@ SSE-C role reads only objects encrypted with its key.
 
 ## What ASM refuses
 
-ASM stops at startup, with one `CRITICAL` line and exit code 1, when:
+Saving is refused with 422 when two SSE-C roles share a variable, an encryption value
+is invalid, or an SSE-C role's endpoint is plain HTTP or has certificate checks off.
 
-- an SSE-C key is not exactly 32 bytes;
-- two SSE-C roles share a variable;
-- an encryption value is invalid;
-- an SSE-C role's endpoint is plain HTTP or has certificate checks off. Saving
-  such a role in the UI is refused with 422.
+In a [managed file](configuration.md#managed-file) these errors, and a key that is not
+exactly 32 bytes, stop the start with one `CRITICAL` line and exit code 1.
 
-A missing SSE-C key is only a warning: ASM starts, and that role alone
-refuses its requests until the variable is set and ASM restarts.
+In the database, a missing key or one of the wrong length costs only its role: ASM
+starts, and the role refuses its requests until the variable is correct and ASM
+restarts. A missing key has the same effect in a managed file.
 
 Messages name the role and the variable, never the key.

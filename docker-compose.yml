@@ -1,5 +1,5 @@
 # Local dev stack — builds the image from source and bind-mounts ./data so SQLite
-# + config.json + any uploaded files live next to the repo (visible in your IDE,
+# (with your settings) and the generated keys live next to the repo (visible in your IDE,
 # easy to back up, easy to wipe with `rm -rf data`).
 #
 # Quick start (one command after `cp .env.example .env` + paste a JWT key):
@@ -44,7 +44,7 @@ services:
       - APP_VERSION=${APP_VERSION:-dev}
     volumes:
       - ./data:/app/data
-      # Optional: mount your AWS profile so SSO/profile-typed roles in config.json work.
+      # Optional: mount your AWS profile so SSO/profile-typed roles work.
       # Uncomment the line for your OS:
       # - ${HOME}/.aws:/home/app/.aws:ro          # Linux / macOS
       # - ${USERPROFILE}/.aws:/home/app/.aws:ro   # Windows (Docker Desktop)

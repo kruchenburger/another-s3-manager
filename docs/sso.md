@@ -42,7 +42,12 @@ they do not change an existing deployment's infrastructure.
 5. Supply `OIDC_CLIENT_ID=asm` and the client secret through runtime
    `OIDC_CLIENT_SECRET` or `OIDC_CLIENT_SECRET_FILE`. The file wins, including
    when unreadable or empty (startup fails rather than falling back to env).
-   Never store a client secret in `config.json`, exports, logs or public examples.
+   Never store a client secret in the ASM settings, exports, logs or public examples.
+
+The policy is part of the ASM settings, under `auth`. The admin pages show it but
+can't change it. Export the settings, add the block and apply them with
+[`asm config`](configuration.md#with-asm-config), or add it to the
+[managed file](configuration.md#managed-file).
 
 Merge this policy with your existing S3 roles; `reader` must name an actual role
 with an appropriate bucket allow-list. The configuration does not create S3
@@ -100,9 +105,9 @@ a role or admin. Use it to let people in first and grant buckets by hand later:
 - `initial` mode: a new account that matched only admit rules gets no roles; an
   existing account keeps what it has. `sync` mode: an admit-only result clears
   roles and admin and the login is accepted.
-- Do not use a role with an empty bucket list to mean "no access": an empty
-  `allowed_buckets` list allows **every** bucket the role's credentials reach
-  ([details](users-roles-permissions.md#give-someone-one-bucket)). Use `admit`.
+- Use `admit`, not a role with
+  [No buckets](users-roles-permissions.md#give-someone-one-bucket), to mean "no access
+  yet": whoever gives that role buckets later gives them to everyone who has it.
 - Deleting a role never deletes an admit rule, even one that loses its last role.
 
 ### Which claims a rule may use
@@ -126,8 +131,8 @@ name a user-editable standard claim (`name`, `given_name`, `family_name`,
 `phone_number`, `address`, …) or Entra's mutable `upn` / `unique_name`.
 
 Any other claim, such as `preferred_username`, `name` or a custom attribute like
-`department`, is refused when the configuration is loaded, saved through the
-admin API or reloaded from disk; the last valid configuration stays in use. The
+`department`, is refused. `asm config apply` then changes nothing; a managed file
+with such a rule [is not used](configuration.md#managed-file) until you fix it. The
 error names the rule by its zero-based position, for example
 `auth.oidc.role_mapping.rules[2]: claim 'department' is not allowed`.
 `username_claim` only names new accounts and is not an access rule.
@@ -167,9 +172,8 @@ that changes applied mode.
 Session lifetime is a strict integer 1–10080 minutes, effective default
 180. `session_max_minutes: null` inherits `JWT_ACCESS_TOKEN_EXPIRE_MINUTES`,
 validated against the same range; invalid inheritance fails validation. Settings
-are validated at startup and on reload/save. Invalid runtime reload retains
-last-good config and refuses its triggering operation. Admin settings are
-read-only; derived runtime fields and secrets are not stored policy.
+are validated at startup and on every change. SSO settings are read-only on the admin
+pages; derived runtime fields and secrets are not stored policy.
 
 Production requires HTTPS and Secure cookies. `COOKIE_SECURE=false` with HTTPS
 `PUBLIC_URL` is invalid. Development HTTP requires `OIDC_ALLOW_INSECURE_HTTP=true`
@@ -244,9 +248,9 @@ config, the fallback policy is minimum 8 characters, one uppercase, lowercase an
 digit, and zero required special characters. A callback after console local
 recovery cannot restore OIDC source or grants.
 
-An invalid `config.json` is never applied. Until the file is fixed, ASM refuses
-sign-in, including local break-glass, with a 503 that names the reason. A console
-reset does not lift that refusal: fix the file first.
+Sign-in needs usable settings. While a [managed file](configuration.md#managed-file)
+is missing or invalid, ASM refuses sign-in, including local break-glass, with a 503.
+A console reset does not lift that refusal: fix the file first.
 
 Disable prevents SSO login/JIT recreation and invalidates sessions; Enable does
 not revive old web sessions or renew freshness. Delete allows JIT recreation
@@ -396,13 +400,16 @@ connection follows the account: what ends a web sign-in ends the app.
 
 ### `email_linking`
 
-Pre-linking is off unless `config.json` says:
+Pre-linking is off until the operator turns it on:
 
-```json
-{ "auth": { "oidc": { "email_linking": true } } }
+```bash
+printf 'true' | docker compose exec -T app \
+  asm config set /auth/oidc/email_linking --value-json - --yes
 ```
 
-With that line you state that your IdP verifies email addresses and that a user
+In a managed file, set `"email_linking": true` under `auth.oidc`.
+
+With it you state that your IdP verifies email addresses and that a user
 cannot get a verified address they do not own. Check, for your IdP:
 
 - an email change is verified again before `email_verified` is true;
@@ -417,33 +424,28 @@ cannot get a verified address they do not own. Check, for your IdP:
 Do not enable it with Microsoft Entra ID: its `email` claim is a directory
 attribute, not an address the user proved they own. With Google Workspace, pre-link only addresses in your own domain.
 
-The flag is file-managed: edit `config.json` (a file reload applies it). A
-settings save through the web UI or API keeps the stored value, and one that
-tries to change it is refused. Turning it off keeps
+A save on the admin pages or through the API keeps the value, and one that tries to
+change it is refused. Turning it off (`false`) keeps
 pending links but never consumes them; turning it back on revives those that
 have not expired and whose account had no password change, reset, recovery or
 disable in between. The same holds when you return to an earlier issuer.
 
 ### Upgrade and recovery
 
-Before upgrade, take a consistent SQLite online backup or stop ASM before
-backing up its data, and include config. Copying only a live database without
-its WAL handling is unsafe. Previous-image startup can fail on unknown Alembic
-revision `c131a001`; N-1-shaped SQL inserts do not prove startup compatibility.
-The manager must obtain remote actual N-1 image startup evidence on an isolated
-upgraded database copy. Do not promise image-only rollback or use manual stamp
-or production schema downgrade. Recovery is a forward-fix, or restoration
-of a consistent pre-release backup including config, explicitly losing
-subsequent changes. Older code cannot enforce new controls even if it starts.
+[Back up](database.md#backups) before an upgrade. To return to an older release, see
+[Going back](database.md#going-back). `c131a001` is the oldest schema a downgrade
+reaches. For a release before it, recovery is a forward-fix, or restoration of a
+consistent pre-release backup including config, explicitly losing subsequent changes.
+Older code cannot enforce new controls even if it starts.
 
 ### Rolling back to 1.6
 
-1.7.0 adds no database revision: pending links and merged accounts stay in the
-same tables. On 1.6 a pending link never matches a sign-in, and linked accounts
+First do what [Going back to 1.7.x](database.md#to-17x) says: it writes a
+`config.json` and moves the schema to the one 1.6 uses. Pending links and merged
+accounts stay in the same tables. On 1.6 a pending link never matches a sign-in, and linked accounts
 work as SSO accounts created by 1.6 do. The configuration is the only
-incompatibility, because 1.6 refuses `admit` and `email_linking`. Restore the
-`config.json` backup taken before the upgrade, or transform the file before
-starting 1.6:
+incompatibility, because 1.6 refuses `admit` and `email_linking`. Transform the file
+before starting 1.6:
 
 1. delete admit-only rules entirely;
 2. remove `admit` from mixed rules, which keep their roles and admin;
@@ -452,7 +454,7 @@ starting 1.6:
 This stdlib script does exactly that (run it with ASM stopped):
 
 ```python
-"""Make a 1.7 config.json acceptable to ASM 1.6: python3 this.py path/to/config.json"""
+"""Make the prepared config.json acceptable to ASM 1.6: python3 this.py path/to/config.json"""
 
 import json
 import os
@@ -481,9 +483,7 @@ with open(temporary, "w", encoding="utf-8") as f:
 os.replace(temporary, path)
 ```
 
-Pull-request CI downgrades to the previous release on every change, with these
-rows and this transform, so the procedure is tested. ASM releases only from
-`main`; there are no backport releases of older lines.
+ASM releases only from `main`; there are no backport releases of older lines.
 
 ### Troubleshooting
 
@@ -620,7 +620,8 @@ are independently persisted. Selecting an issuer is not identity migration.
 The read-only fixture config supplies `reader`/`admin` MinIO roles for
 `e2e-test`, using public MinIO demo credentials; reader disables deletion, not
 S3 writes generally. For real read-only storage use restricted S3 credentials.
-Normal config validation/reload applies to external edits; recreate app after
+The stand runs in [managed mode](configuration.md#managed-file), so ASM follows
+external edits; recreate app after
 atomic replacement of a bind-mounted config file (otherwise an old inode may
 remain mounted). Never overwrite owner config or mount ordinary `./data`.
 
@@ -727,6 +728,7 @@ export JWT_SECRET_KEY="$SSO_JWT_SECRET" ADMIN_PASSWORD="$SSO_DEMO_PASSWORD"
 export OIDC_CLIENT_ID=asm OIDC_CLIENT_SECRET="$SSO_CLIENT_SECRET"
 export OIDC_ALLOW_INSECURE_HTTP=true COOKIE_SECURE=false UVICORN_HOST=127.0.0.1
 export OIDC_ALLOWED_PRIVATE_ORIGINS=http://keycloak.sso.test:8180,http://authentik.sso.test:9002
+export ASM_CONFIG_MODE=managed ASM_ALLOWED_STORAGE_ORIGINS=http://minio:9000
 unset OIDC_CLIENT_SECRET_FILE
 uv run python -m another_s3_manager.main
 
@@ -742,7 +744,8 @@ Open canonical `http://localhost:5173`; Vite proxies API/callback and health to 
 `data/sso/native-authentik` are separate from ordinary app data and image-mode
 volumes. The host `minio` alias makes the same fixture role endpoint work.
 Source mode copies the fixture once into its isolated runtime directory, keeping
-startup config migration and manual policy edits away from the tracked fixture.
+manual policy edits away from the tracked fixture. `ASM_CONFIG_MODE=managed` makes ASM
+follow that copy.
 The copy is never automatically overwritten; review explicit fixture updates.
 
 For Authentik, stop only native backend, select provider in an unexported command
@@ -777,7 +780,7 @@ sso up -d --no-build --no-deps --force-recreate app
 ```
 
 In source mode, copy `docker/sso/asm/config.initial.json` (or `config.json`
-for `sync`) over `$DATA_DIR/config.json` and restart the backend. To smoke the
+for `sync`) over `$DATA_DIR/config.json`. To smoke the
 disabled state of pre-linking, remove `email_linking` from that copy.
 
 Keycloak imports the realm only into an empty volume. A stand created before
