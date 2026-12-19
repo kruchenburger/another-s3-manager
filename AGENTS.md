@@ -283,8 +283,8 @@ call it and translate its error.
   calls. It keeps the state (`CONFIG_FILE`, the cache and its lock), file defaults and
   migration, environment roles, and the limit, TTL, encryption (including
   `check_sse_managed_roles`), endpoint-policy and base-path resolvers. It passes itself to
-  `configuration/` as the injected dependency (`ConfigurationFile` lists what is read), so a name replaced on
-  `config` still takes effect there; never import `config` from `configuration/`. `document.py`
+  `configuration/` as the injected dependency: a name that `ConfigurationFile` or
+  `UpdateEnvironment` lists takes effect there when replaced on `config`, other names do not; never import `config` from `configuration/`. `document.py`
   gets the Access rules the same way, because importing Access would reach the database.
 - Boundaries are enforced by import-linter (`[tool.importlinter]` in `pyproject.toml`,
   `uv run lint-imports`, also in CI): adapters (`main`, `mcp_server`,

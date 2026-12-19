@@ -28,9 +28,9 @@ HTTP first; this script adds only what needs the Access API.
   configured client adm_rollback; the job then runs `asm db downgrade`, which
   drops it with its table. MCP OAuth is enabled for this process only
   (MCP_OAUTH_ENABLED); the server keeps it off;
-- mcp_oauth with personal_tokens "admins" and the configured client in the
-  config: older releases keep the object unread, so the member's PAT works
-  again after the rollback.
+- mcp_oauth with the configured client in the config. personal_tokens is "all":
+  1.8.0 and later enforce it, so "admins" would refuse the member's PAT that the
+  job uses to prove that tokens survive the rollback.
 
 Prints nothing secret; progress goes to stderr.
 """
@@ -73,7 +73,7 @@ PENDING_EMAIL = os.environ.get("ROLLBACK_PENDING_EMAIL", "rollback-pending@examp
 OAUTH_CLIENT = "adm_rollback"
 OAUTH_REDIRECT = "http://127.0.0.1/callback"
 MCP_OAUTH = {
-    "personal_tokens": "admins",
+    "personal_tokens": "all",
     "clients": [{"id": OAUTH_CLIENT, "name": "Rollback check", "redirect_uris": [OAUTH_REDIRECT]}],
 }
 
