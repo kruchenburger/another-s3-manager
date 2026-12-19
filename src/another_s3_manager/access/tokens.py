@@ -39,6 +39,7 @@ def create_token(
     is_read_only: bool,
     max_read_bytes: int,
     guard=None,
+    config=None,
 ) -> Tuple[ApiToken, str]:
     """Create a new token. Returns (orm row detached from session, plaintext).
 
@@ -51,8 +52,10 @@ def create_token(
     The writer lock covers both the active count and the insert so concurrent
     issuers cannot take the same remaining slot. `guard(session)` rechecks the actor in
     the same transaction and returns its id, which owns the token when `user_id` is None.
+    `config` is the configuration the guard's personal-token policy was read from.
     """
     with users.write_scope() as session:
+        users.confirm_configuration(session, config)
         actor_id = guard(session) if guard is not None else None
         if user_id is None:
             user_id = actor_id

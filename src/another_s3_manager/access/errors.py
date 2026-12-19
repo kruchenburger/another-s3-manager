@@ -28,6 +28,22 @@ class AuthenticationError(AccessDenied):
     """A credential refusal, translated by the calling transport adapter."""
 
 
+class ConfigurationChanged(Exception):
+    """The configuration a write was decided on is no longer the published one; nothing was written.
+
+    Access decides again and retries a few times. Only a configuration that keeps changing gets
+    past the retries, so adapters answer "try again" and never a credential refusal.
+    """
+
+    code = "CONFIG_UNAVAILABLE"
+
+    def public_message(self) -> str:
+        return "The configuration is being changed. Try again in a moment."
+
+    def public_detail(self) -> dict[str, str]:
+        return {"code": self.code, "message": self.public_message()}
+
+
 CURRENT_ACCOUNT_DENIALS = frozenset(
     {
         "ACCOUNT_DISABLED",

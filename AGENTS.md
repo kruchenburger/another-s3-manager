@@ -41,10 +41,16 @@ from the workspace root when shared tooling is required.
   Disabled callbacks and callbacks after console local recovery mutate nothing.
 - All config publishers and callback commits use lock order role_grants_lock →
   config lock → database writer lock. No external API or password hashing work under publication locks.
+  Every Access write decided on the configuration calls `users.confirm_configuration(session, config)`
+  first in its writer transaction and runs inside `access.retry_on_configuration_change` (three
+  attempts, then `ConfigurationChanged`: 503 / MCP `CONFIG_UNAVAILABLE`, nothing written). The check
+  takes no lock. Token exchange, code redemption and hashing stay outside the repeated part.
   An invalid config file is never applied, and every operation that reads config,
   including sign-in, is refused until it is fixed. Every web route and every `/mcp`
   request answers 503 with the reason; an MCP tool that reads it fails with
-  `CONFIG_INVALID` and the same reason. `ConfigInvalid` is not a `ValueError`, and
+  `CONFIG_INVALID` and the same reason. `ConfigUnavailable` (stored configuration) is a
+  `ConfigInvalid` whose 503 detail is `{code, message}` with a fixed text.
+  `ConfigInvalid` is not a `ValueError`, and
   adapter catch-alls call `config.reraise_config_invalid` first. Returned snapshots
   cannot mutate the shared cache. Partial nested saves preserve security
   settings; runtime auth fields never belong in save payloads.
@@ -288,12 +294,27 @@ call it and translate its error.
   `configuration/` as the injected dependency: a name that `ConfigurationFile` or
   `UpdateEnvironment` lists takes effect there when replaced on `config`, other names do not; never import `config` from `configuration/`. `document.py`
   gets the Access rules the same way, because importing Access would reach the database.
-- `configuration/` also holds two building blocks of the 2.0.0 database configuration. Nothing
-  calls them at runtime yet: 1.x behaviour is unchanged. `document.py` owns the schema-2 formats:
+- `load_config()` returns a `Snapshot`: a private dict that knows its authority (`file` plus a
+  process-local revision, or `database` plus the stored generation) and its `recheck(session)`.
+  Pass it on as it is to the Access write that depends on it; a rebuilt plain dict confirms nothing.
+  `config.operation()` is one operation boundary: an HTTP request (`_ConfigurationOperation`, outside
+  every other middleware but the base path), an MCP tool call (`_tool_call`), a console recovery
+  write. Inside it the stored configuration is read once and `force_reload=True` moves on to the
+  current generation. Outside (move jobs) every load is current. `config.json` is never pinned:
+  an edit is visible on the next load, also inside an operation.
+- `configuration/` also holds the building blocks of the 2.0.0 database configuration. Nothing
+  selects them at runtime yet: `config._database_configuration` is None, `config.json` is the only
+  authority and 1.x behaviour is unchanged. `service.DatabaseConfiguration` reads, caches and
+  publishes the rows of `app_config`; `publish` is the only writer. Under role_grants_lock → config
+  lock → writer: generation, actor, document, grant pruning, both rows, one commit. It derives added and
+  removed role names itself and prunes their grants and SSO rule references; a preparation can't skip that.
+  The snapshot and the S3 clients switch after the commit, one switch at a time and only to the stored
+  generation. A failed switch or a commit error leaves no snapshot, so the next use reads the row. Unusable rows raise `ConfigUnavailable`, never a fallback. `document.py` owns the schema-2 formats:
   strict JSON (`parse_json`, the one reader; errors never quote input), the interchange form
   (`parse_interchange`, `dump_interchange`; no `schema_version` means 1.x, where an empty
   `allowed_buckets` becomes `null`), the stored form (`parse_stored`, `dump_stored`), what only the
-  operator may change (`enforce_web_authority`) and why one stored role can't be used.
+  operator may change (`enforce_web_authority`), a web save over stored settings
+  (`prepare_web_publication`: an unusable role sent back unchanged is carried byte for byte, a new or changed one must pass `role_settings_problem`) and why one stored role can't be used.
   `protection.py` owns the key source (`ASM_CONFIG_KEY_FILE`, `ASM_CONFIG_KEY`, then
   `DATA_DIR/config.key`; a set source is never skipped), the encrypted role secrets, the key check,
   the SSE-C approval and endpoint-exception tags, `rekey` and `recover`. Rules: an envelope is
@@ -355,7 +376,9 @@ call it and translate its error.
   thin adapter test (`tests/test_web_storage_adapters.py`, `tests/test_mcp_storage_adapters.py`).
   s3manager env rules once in `tests/accounts/test_accounts_s3manager_env_*`, publication in
   `tests/test_config_env_roles.py`, adapters in `tests/test_web_env_roles_adapters.py` and
-  `tests/test_mcp_env_roles.py`; Configuration boundaries, formats and protection in `tests/configuration/`;
+  `tests/test_mcp_env_roles.py`; Configuration boundaries, formats, protection, publisher and snapshots in
+  `tests/configuration/`; what a lost race with a publication does to each Access write in
+  `tests/access/test_access_configuration_races.py` (both authorities, `stored_config.before_write`);
   `tests/conftest.py` clears every s3manager variable.
 
 ## Database
@@ -400,7 +423,7 @@ call it and translate its error.
   `asm_test_` database. The `db_engine` job clears its data between tests and
   creates separate temporary databases for schema and lock checks.
   Mark pure and SQLite-specific cases in those files with `sqlite_only`.
-- Tables: `users`, `user_roles` (junction), `bans` (FK → users with CASCADE), `api_tokens` (FK CASCADE → users; stores SHA-256 hash of plaintext token, `is_read_only`, `max_read_bytes`, `revoked_at`), `user_identities`, `oidc_login_transactions`, `oauth_grants` (1.8.0, FK CASCADE → users; MCP apps connected through OAuth, refresh tokens stored only as SHA-256 hashes; never copied by `asm db copy`), `app_config` (dormant: the control row id=0 only; `config.json` stays the configuration authority)
+- Tables: `users`, `user_roles` (junction), `bans` (FK → users with CASCADE), `api_tokens` (FK CASCADE → users; stores SHA-256 hash of plaintext token, `is_read_only`, `max_read_bytes`, `revoked_at`), `user_identities`, `oidc_login_transactions`, `oauth_grants` (1.8.0, FK CASCADE → users; MCP apps connected through OAuth, refresh tokens stored only as SHA-256 hashes; never copied by `asm db copy`), `app_config` (dormant: the control row id=0 only, the document row id=1 is written by tests until the database mode is selectable; `config.json` stays the configuration authority)
 - Users additionally store `auth_source`, `is_disabled`, `auth_generation`, `session_epoch`, nullable `sso_authz_valid_until` and nullable `mapping_mode_applied` (`sync`/`initial`). Applied-sync freshness and login-applied mode transitions are enforced by Access.
 - Generation storage stays nullable for N-1-shaped inserts. New users get a random generation; a legacy NULL is materialized atomically before a Principal is returned.
 - Identity links have unique issuer/subject and user/issuer constraints with user-delete cascade. The login ledger stores only SHA-256 hashes of consumed states and timestamps. Under the writer lock, consumption rechecks expiry, purges at most 100 expired hashes, and accepts a state once by updating an unconsumed legacy row or inserting an absent hash. Starts write no row.

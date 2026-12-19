@@ -44,8 +44,8 @@ _env_role_unchanged = configuration.env_role_unchanged
 
 
 def reraise_config_invalid(error: BaseException) -> None:
-    """First line of every adapter catch-all: an invalid config is never folded into a generic error."""
-    if isinstance(error, ConfigInvalid):
+    """First line of every adapter catch-all: an unusable config is never folded into a generic error."""
+    if isinstance(error, (ConfigInvalid, access.ConfigurationChanged)):
         raise error
 
 
@@ -53,6 +53,10 @@ def reraise_config_invalid(error: BaseException) -> None:
 _config_cache: Dict[str, Any] = {}
 _config_mtime: int = 0
 _config_size: int = -1
+# Process-local: advances when changed file content is published (`Snapshot.authority`).
+_config_revision: int = 0
+# The database authority. Nothing sets it at runtime yet: config.json is the only authority.
+_database_configuration: configuration.DatabaseConfiguration | None = None
 
 # Serializes save and reload (file I/O + cache/mtime publication) across threads.
 # R001 moved every request onto a worker-thread pool, so concurrent reloads
@@ -70,9 +74,15 @@ _source = sys.modules[__name__]
 def load_config(force_reload: bool = False) -> Dict[str, Any]:
     """The effective configuration (file plus environment roles): a private copy of the cache.
 
-    The file is read again when it changed, or when `force_reload` is set.
+    The file is read again when it changed, or when `force_reload` is set. The returned
+    dictionary knows its authority (`configuration.Snapshot`): hand it on as it is to an Access
+    write that depends on it, a rebuilt plain dictionary can't be rechecked.
     """
-    return configuration.load_file(_source, force_reload)
+    return configuration.load(_source, force_reload)
+
+
+# One per HTTP request, MCP tool call and console command; see configuration/service.py.
+operation = configuration.operation
 
 
 # The s3manager variable an environment role's encryption field comes from (error texts).

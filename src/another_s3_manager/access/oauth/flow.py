@@ -14,6 +14,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
+from another_s3_manager.access import users
 from another_s3_manager.access.errors import AuthenticationError, OAuthError
 from another_s3_manager.access.principal import BearerAuthentication, Principal
 
@@ -346,6 +347,12 @@ def read_authorization_request(actor: dict, request_id, binding) -> dict:
 
 def decide_authorization(actor: dict, request_id, binding, *, approve: bool, allow_write: bool) -> str:
     """Approve or deny; returns the client redirect, built only from the stored URI (S10)."""
+    return users.retry_on_configuration_change(
+        lambda: _decide(actor, request_id, binding, approve=approve, allow_write=allow_write)
+    )
+
+
+def _decide(actor: dict, request_id, binding, *, approve: bool, allow_write: bool) -> str:
     from another_s3_manager.access import service
 
     settings, config = _require_available()
@@ -383,7 +390,14 @@ def decide_authorization(actor: dict, request_id, binding, *, approve: bool, all
     )
     try:
         # One step: a full code store refuses before the request is consumed, so a retry works.
-        code = pending.store.decide(request_id, binding, request, pending_code)
+        if pending_code is None:
+            code = pending.store.decide(request_id, binding, request, None)
+        else:
+            # The code lives in memory; the writer transaction only holds publications off while
+            # the configuration that allowed it is confirmed and the code is issued.
+            with users.write_scope() as session:
+                users.confirm_configuration(session, config)
+                code = pending.store.decide(request_id, binding, request, pending_code)
     except pending.RequestRefused as error:
         raise _request_refusal(error) from None
     except pending.StoreFull:
@@ -441,17 +455,29 @@ def exchange_token(form: Iterable[tuple[str, str]], client_ip: str) -> dict:
         record("token", "rate_limited")
         raise _token_error("rate_limited", "Too many token requests; retry in a minute.")
     if not available(settings, config):
-        # Spec 3.8: with OAuth off, refresh (and redemption) answer invalid_grant; grants are kept.
-        record("token", "refused", reason="oauth_disabled")
-        raise _token_error("invalid_grant", "Connecting apps is turned off on this server.")
+        raise _turned_off()
     if grant_type == "authorization_code":
-        return _redeem(values, client_id, key, settings, config)
+        return _redeem(values, client_id, key, settings)
     if grant_type == "refresh_token":
-        return _refresh(values, client_id, settings, config)
+        return _refresh(values, client_id)
     raise _token_error("unsupported_grant_type", "Use authorization_code or refresh_token.")
 
 
-def _redeem(values: dict, client_id: str, key: str, settings: OAuthSettings, config: dict) -> dict:
+def _turned_off() -> OAuthError:
+    """Spec 3.8: with OAuth off, refresh (and redemption) answer invalid_grant; grants are kept."""
+    record("token", "refused", reason="oauth_disabled")
+    return _token_error("invalid_grant", "Connecting apps is turned off on this server.")
+
+
+def _load_for_write() -> tuple[OAuthSettings, dict]:
+    """The configuration one attempt to write a grant is decided on, read again by each retry."""
+    settings, config = _load()
+    if not available(settings, config):
+        raise _turned_off()
+    return settings, config
+
+
+def _redeem(values: dict, client_id: str, key: str, settings: OAuthSettings) -> dict:
     code, first = pending.store.redeem(values.get("code"))
     if code is None:
         limits.token_limiter.penalize(key)
@@ -478,25 +504,33 @@ def _redeem(values: dict, client_id: str, key: str, settings: OAuthSettings, con
         record("token", "refused", reason="pkce", **fields)
         raise _token_error("invalid_grant", "PKCE verification failed.")
     refresh, refresh_digest = tokens.new_refresh()
-    new = grants.NewGrant(
-        facts=grants.GrantFacts(
-            user_id=code.user_id,
-            auth_generation=code.auth_generation,
-            session_epoch=code.session_epoch,
-            amr=code.amr,
-            client_id=request.client_id,
-            client_kind=request.client_kind,
-            resource=settings.resource,
-            created_at=now,
-            expires_at=now + timedelta(days=settings.grant_days),
-        ),
-        client_name=request.client_name,
-        redirect_host=redirects.display_host(request.redirect_uri),
-        scope=code.scope,
-        refresh_hash=refresh_digest,
-    )
+
+    def insert() -> tuple[int, OAuthSettings]:
+        # The code is consumed by now: only the grant is decided again when the config moves.
+        settings, config = _load_for_write()
+        if not canonical_resource(resource, settings):
+            raise _token_error("invalid_target", "The app asked for another server.")
+        new = grants.NewGrant(
+            facts=grants.GrantFacts(
+                user_id=code.user_id,
+                auth_generation=code.auth_generation,
+                session_epoch=code.session_epoch,
+                amr=code.amr,
+                client_id=request.client_id,
+                client_kind=request.client_kind,
+                resource=settings.resource,
+                created_at=now,
+                expires_at=now + timedelta(days=settings.grant_days),
+            ),
+            client_name=request.client_name,
+            redirect_host=redirects.display_host(request.redirect_uri),
+            scope=code.scope,
+            refresh_hash=refresh_digest,
+        )
+        return grants.insert(new, settings, config, now), settings
+
     try:
-        grant_id = grants.insert(new, settings, config, now)
+        grant_id, settings = users.retry_on_configuration_change(insert)
     except grants.GrantRefused as error:
         record("token", "refused", reason=error.reason, **fields)
         raise _token_error("invalid_grant", "This account may not connect this app now.") from None
@@ -508,7 +542,7 @@ def _redeem(values: dict, client_id: str, key: str, settings: OAuthSettings, con
     return _token_response(grant_id, now, refresh, code.scope, settings)
 
 
-def _refresh(values: dict, client_id: str, settings: OAuthSettings, config: dict) -> dict:
+def _refresh(values: dict, client_id: str) -> dict:
     presented = values.get("refresh_token")
     scope = values.get("scope")
     if not tokens.looks_like_refresh(presented):
@@ -518,10 +552,15 @@ def _refresh(values: dict, client_id: str, settings: OAuthSettings, config: dict
         raise _token_error("invalid_scope", "Unknown scope.")
     refresh, refresh_digest = tokens.new_refresh()
     now = _now()
-    try:
-        rotation = grants.rotate(
+
+    def rotate() -> tuple[grants.Rotation, OAuthSettings]:
+        settings, config = _load_for_write()
+        return grants.rotate(
             tokens.refresh_hash(presented), client_id, scope, refresh_digest, settings, config, now
-        )
+        ), settings
+
+    try:
+        rotation, settings = users.retry_on_configuration_change(rotate)
     except grants.GrantRefused as error:
         if error.reason == "invalid_scope":
             raise _token_error("invalid_scope", "A refresh may only keep or narrow the granted scope.") from None
@@ -529,7 +568,7 @@ def _refresh(values: dict, client_id: str, settings: OAuthSettings, config: dict
             "refresh",
             "refused",
             reason=error.reason,
-            **_client_fields(client_id, clients.policy_kind(client_id, settings)),
+            **_client_fields(client_id, clients.policy_kind(client_id, _load()[0])),
         )
         raise _token_error("invalid_grant", "The refresh token is invalid, expired or revoked.") from None
     record(
@@ -586,6 +625,10 @@ OAUTH_DISABLED = "oauth_disabled"
 
 def authenticate_access_token(token: str, config_loader: Callable[[], dict]) -> BearerAuthentication:
     """The OAuth branch of the bearer dispatcher. AuthenticationError on any refusal."""
+    return users.retry_on_configuration_change(lambda: _authenticate_access_token(token, config_loader))
+
+
+def _authenticate_access_token(token: str, config_loader: Callable[[], dict]) -> BearerAuthentication:
     from another_s3_manager.access import service
 
     config = config_loader()

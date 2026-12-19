@@ -13,8 +13,9 @@ import json
 import logging
 import math
 import re
+import uuid
 from collections import Counter
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from copy import deepcopy
 from typing import Any, Dict, Optional, Protocol
 
@@ -55,12 +56,33 @@ class ConfigInvalid(Exception):
 
     Deliberately NOT a ValueError: adapters translate ValueError into 400 / tool
     errors, and an invalid config must never be mistaken for a bad request. Web
-    answers 503 and MCP tools CONFIG_INVALID, both with `public_message()`.
+    answers 503 and MCP tools `code`, both with `public_message()`.
     """
+
+    code = "CONFIG_INVALID"
 
     def public_message(self) -> str:
         """The one operator-facing reason, shared by every adapter."""
         return f"config.json is invalid and was not applied; fix the file: {self}"
+
+    def public_detail(self) -> str | dict[str, str]:
+        """The `detail` of the web answer: the bare message, as released in 1.x."""
+        return self.public_message()
+
+
+class ConfigUnavailable(ConfigInvalid):
+    """The stored configuration can't be read; nothing falls back to defaults or an older copy.
+
+    The exception text is the safe reason for the log. Clients get the fixed message only.
+    """
+
+    code = "CONFIG_UNAVAILABLE"
+
+    def public_message(self) -> str:
+        return "Configuration is temporarily unavailable. Try again after the operator restores it."
+
+    def public_detail(self) -> str | dict[str, str]:
+        return {"code": self.code, "message": self.public_message()}
 
 
 class StoredNameInvalid(ConfigInvalid):
@@ -86,6 +108,16 @@ class DocumentError(Exception):
         super().__init__(reason)
         self.code = code
         self.reason = reason
+
+
+class ConfigConflict(DocumentError):
+    """The stored configuration is not the one this change was prepared against."""
+
+    def __init__(self, current_generation: int):
+        super().__init__(
+            "CONFIG_CONFLICT", "Configuration changed since you opened this page. Reload it before saving."
+        )
+        self.current_generation = current_generation
 
 
 SCHEMA_VERSION = 2
@@ -386,20 +418,32 @@ def merge_update(new: dict, old: dict, env: UpdateEnvironment) -> ConfigUpdate:
     merge_role_security_fields(result["roles"], old_file_roles)
     env.access.oidc_settings(result)
     removed = {r.get("name") for r in old_file_roles} - {r.get("name") for r in result["roles"]}
-    mapping = result.get("auth", {}).get("oidc", {}).get("role_mapping", {})
-    diagnostics = []
-    if "rules" in mapping and removed:
-        kept = []
-        for index, rule in enumerate(mapping["rules"]):
-            rule["roles"] = [name for name in rule.get("roles", []) if name not in removed]
-            if env.access.rule_has_effect(rule):
-                kept.append(rule)
-            else:
-                diagnostics.append(index)
-        mapping["rules"] = kept
+    diagnostics = drop_role_references(result, removed, env.access.rule_has_effect)
     env.access.oidc_settings(result)
-    result.removed_mapping_rules = tuple(diagnostics)
+    result.removed_mapping_rules = diagnostics
     return result
+
+
+def drop_role_references(
+    config: dict, removed: Collection[str], rule_has_effect: Callable[[dict], bool]
+) -> tuple[int, ...]:
+    """Take removed role names out of the SSO mapping rules of `config`, in place.
+
+    A rule that then does nothing goes too; returns the positions of those rules. The settings
+    have passed `access.oidc_settings`.
+    """
+    mapping = config.get("auth", {}).get("oidc", {}).get("role_mapping", {})
+    if "rules" not in mapping or not removed:
+        return ()
+    kept, dropped = [], []
+    for index, rule in enumerate(mapping["rules"]):
+        rule["roles"] = [name for name in rule.get("roles", []) if name not in removed]
+        if rule_has_effect(rule):
+            kept.append(rule)
+        else:
+            dropped.append(index)
+    mapping["rules"] = kept
+    return tuple(dropped)
 
 
 def _prepare_limits(candidate: dict, old: dict, env: UpdateEnvironment) -> None:
@@ -474,8 +518,12 @@ def require_roles(new: dict) -> None:
         raise ConfigUpdateError(400, "Invalid config structure: 'roles' is required")
 
 
-def prepare_update(new: dict, old: dict, env: UpdateEnvironment) -> ConfigUpdate:
-    """Prepare a POST against one snapshot. File reload has separate omission semantics."""
+def prepare_update(new: dict, old: dict, env: UpdateEnvironment, *, approvals: bool = False) -> ConfigUpdate:
+    """Prepare a POST against one snapshot. File reload has separate omission semantics.
+
+    With `approvals` (the stored configuration) an SSE-C connection is guarded by its operator
+    approval, whatever the key variable holds; the caller enforces it (`enforce_web_authority`).
+    """
     require_roles(new)
     old_roles = old.get("roles", [])
     old_names = {role["name"] for role in old_roles if role.get("name")}
@@ -517,7 +565,8 @@ def prepare_update(new: dict, old: dict, env: UpdateEnvironment) -> ConfigUpdate
         raise ConfigUpdateError(400, str(error)) from None
     try:
         # The operator-managed refusal takes precedence over general encryption errors.
-        env.check_sse_managed_roles(roles, old_roles)
+        if not approvals:
+            env.check_sse_managed_roles(roles, old_roles)
         env.check_roles_encryption(roles)
         env.check_changed_endpoints(roles, old_roles)
     except ValueError as error:
@@ -829,19 +878,30 @@ def _same_or_both_empty(left: Any, right: Any) -> bool:
     return (empty(left) and empty(right)) or same_json(left, right)
 
 
+def _changed_role_fields(sent: dict, stored: dict) -> list[str]:
+    """The fields of a stored role that a web save changes; what the save merely omits is kept."""
+    changed = []
+    for key in sorted((sent.keys() | stored.keys()) - {"sse_kms_key_id_clear"}):
+        value = sent.get(key)
+        kept_secret = key in ROLE_SECRET_FIELDS and (
+            value is None or (isinstance(value, str) and value.strip() in ("", _REDACTED_SECRET))
+        )
+        if kept_secret or (key in (*_ROLE_SSE_FIELDS, "allow_delete") and key not in sent):
+            continue
+        # No bucket list and an empty one differ: every bucket against none.
+        same = same_json if key == "allowed_buckets" else _same_or_both_empty
+        if not same(value, stored.get(key)):
+            changed.append(key)
+    return changed
+
+
 def _approved_role_edit(sent: dict, stored: dict) -> dict:
     """The stored role with only the editable fields taken from a web save.
 
     Copying the rest from the stored role keeps `null` versus absent, and so the approval.
     """
-    for key in sorted((sent.keys() | stored.keys()) - SSE_ROLE_EDITABLE_FIELDS - {"sse_kms_key_id_clear"}):
-        value = sent.get(key)
-        kept_secret = key in ROLE_SECRET_FIELDS and (
-            value is None or (isinstance(value, str) and value.strip() in ("", _REDACTED_SECRET))
-        )
-        if kept_secret or (key in _ROLE_SSE_FIELDS and key not in sent):
-            continue
-        if not _same_or_both_empty(value, stored.get(key)):
+    for key in _changed_role_fields(sent, stored):
+        if key not in SSE_ROLE_EDITABLE_FIELDS:
             raise DocumentError("CONFIG_OPERATOR_ONLY", f"role '{stored['name']}': {key} is part of an approved role")
     result = deepcopy(stored)
     for key in SSE_ROLE_EDITABLE_FIELDS:
@@ -852,6 +912,11 @@ def _approved_role_edit(sent: dict, stored: dict) -> dict:
     return result
 
 
+def _refuse_operator_settings(candidate: dict, stored: dict) -> None:
+    for path in changed_operator_settings(candidate, stored):
+        raise DocumentError("CONFIG_OPERATOR_ONLY", f"{path} is set by the operator")
+
+
 def enforce_web_authority(candidate: dict, stored: dict, approved_roles: Collection[str]) -> None:
     """Refuse a web save that changes what only the operator may change (DocumentError).
 
@@ -860,8 +925,7 @@ def enforce_web_authority(candidate: dict, stored: dict, approved_roles: Collect
     it restored. `approved_roles` comes from `protection.web_locked_roles`. An approved SSE-C role is replaced by its stored definition plus the fields a web
     admin may edit; deleting it, or creating a role under a new name, stays allowed.
     """
-    for path in changed_operator_settings(candidate, stored):
-        raise DocumentError("CONFIG_OPERATOR_ONLY", f"{path} is set by the operator")
+    _refuse_operator_settings(candidate, stored)
     existing = {role.get("name"): role for role in stored["roles"] if isinstance(role, dict)}
     candidate["roles"] = [
         _approved_role_edit(role, existing[role["name"]]) if role.get("name") in approved_roles else role
@@ -869,7 +933,120 @@ def enforce_web_authority(candidate: dict, stored: dict, approved_roles: Collect
     ]
 
 
+def prepare_web_publication(
+    new: dict, stored: dict, env: UpdateEnvironment, *, unavailable: Collection[str], locked: Collection[str]
+) -> ConfigUpdate:
+    """The settings a web save publishes over the stored ones, secrets still in their envelopes.
+
+    `unavailable` names the stored roles that can't be used now. Sent back unchanged, such a role
+    is carried over exactly as stored, without validation: a lost key, a damaged definition or a
+    role without its secret never blocks an unrelated save. Every other role must be usable.
+    The grants to prune are the publisher's own business. `locked` is
+    `protection.web_locked_roles`. Raises ConfigUpdateError for invalid input and DocumentError
+    for what a web admin may not send.
+    """
+    require_roles(new)
+    env_names = env.env_role_names()
+    old = deepcopy(stored)
+    # What has no name can't be sent back: a save removes it, like every role it leaves out.
+    old["roles"] = [role for role in old["roles"] if isinstance(role, dict) and isinstance(role.get("name"), str)]
+    try:
+        _require_role_objects(new)
+        names = accounts.validate_role_names(new["roles"], {role["name"] for role in old["roles"]} | env_names)
+    except DocumentError as error:
+        raise ConfigUpdateError(400, error.reason) from None
+    except ValueError as error:
+        raise ConfigUpdateError(400, str(error)) from None
+    try:
+        # First: an environment role comes back with the markers GET added to it.
+        sent = {**deepcopy(new), "roles": _drop_env_roles_from_update(deepcopy(new["roles"]), env.env_bootstrap())}
+        refuse_internal_fields(sent)
+        _refuse_operator_settings(preserve_auth_fields(sent, old), old)
+    except ValueError as error:
+        raise ConfigUpdateError(422, str(error)) from None
+
+    for name, count in Counter(role["name"] for role in sent["roles"]).items():
+        if count > 1:
+            raise ConfigUpdateError(400, f"Duplicate role name: {name!r}")
+    existing = {role["name"]: role for role in old["roles"]}
+    for name, count in Counter(role["name"] for role in old["roles"]).items():
+        if count > 1 and name in names:
+            # Neither definition (and secret) may win by its position.
+            raise ConfigUpdateError(422, f"role '{name}' is stored more than once; delete it, then add it again")
+    carried = {
+        index: existing[role["name"]]
+        for index, role in enumerate(sent["roles"])
+        if role["name"] in unavailable
+        and role["name"] in existing
+        and not role.get("sse_kms_key_id_clear")
+        and not _changed_role_fields(role, existing[role["name"]])
+    }
+    carried_names = {role["name"] for role in carried.values()}
+    old_roles, kept_secrets = _hide_stored_secrets([r for r in old["roles"] if r["name"] not in carried_names])
+    update = prepare_update(
+        {**sent, "roles": [role for index, role in enumerate(sent["roles"]) if index not in carried]},
+        {**old, "roles": old_roles},
+        env,
+        approvals=True,
+    )
+    for role in update["roles"]:
+        # Not carried, so new or changed: it must be usable once its stored secret can be read. The
+        # secret's placeholder still stands in for it here; an SSE-C approval comes later.
+        if problem := role_settings_problem(role):
+            raise ConfigUpdateError(422, f"role '{role['name']}': {problem}")
+        for field in ROLE_SECRET_FIELDS:
+            if role.get(field) in kept_secrets:
+                role[field] = deepcopy(kept_secrets[role[field]])
+    prepared = iter(update["roles"])
+    update["roles"] = [
+        deepcopy(carried[index]) if index in carried else next(prepared) for index in range(len(sent["roles"]))
+    ]
+    for index, problem in enumerate(stored_role_problems(update["roles"])):
+        if problem is not None and index not in carried:
+            raise ConfigUpdateError(422, f"role '{update['roles'][index]['name']}': {problem}")
+    enforce_web_authority(update, old, locked)
+    update["roles"] = without_env_roles(update["roles"], env_names, old["roles"])
+    return update
+
+
+def _hide_stored_secrets(roles: list[dict]) -> tuple[list[dict], dict[str, Any]]:
+    """Copies of stored roles with a random text in place of each secret, and what each text stands for.
+
+    The validators of a save expect text where the stored form has an envelope, and a kept secret
+    must come out byte for byte, readable or not. No client can send the random text.
+    """
+    hidden: dict[str, Any] = {}
+    copies = []
+    for role in roles:
+        copy = deepcopy(role)
+        for field in ROLE_SECRET_FIELDS:
+            if copy.get(field) not in (None, ""):
+                text = f"stored-{uuid.uuid4().hex}"
+                hidden[text] = copy[field]
+                copy[field] = text
+        copies.append(copy)
+    return copies, hidden
+
+
 # --- One bad stored role never takes the document down ---------------------------------------
+
+
+def unavailable_role(stored: dict) -> dict:
+    """What callers see of a stored role that can't be used: its name, so grants to it survive.
+
+    No connection field and a type no client exists for: a role whose key ID or approval is
+    unreadable must never work with less protection, or with the host's own credentials.
+    """
+    role = {"name": stored["name"], "type": "unavailable"}
+    if isinstance(stored.get("description"), str):
+        role["description"] = stored["description"]
+    if type(stored.get("allow_delete")) is bool:
+        role["allow_delete"] = stored["allow_delete"]
+    try:
+        role["allowed_buckets"] = accounts.validate_allowed_buckets(stored.get("allowed_buckets"))
+    except ValueError:
+        role["allowed_buckets"] = []
+    return role
 
 
 def stored_role_problems(roles: list) -> list[str | None]:
