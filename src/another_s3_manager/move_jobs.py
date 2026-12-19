@@ -122,7 +122,7 @@ def s3_unit(role, operation, callback):
             try:
                 return _unit(role, operation, checked)
             except Exception as error:
-                if attempt.abandoned_upload and not isinstance(error, (MoveError, config.ConfigInvalid)):
+                if attempt.abandoned_upload and not isinstance(error, MoveError):
                     # Reduced to its safe form here: later the note about the upload would be lost.
                     raise safe_move_error(error, job.phase) from None
                 raise

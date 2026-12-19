@@ -59,9 +59,14 @@ class ConfigInvalid(Exception):
     """
 
     code = "CONFIG_INVALID"
+    # What the stopped request left in the storage: a sentence for the client, set by Storage.
+    left_behind = ""
 
     def public_message(self) -> str:
         """The one operator-facing reason, shared by every adapter."""
+        return f"{self._public_reason()} {self.left_behind}".rstrip()
+
+    def _public_reason(self) -> str:
         return _invalid_message(str(self))
 
     def public_detail(self) -> dict[str, str]:
@@ -81,7 +86,7 @@ class ConfigUnavailable(ConfigInvalid):
 
     code = "CONFIG_UNAVAILABLE"
 
-    def public_message(self) -> str:
+    def _public_reason(self) -> str:
         return "Configuration is temporarily unavailable. Try again after the operator restores it."
 
 

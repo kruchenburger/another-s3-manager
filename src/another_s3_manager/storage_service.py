@@ -29,6 +29,7 @@ the S3 client rather than a module inside ``storage/``. Rules move here, or into
 ``storage/``, in later PRs; this module only draws the boundary.
 """
 
+from collections.abc import Callable
 from contextlib import AbstractContextManager
 from typing import Any
 
@@ -61,6 +62,7 @@ __all__ = [
     "summarize_bucket_for_role",
     "upload_fileobj_for_role",
     "validate_bucket_access",
+    "write_rule",
 ]
 
 
@@ -81,6 +83,11 @@ def _call(name: str, *args: Any, **kwargs: Any) -> Any:
 def one_action() -> AbstractContextManager[None]:
     """Several operations that answer one request: they must all reach the same storage, else ROLE_CHANGED."""
     return s3_client.one_action()
+
+
+def write_rule(require: Callable[[dict[str, Any]], None]) -> AbstractContextManager[None]:
+    """The caller's own rule for writing, asked with the current configuration before every write request."""
+    return s3_client.write_rule(require)
 
 
 def clear_s3_clients_cache(*args: Any, **kwargs: Any) -> None:

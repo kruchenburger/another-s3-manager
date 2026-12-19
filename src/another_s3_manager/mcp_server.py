@@ -202,6 +202,13 @@ def assert_write_allowed(token: Any, tool_name: str, config: dict, role: str | N
         raise _access_error(error, tool_name, bearer_kind=getattr(token, "kind", "pat")) from None
 
 
+def _writing(token: Any, tool_name: str):
+    """The write prohibition is asked again before every write request the tool sends to the storage."""
+    return _storage_service.write_rule(
+        lambda config: access_service.require_write(token.is_read_only, tool_name, config)
+    )
+
+
 # ---------------------------------------------------------------------------
 # Auth
 # ---------------------------------------------------------------------------
@@ -1044,7 +1051,7 @@ async def upload_file(
             raise McpError("INVALID_INPUT", f"content_base64 is not valid base64: {e}", {"tool": "upload_file"})
         path = _checked_object_key(path, "upload_file")
         content_disposition = _storage.upload_content_disposition(path, config.get("upload_inline_extensions", []))
-        with _storage_call("upload_file", role, user, bucket):
+        with _storage_call("upload_file", role, user, bucket), _writing(token, "upload_file"):
             await run_in_threadpool(
                 _storage_service.put_object_for_role,
                 role,
@@ -1101,7 +1108,7 @@ async def delete_file(
         config = _config_module.load_config(force_reload=False)
         assert_write_allowed(token, "delete_file", config)
         path = _checked_path(_storage.delete_target, path, "delete_file")
-        with _storage_call("delete_file", role, user, bucket, path):
+        with _storage_call("delete_file", role, user, bucket, path), _writing(token, "delete_file"):
             _storage_service.validate_bucket_access(role, bucket, user)
             assert_write_allowed(token, "delete_file", config, role)
             await run_in_threadpool(_storage_service.delete_object_for_role, role, bucket, path, user)
@@ -1342,7 +1349,7 @@ async def copy_object(
         assert_write_allowed(token, "copy_object", config)
         source_path = _checked_object_key(source_path, "copy_object")
         dest_path = _checked_object_key(dest_path, "copy_object")
-        with _storage_call("copy_object", role, user, source_bucket, source_path):
+        with _storage_call("copy_object", role, user, source_bucket, source_path), _writing(token, "copy_object"):
             if delete_source:
                 result = await run_in_threadpool(
                     _storage_service.move_object_for_role,

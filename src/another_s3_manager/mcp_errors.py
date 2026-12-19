@@ -208,6 +208,9 @@ def map_storage_error(
         message = str(exc) if tool == "copy_object" else "Object not found"
         return McpError("FILE_NOT_FOUND", message, {"bucket": bucket, "path": path})
 
+    if isinstance(exc, AccessDenied) and exc.code == "writes_disabled" and tool != "delete_file":
+        # The write prohibition was turned on while the tool ran.
+        return map_access_error(exc, tool, context="gate", denials=denials)
     # AccessDenied is a PermissionError. Only delete and move carry policy context.
     if isinstance(exc, AccessDenied) and tool in {"delete_file", "copy_object"}:
         context = "delete" if tool == "delete_file" else "move"
