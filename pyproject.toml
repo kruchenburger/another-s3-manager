@@ -158,9 +158,13 @@ forbidden_modules = [
 # import still breaks this contract.
 # Config also resolves role encryption through the pure Storage package root (ASM-85):
 # the same single exempt edge shape, a direct Access -> Storage import still breaks it.
+# The update rules config calls live in configuration.document, which uses the same two pure
+# packages; its two edges are exempt for the same reason.
 ignore_imports = [
     "another_s3_manager.config -> another_s3_manager.accounts",
     "another_s3_manager.config -> another_s3_manager.storage",
+    "another_s3_manager.configuration.document -> another_s3_manager.accounts",
+    "another_s3_manager.configuration.document -> another_s3_manager.storage",
 ]
 
 [[tool.importlinter.contracts]]
@@ -174,6 +178,7 @@ source_modules = [
     "another_s3_manager.accounts",
     "another_s3_manager.auth",
     "another_s3_manager.config",
+    "another_s3_manager.configuration",
     "another_s3_manager.constants",
     "another_s3_manager.database",
     "another_s3_manager.errors",
@@ -291,6 +296,7 @@ forbidden_modules = [
     "another_s3_manager.web_base",
     "another_s3_manager.access",
     "another_s3_manager.config",
+    "another_s3_manager.configuration",
     "another_s3_manager.constants",
     "another_s3_manager.s3_client",
     "another_s3_manager.move_jobs",
@@ -316,6 +322,7 @@ source_modules = [
     "another_s3_manager.api_tokens",
     "another_s3_manager.auth",
     "another_s3_manager.config",
+    "another_s3_manager.configuration",
     "another_s3_manager.constants",
     "another_s3_manager.database",
     "another_s3_manager.errors",
@@ -365,6 +372,7 @@ forbidden_modules = [
     "another_s3_manager.web_base",
     "another_s3_manager.access",
     "another_s3_manager.config",
+    "another_s3_manager.configuration",
     "another_s3_manager.storage",
     "another_s3_manager.s3_client",
     "another_s3_manager.move_jobs",
@@ -389,6 +397,7 @@ source_modules = [
     "another_s3_manager.api_tokens",
     "another_s3_manager.auth",
     "another_s3_manager.config",
+    "another_s3_manager.configuration",
     "another_s3_manager.constants",
     "another_s3_manager.database",
     "another_s3_manager.errors",
@@ -420,3 +429,119 @@ forbidden_modules = [
 ]
 # Reaching the internals through the package root is the point of the public API.
 allow_indirect_imports = true
+
+[[tool.importlinter.contracts]]
+id = "configuration-api-only"
+name = "Everything outside Configuration uses its public API (the package root), never its internals"
+type = "forbidden"
+# The accounts-api-only list plus Accounts.
+# tests/configuration/test_configuration_boundaries.py keeps this list and forbidden_modules complete.
+source_modules = [
+    "another_s3_manager.access",
+    "another_s3_manager.accounts",
+    "another_s3_manager.api_tokens",
+    "another_s3_manager.auth",
+    "another_s3_manager.cli",
+    "another_s3_manager.config",
+    "another_s3_manager.constants",
+    "another_s3_manager.database",
+    "another_s3_manager.database_copy",
+    "another_s3_manager.errors",
+    "another_s3_manager.logging_setup",
+    "another_s3_manager.main",
+    "another_s3_manager.mcp_errors",
+    "another_s3_manager.mcp_server",
+    "another_s3_manager.metrics",
+    "another_s3_manager.migration",
+    "another_s3_manager.models",
+    "another_s3_manager.move_jobs",
+    "another_s3_manager.move_reservations",
+    "another_s3_manager.net",
+    "another_s3_manager.reset_admin_password",
+    "another_s3_manager.s3_client",
+    "another_s3_manager.schema",
+    "another_s3_manager.storage",
+    "another_s3_manager.storage_service",
+    "another_s3_manager.users",
+    "another_s3_manager.utils",
+    "another_s3_manager.web_base",
+]
+forbidden_modules = [
+    "another_s3_manager.configuration.document",
+    "another_s3_manager.configuration.service",
+]
+# Reaching the internals through the package root is the point of the public API.
+allow_indirect_imports = true
+
+[[tool.importlinter.contracts]]
+id = "configuration-no-adapters"
+name = "Configuration imports no adapter and no web/MCP framework"
+type = "forbidden"
+source_modules = ["another_s3_manager.configuration"]
+forbidden_modules = [
+    "another_s3_manager.main",
+    "another_s3_manager.mcp_errors",
+    "another_s3_manager.mcp_server",
+    "another_s3_manager.cli",
+    "another_s3_manager.reset_admin_password",
+    "another_s3_manager.auth",
+    "another_s3_manager.web_base",
+    "fastapi",
+    "starlette",
+    "mcp",
+]
+
+[[tool.importlinter.contracts]]
+id = "configuration-no-s3-client"
+name = "Configuration imports no S3 client: clearing the client cache is injected"
+type = "forbidden"
+source_modules = ["another_s3_manager.configuration"]
+forbidden_modules = [
+    "another_s3_manager.s3_client",
+    "another_s3_manager.move_jobs",
+    "another_s3_manager.move_reservations",
+    "another_s3_manager.storage_service",
+    "boto3",
+    "botocore",
+]
+
+[[tool.importlinter.contracts]]
+id = "configuration-document-pure"
+name = "Configuration document rules reach no ORM, file access, stateful module or framework"
+type = "forbidden"
+source_modules = ["another_s3_manager.configuration.document"]
+forbidden_modules = [
+    "another_s3_manager.configuration.service",
+    "another_s3_manager.config",
+    "another_s3_manager.constants",
+    "another_s3_manager.access",
+    "another_s3_manager.database",
+    "another_s3_manager.database_copy",
+    "another_s3_manager.migration",
+    "another_s3_manager.models",
+    "another_s3_manager.schema",
+    "another_s3_manager.main",
+    "another_s3_manager.mcp_errors",
+    "another_s3_manager.mcp_server",
+    "another_s3_manager.cli",
+    "another_s3_manager.reset_admin_password",
+    "another_s3_manager.auth",
+    "another_s3_manager.web_base",
+    "another_s3_manager.s3_client",
+    "another_s3_manager.move_jobs",
+    "another_s3_manager.move_reservations",
+    "another_s3_manager.storage_service",
+    "sqlalchemy",
+    "alembic",
+    "fastapi",
+    "starlette",
+    "mcp",
+    "boto3",
+    "botocore",
+    "os",
+    "pathlib",
+    "shutil",
+    "tempfile",
+]
+# Storage only splits an object key's suffix with Path; no file is touched.
+ignore_imports = ["another_s3_manager.storage.uploads -> pathlib"]

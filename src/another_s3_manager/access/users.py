@@ -14,7 +14,7 @@ from contextlib import contextmanager, nullcontext
 from typing import Any, Dict, List, Literal, Optional
 
 from sqlalchemy import delete, func, select, update
-from sqlalchemy.orm import joinedload, selectinload
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from another_s3_manager import database
 from another_s3_manager.access.errors import InvalidUsername
@@ -481,22 +481,32 @@ def count_grants_by_role() -> dict[str, int]:
         return dict(session.execute(select(UserRole.role_name, func.count()).group_by(UserRole.role_name)).all())
 
 
-def prune_role_grants(role_names: Collection[str]) -> dict[str, int]:
-    """Atomically remove named grants and explicit defaults; leave all other roles alone."""
+def prune_role_grants_in_transaction(session: Session, role_names: Collection[str]) -> dict[str, int]:
+    """Remove named grants and explicit defaults in the caller's transaction; return users per role.
+
+    The one home of the pruning rule. The caller holds `role_grants_lock`, has started the
+    write (`database.begin_write`) on `session`, and commits or rolls back; nothing is logged
+    here because the caller may still roll back.
+    """
     names = set(role_names)
     if not names:
         return {}
+    counts = dict(
+        session.execute(
+            select(UserRole.role_name, func.count()).where(UserRole.role_name.in_(names)).group_by(UserRole.role_name)
+        ).all()
+    )
+    session.execute(delete(UserRole).where(UserRole.role_name.in_(names)))
+    session.execute(update(User).where(User.default_role.in_(names)).values(default_role=None))
+    return {name: counts.get(name, 0) for name in sorted(names)}
+
+
+def prune_role_grants(role_names: Collection[str]) -> dict[str, int]:
+    """Atomically remove named grants and explicit defaults; leave all other roles alone."""
+    if not role_names:
+        return {}
     with write_scope() as session:
-        counts = dict(
-            session.execute(
-                select(UserRole.role_name, func.count())
-                .where(UserRole.role_name.in_(names))
-                .group_by(UserRole.role_name)
-            ).all()
-        )
-        session.execute(delete(UserRole).where(UserRole.role_name.in_(names)))
-        session.execute(update(User).where(User.default_role.in_(names)).values(default_role=None))
-    result = {name: counts.get(name, 0) for name in sorted(names)}
+        result = prune_role_grants_in_transaction(session, role_names)
     for name, count in result.items():
         logger.info("role_grants_pruned role=%s users=%s", name, count)
     return result
