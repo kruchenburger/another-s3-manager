@@ -2,7 +2,8 @@
 
 import json
 import logging
-from contextlib import contextmanager
+import sqlite3
+from contextlib import closing, contextmanager
 
 import pytest
 from alembic import command
@@ -304,7 +305,15 @@ def test_pending_json_accounts_are_a_legacy_origin(empty_database, revision):
 
 
 @pytest.mark.sqlite_only
-@pytest.mark.parametrize("name,content", [("users.json", "{ broken"), ("bans.json", '{"old": 5}')])
+@pytest.mark.parametrize(
+    "name,content",
+    [
+        ("users.json", "{ broken"),
+        ("users.json", "null"),
+        ("users.json", '{"users": null}'),
+        ("bans.json", '{"old": 5}'),
+    ],
+)
 def test_unreadable_json_accounts_stop_before_the_schema_changes(empty_database, name, content):
     previous_release_schema(empty_database, BEFORE_CONFIG)
     delete_users(empty_database)
@@ -397,6 +406,18 @@ def test_interrupted_first_start_leaves_an_empty_sqlite_file(empty_database):
     assert inspect(empty_database).get_table_names() == []
     assert schema.ensure_schema() is None
     assert revision_of(empty_database) == HEAD
+
+
+@pytest.mark.sqlite_only
+def test_current_sqlite_schema_needs_no_writer_lock(empty_database, monkeypatch):
+    """A check with nothing to migrate must not wait for another writer."""
+    schema.ensure_schema()
+    monkeypatch.setattr(schema.command, "upgrade", lambda *args: pytest.fail("entered the migration environment"))
+    with closing(sqlite3.connect(empty_database.url.database, isolation_level=None)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        assert schema.ensure_schema() == HEAD
+        assert schema.ensure_schema(explicit=True) == HEAD
+        writer.execute("ROLLBACK")
 
 
 @pytest.mark.sqlite_only

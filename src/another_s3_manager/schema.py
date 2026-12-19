@@ -655,11 +655,12 @@ def ensure_schema(*, lock_timeout: int = 60, explicit: bool = False, url: URL | 
             if connection.dialect.name == "sqlite":
                 previous = schema_state(connection)
                 state = _recorded_state(connection, previous, serving=serving)
+                # env.py takes the writer lock: never enter it when there is nothing to migrate.
                 if previous != database.SCHEMA_HEAD:
                     _pass_origin(connection, cfg, state)
-                # End reflection's autobegin before Alembic changes foreign_keys.
-                connection.rollback()
-                command.upgrade(cfg, "head")
+                    # End reflection's autobegin before Alembic changes foreign_keys.
+                    connection.rollback()
+                    command.upgrade(cfg, "head")
                 logger.info("database: sqlite at %s", connection.engine.url.database)
                 return previous
             previous = _ensure_server(connection, cfg, lock_timeout, migrate, serving)

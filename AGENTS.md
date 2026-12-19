@@ -348,7 +348,7 @@ call it and translate its error.
   page size at least 16384) are opt-in. MariaDB is unsupported. Run one
   instance per database. Config and the generated JWT secret stay in DATA_DIR.
 - Startup and `asm db migrate` share `schema.ensure_schema()`. By default it
-  upgrades SQLite through Alembic. Server startup
+  upgrades SQLite through Alembic (already at head: a check without the writer lock). Server startup
   uses a dedicated NullPool connection and a 60-second migration lock.
   It creates tables from the models only on a fresh database, checks the
   catalog and stamps the head (`database.SCHEMA_HEAD`, `c200a001`). A server
