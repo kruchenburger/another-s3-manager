@@ -13,15 +13,14 @@ without accounts and without a leftover app_config, and records the strict
 origin `fresh`. It refuses everything else and names `asm db migrate`, because
 it cannot tell what it would be approving.
 
-MySQL commits every DDL statement on its own and SQLite's CREATE TABLE is not
-part of the transaction either, so an interrupted upgrade can leave the table
-while the stamp is still c180a001. Such a table is never dropped: `schema.py`
-checks its shape and rows, this revision adds the missing control row or keeps
-the recorded one, and running `asm db migrate` again is safe. PostgreSQL rolls
-the whole step back.
+MySQL commits every DDL statement on its own, so an interrupted upgrade can
+leave the table while the stamp is still c180a001. Such a table is never
+dropped: `schema.py` checks its shape and rows, this revision adds the missing
+control row or keeps the recorded one, and running `asm db migrate` again is
+safe. PostgreSQL and SQLite roll the whole step back.
 
-Downgrade changes only the revision row. Dropping the table is a separate step
-after the new revision is durably stored, so `asm db downgrade` owns the order
+Downgrade changes only the revision row. Dropping the table is the very last
+step, after the target revision is durably stored, so `asm db downgrade` owns the order
 and passes the attribute `app_config_downgrade`; a plain `alembic downgrade`
 is refused. The downgrade is irreversible for the recorded origin: a later
 upgrade classifies the database again.

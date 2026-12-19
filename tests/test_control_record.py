@@ -14,8 +14,9 @@ def test_round_trip():
         record = control_record.new(origin)
         assert control_record.parse(record.dump()) == record
     assert json.loads(control_record.new("fresh").dump()) == VALID
-    managed = control_record.ControlRecord("managed", "fresh", {"path": "x"}, "c180a001")
-    assert control_record.parse(managed.dump()) == managed
+    for target in ("c180a001", "c131a001"):
+        managed = control_record.ControlRecord("managed", "fresh", {"path": "x"}, target)
+        assert control_record.parse(managed.dump()) == managed
 
 
 @pytest.mark.parametrize(
@@ -33,7 +34,8 @@ def test_round_trip():
         json.dumps({**VALID, "mode": "other"}),
         json.dumps({**VALID, "mode": []}),
         json.dumps({**VALID, "origin": None}),
-        json.dumps({**VALID, "downgrade_target": "c131a001"}),
+        json.dumps({**VALID, "downgrade_target": "c200a001"}),
+        json.dumps({**VALID, "downgrade_target": ["c180a001"]}),
         json.dumps({**VALID, "source": {}}),
         json.dumps({**VALID, "mode": "managed", "source": "text"}),
         json.dumps({**VALID, "mode": "managed", "source": {"size": float("nan")}}),
@@ -41,7 +43,7 @@ def test_round_trip():
         json.dumps({**VALID, "mode": "managed"}).replace("null", "[" * 40 + "]" * 40, 1),
         "[" * 5000,
     ],
-    ids=range(19),
+    ids=range(20),
 )
 def test_anything_else_is_refused_without_echoing_it(stored):
     with pytest.raises(control_record.ControlInvalid) as error:

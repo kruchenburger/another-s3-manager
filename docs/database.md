@@ -292,17 +292,20 @@ to downgrade.` and exits 1.
 
 MySQL commits each DDL statement on its own, so an interrupted migration can
 stop halfway. An interrupted upgrade to `c200a001` is safe to run again with
-`asm db migrate` or the next start. If a downgrade to `c180a001` is
-interrupted, ASM reports `A schema downgrade to c180a001 was started and did
-not finish` and does not start. Run the same downgrade command again, on any
-engine. **Do not start 1.8.x before the command succeeds.**
+`asm db migrate` or the next start. If a downgrade is interrupted, ASM reports
+`A schema downgrade to <revision> was started and did not finish` and does not
+start. Run the same downgrade command again, on any engine: it continues where
+it stopped. **Do not start the older release before the command succeeds.**
 
 An interrupted upgrade to `c180a001` is also safe to run again:
 `asm db migrate` drops the unused, half-created `oauth_grants` and starts over.
-If a downgrade to `c131a001` stops after dropping `oauth_grants` but before
-updating the stamp, ASM reports that `oauth_grants` is missing at `c180a001`.
-The table was the only change, so finish the downgrade by hand with
-`UPDATE alembic_version SET version_num = 'c131a001';`, or restore your backup.
+
+One case on MySQL needs a manual step: a downgrade to `c131a001` of a database
+that is already at `c180a001`. If it stops after dropping `oauth_grants` but
+before updating the stamp, ASM reports that the table `oauth_grants` is missing
+at `c180a001`. The table was the only change, so finish the downgrade by hand
+with `UPDATE alembic_version SET version_num = 'c131a001';`, or restore your
+backup. A downgrade that starts at `c200a001` never needs this.
 
 If ASM reports that it cannot use the table `app_config`, the database holds a
 table of that name that ASM did not create. ASM never changes or drops it: use

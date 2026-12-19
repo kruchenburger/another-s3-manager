@@ -14,8 +14,8 @@ FRESH = "fresh"
 LEGACY_DATABASE = "legacy-database"
 LEGACY_SQLITE_FILES = "legacy-sqlite-files"
 ORIGINS = frozenset({FRESH, LEGACY_DATABASE, LEGACY_SQLITE_FILES})
-# The only revision a stopped-server downgrade of app_config may aim at.
-DOWNGRADE_TARGET = "c180a001"
+# The revisions a stopped-server downgrade of app_config may aim at, newest first.
+DOWNGRADE_TARGETS = ("c180a001", "c131a001")
 _FORMAT = 1
 _MAX_BYTES = 16 * 1024
 _MAX_DEPTH = 32
@@ -94,7 +94,7 @@ def parse(text: object) -> ControlRecord:
     mode, origin, source, target = value["mode"], value["origin"], value["source"], value["downgrade_target"]
     if not isinstance(mode, str) or mode not in MODES or not isinstance(origin, str) or origin not in ORIGINS:
         raise ControlInvalid("unknown mode or origin")
-    if target not in (None, DOWNGRADE_TARGET):
+    if target not in (None, *DOWNGRADE_TARGETS):
         raise ControlInvalid("unknown downgrade target")
     if source is not None and (mode == "uninitialized" or not isinstance(source, dict)):
         raise ControlInvalid("unexpected source")

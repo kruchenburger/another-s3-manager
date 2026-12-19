@@ -224,17 +224,25 @@ def delete_users(engine):
         conn.exec_driver_sql("DELETE FROM users")
 
 
-def marked(origin=control_record.FRESH):
-    return control_record.ControlRecord("uninitialized", origin, downgrade_target=BEFORE_CONFIG)
+def marked(origin=control_record.FRESH, target=BEFORE_CONFIG):
+    return control_record.ControlRecord("uninitialized", origin, downgrade_target=target)
+
+
+def tables_of(engine):
+    return set(inspect(engine).get_table_names()) - {"alembic_version"}
 
 
 @contextmanager
-def interrupted(moment, statement):
+def interrupted(moment, statement, occurrence=1):
     """Fail the schema command right before or right after one statement, like a killed process."""
+    seen = 0
 
     def fail(conn, cursor, sql, params, context, many):
+        nonlocal seen
         if statement in sql:
-            raise RuntimeError("interrupted")
+            seen += 1
+            if seen == occurrence:
+                raise RuntimeError("interrupted")
 
     name = f"{moment}_cursor_execute"
     event.listen(database.Engine, name, fail)
@@ -328,7 +336,7 @@ def test_interrupted_upgrade(empty_database, moment, statement):
         # Every MySQL DDL commits: the table stays, the record from its own COMMIT on.
         assert has_app_config(engine)
         assert (recorded is not None) == (statement == "UPDATE alembic_version")
-    elif engine.name == "postgresql":
+    else:
         assert not has_app_config(engine)
     # A recorded origin wins over what the accounts say now; without one they are classified again.
     delete_users(engine)
@@ -337,6 +345,102 @@ def test_interrupted_upgrade(empty_database, moment, statement):
     assert control_of(engine) == control_record.new(
         control_record.LEGACY_DATABASE if recorded is not None else control_record.FRESH
     )
+
+
+@pytest.mark.parametrize(
+    "moment,statement,occurrence",
+    [
+        ("after", "CREATE TABLE oauth_grants", 1),
+        ("before", "CREATE INDEX ix_oauth_grants_expires_at", 1),
+        ("before", "UPDATE alembic_version", 1),
+        ("after", "UPDATE alembic_version", 1),
+        ("after", "CREATE TABLE app_config", 1),
+        ("after", "INSERT INTO app_config", 1),
+        ("before", "UPDATE alembic_version", 2),
+        ("after", "UPDATE alembic_version", 2),
+    ],
+    ids=[
+        "grants-created",
+        "grants-index",
+        "grants-revision-before",
+        "grants-revision-after",
+        "config-created",
+        "config-control",
+        "config-revision-before",
+        "config-revision-after",
+    ],
+)
+def test_interrupted_upgrade_over_two_revisions(empty_database, moment, statement, occurrence):
+    engine = empty_database
+    previous_release_schema(engine)
+    with interrupted(moment, statement, occurrence):
+        schema.ensure_schema()
+    if engine.name == "mysql":
+        # CREATE TABLE app_config commits the revision before it.
+        assert revision_of(engine) == (BEFORE_CONFIG if has_app_config(engine) else PREVIOUS)
+    else:
+        # The whole run is one transaction: nothing of either revision stays.
+        assert revision_of(engine) == PREVIOUS
+        assert tables_of(engine) == schema._tables_at(PREVIOUS)
+    assert count(engine, "users") == 1
+    schema.ensure_schema()
+    assert revision_of(engine) == HEAD
+    assert tables_of(engine) == schema._TABLES
+    assert control_of(engine) == control_record.new(control_record.LEGACY_DATABASE)
+    assert count(engine, "users") == 1 and count(engine, "oauth_grants") == 0
+
+
+@pytest.mark.sqlite_only
+def test_interrupted_first_start_leaves_an_empty_sqlite_file(empty_database):
+    with interrupted("after", "CREATE TABLE app_config"):
+        schema.ensure_schema()
+    assert inspect(empty_database).get_table_names() == []
+    assert schema.ensure_schema() is None
+    assert revision_of(empty_database) == HEAD
+
+
+@pytest.mark.sqlite_only
+@pytest.mark.parametrize("case", ["complete", "no-index", "row", "other-shape"])
+def test_grants_table_left_by_an_interrupted_1_8_upgrade(empty_database, case):
+    """1.8.0 committed CREATE TABLE on its own on SQLite. Only its own empty table is replaced."""
+    engine = empty_database
+    previous_release_schema(engine)
+    with engine.begin() as conn:
+        if case == "other-shape":
+            conn.exec_driver_sql("CREATE TABLE oauth_grants (id INTEGER NOT NULL PRIMARY KEY)")
+        else:
+            Base.metadata.tables["oauth_grants"].create(conn)
+        if case == "no-index":
+            conn.exec_driver_sql("DROP INDEX ix_oauth_grants_expires_at")
+    if case == "row":
+        insert_grant(engine)
+    if case in ("complete", "no-index"):
+        assert schema.ensure_schema() == PREVIOUS
+        assert revision_of(engine) == HEAD
+        assert len(inspect(engine).get_indexes("oauth_grants")) == 3
+        assert count(engine, "users") == 1
+        return
+    assert "has a table oauth_grants that this upgrade did not create" in refusal(schema.ensure_schema)
+    assert revision_of(engine) == PREVIOUS and not has_app_config(engine)
+    assert count(engine, "oauth_grants") == (1 if case == "row" else 0)
+
+
+@pytest.mark.parametrize("case", ["database", "managed", "no-document", "document-without-mode"])
+def test_stored_configuration_is_never_served(empty_database, monkeypatch, capsys, case):
+    """This version reads config.json only: starting would silently bring back older settings."""
+    engine = empty_database
+    schema.ensure_schema()
+    mode = {"managed": "managed", "document-without-mode": "uninitialized"}.get(case, "database")
+    stored = control_record.ControlRecord(mode, control_record.FRESH)
+    write_control(engine, stored, document=case in ("database", "document-without-mode"))
+    rows = count(engine, "app_config")
+    for value in ("true", "false"):
+        monkeypatch.setenv("ASM_DB_MIGRATE_ON_START", value)
+        assert refusal(schema.ensure_schema) == schema._STORED_CONFIGURATION
+    # Looking at the database still works, and nothing was changed.
+    assert run(capsys, "status").splitlines()[1] == f"schema:    {HEAD} (up to date)"
+    assert run(capsys, "migrate") == f"Schema is up to date ({HEAD})."
+    assert control_of(engine) == stored and count(engine, "app_config") == rows
 
 
 @pytest.mark.parametrize("recorded", [True, False], ids=["recorded", "empty"])
@@ -481,20 +585,101 @@ def test_interrupted_downgrade(empty_database, monkeypatch, capsys, moment, stat
         assert control.downgrade_target is None
         assert schema.ensure_schema() == HEAD
     elif control is not None:
-        assert control == marked(control_record.LEGACY_DATABASE)
-        assert revision_of(engine) == (HEAD if statement == "UPDATE alembic_version" else BEFORE_CONFIG)
-        for value in ("true", "false"):
-            monkeypatch.setenv("ASM_DB_MIGRATE_ON_START", value)
-            assert refusal(schema.ensure_schema) == schema._UNFINISHED_DOWNGRADE
-        for action in ("status", "migrate"):
-            assert run(capsys, action, code=1) == schema._UNFINISHED_DOWNGRADE
+        assert control == marked(control_record.LEGACY_DATABASE, target)
+        assert revision_of(engine) == (HEAD if statement == "UPDATE alembic_version" else target)
+        assert_only_the_downgrade_continues(monkeypatch, capsys, target)
     else:
         assert (moment, statement) == ("after", "DROP TABLE app_config")
-        assert revision_of(engine) == BEFORE_CONFIG
+        assert revision_of(engine) == target
+    assert_downgrade_finishes_and_upgrades_again(engine, capsys, target)
+
+
+def assert_only_the_downgrade_continues(monkeypatch, capsys, target):
+    expected = schema._unfinished_downgrade(target)
+    assert f"asm db downgrade --to {target} --yes" in expected
+    for value in ("true", "false"):
+        monkeypatch.setenv("ASM_DB_MIGRATE_ON_START", value)
+        assert refusal(schema.ensure_schema) == expected
+    monkeypatch.setenv("ASM_DB_MIGRATE_ON_START", "true")
+    for action in ("status", "migrate"):
+        assert run(capsys, action, code=1) == expected
+
+
+def assert_downgrade_finishes_and_upgrades_again(engine, capsys, target):
     run(capsys, "downgrade", "--to", target, "--yes")
     assert revision_of(engine) == target
-    assert set(inspect(engine).get_table_names()) == schema._tables_at(target) | {"alembic_version"}
+    assert tables_of(engine) == schema._tables_at(target)
     assert count(engine, "users") == 1
+    assert schema.ensure_schema() == target
+    assert revision_of(engine) == HEAD and tables_of(engine) == schema._TABLES
+    assert control_of(engine) == control_record.new(control_record.LEGACY_DATABASE)
+    assert count(engine, "users") == 1
+
+
+@pytest.mark.parametrize(
+    "moment,statement,occurrence",
+    [
+        ("before", "DROP TABLE oauth_grants", 1),
+        ("after", "DROP TABLE oauth_grants", 1),
+        ("before", "UPDATE alembic_version", 2),
+        ("after", "UPDATE alembic_version", 2),
+    ],
+    ids=["grants-before", "grants-after", "revision-before", "revision-after"],
+)
+def test_interrupted_downgrade_of_the_grants(empty_database, monkeypatch, capsys, moment, statement, occurrence):
+    """The second half of the way to 1.7.x: the mark must outlive the DROP that MySQL commits."""
+    engine = empty_database
+    previous_release_schema(engine, BEFORE_CONFIG)
+    insert_grant(engine)
+    schema.ensure_schema()
+    with interrupted(moment, statement, occurrence):
+        schema.downgrade_schema(PREVIOUS)
+    assert revision_of(engine) == BEFORE_CONFIG
+    assert control_of(engine) == marked(control_record.LEGACY_DATABASE, PREVIOUS)
+    dropped = engine.name == "mysql" and (moment, statement) != ("before", "DROP TABLE oauth_grants")
+    assert ("oauth_grants" in tables_of(engine)) != dropped
+    assert_only_the_downgrade_continues(monkeypatch, capsys, PREVIOUS)
+    # There is no way back up: the grants may be gone already.
+    assert run(capsys, "downgrade", "--to", BEFORE_CONFIG, "--yes", code=1) == schema._unfinished_downgrade(PREVIOUS)
+    assert_downgrade_finishes_and_upgrades_again(engine, capsys, PREVIOUS)
+    assert count(engine, "oauth_grants") == 0
+
+
+@pytest.mark.parametrize("mark", [None, BEFORE_CONFIG, PREVIOUS], ids=["no-table", "c180a001", "c131a001"])
+def test_missing_grants_are_damage_without_the_exact_mark(empty_database, capsys, mark):
+    engine = empty_database
+    previous_release_schema(engine, BEFORE_CONFIG)
+    if mark:
+        write_control(engine, marked(control_record.LEGACY_DATABASE, mark), create=True)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("DROP TABLE oauth_grants")
+    if mark == PREVIOUS:
+        assert refusal(schema.ensure_schema) == schema._unfinished_downgrade(PREVIOUS)
+        assert_downgrade_finishes_and_upgrades_again(engine, capsys, PREVIOUS)
+        return
+    expected = (
+        f"The database is marked as revision {BEFORE_CONFIG} but the table oauth_grants is missing. "
+        "Restore a complete ASM backup."
+    )
+    assert refusal(schema.ensure_schema) == expected
+    for target in (BEFORE_CONFIG, PREVIOUS):
+        assert run(capsys, "downgrade", "--to", target, "--yes", code=1) == expected
+    assert revision_of(engine) == BEFORE_CONFIG and has_app_config(engine) == bool(mark)
+
+
+@pytest.mark.parametrize("revision", [HEAD, BEFORE_CONFIG])
+def test_unfinished_downgrade_may_go_further_down(empty_database, capsys, revision):
+    engine = empty_database
+    previous_release_schema(engine, BEFORE_CONFIG)
+    if revision == HEAD:
+        schema.ensure_schema()
+    write_control(engine, marked(control_record.LEGACY_DATABASE), create=revision == BEFORE_CONFIG)
+    assert_downgrade_finishes_and_upgrades_again(engine, capsys, PREVIOUS)
+
+
+@pytest.mark.sqlite_only
+def test_every_downgrade_target_can_be_recorded():
+    assert schema.downgrade_targets() == control_record.DOWNGRADE_TARGETS
 
 
 @pytest.mark.parametrize("revision", [HEAD, BEFORE_CONFIG])
@@ -505,7 +690,7 @@ def test_marked_downgrade_resumes(empty_database, monkeypatch, capsys, revision)
     if revision == HEAD:
         schema.ensure_schema()
     write_control(engine, marked(), create=revision == BEFORE_CONFIG)
-    assert refusal(schema.ensure_schema) == schema._UNFINISHED_DOWNGRADE
+    assert refusal(schema.ensure_schema) == schema._unfinished_downgrade(BEFORE_CONFIG)
     monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr("builtins.input", lambda prompt: "y")
     assert cli.main(["db", "downgrade", "--to", BEFORE_CONFIG]) == 0
@@ -513,16 +698,17 @@ def test_marked_downgrade_resumes(empty_database, monkeypatch, capsys, revision)
     assert revision_of(engine) == BEFORE_CONFIG and not has_app_config(engine)
 
 
-def test_downgrade_checks_the_catalog_before_the_drop(disposable_database, capsys):
+@pytest.mark.parametrize("target", [BEFORE_CONFIG, PREVIOUS])
+def test_downgrade_checks_the_catalog_before_the_drop(disposable_database, capsys, target):
     engine = disposable_database
     previous_release_schema(engine, BEFORE_CONFIG)
-    write_control(engine, marked(), create=True)
+    write_control(engine, marked(target=target), create=True)
     with engine.begin() as conn:
         conn.exec_driver_sql("ALTER TABLE bans DROP COLUMN reason")
-    assert run(capsys, "downgrade", "--to", BEFORE_CONFIG, "--yes", code=1) == (
-        f"The schema does not match revision {BEFORE_CONFIG}; app_config was kept. Restore a complete ASM backup."
+    assert run(capsys, "downgrade", "--to", target, "--yes", code=1) == (
+        f"The schema does not match revision {target}; app_config was kept. Restore a complete ASM backup."
     )
-    assert control_of(engine) == marked()
+    assert control_of(engine) == marked(target=target)
 
 
 @pytest.mark.parametrize("case", ["mode", "document"])

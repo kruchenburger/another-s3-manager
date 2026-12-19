@@ -774,7 +774,7 @@ def test_initialized_target_needs_replace(disposable_database, source, capsys):
         (CONFIGURED, "{}", "The database holds configuration, which this ASM version cannot copy."),
         (
             control_record.ControlRecord(
-                "uninitialized", control_record.FRESH, downgrade_target=control_record.DOWNGRADE_TARGET
+                "uninitialized", control_record.FRESH, downgrade_target=control_record.DOWNGRADE_TARGETS[0]
             ),
             None,
             "A schema downgrade of the source database did not finish. Finish it before copying.",

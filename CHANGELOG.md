@@ -24,6 +24,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   after the users were saved, the next start skipped the bans file and the banned
   users could sign in again. Both files are now checked first and imported
   together, or not at all.
+- An interrupted schema upgrade on SQLite could leave a new table behind, and
+  every later start failed with "table already exists". The upgrade is now all or
+  nothing, and it cleans up after an interrupted upgrade to 1.8.0.
+- An interrupted `asm db downgrade --to c131a001` on MySQL could leave a database
+  that no command accepted. When it starts at the new schema, run the same command
+  again to finish it.
 
 ## [1.8.0] - 2026-12-18
 

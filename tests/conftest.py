@@ -83,7 +83,10 @@ DB_ENGINE_REQUIRED = {
     "tests/test_schema_upgrade.py::test_upgrade_records_the_origin[empty]",
     "tests/test_schema_upgrade.py::test_fresh_database_records_fresh",
     "tests/test_schema_upgrade.py::test_downgrade_to_previous_release",
-    "tests/test_schema_upgrade.py::test_downgrade_checks_the_catalog_before_the_drop",
+    *{
+        f"tests/test_schema_upgrade.py::test_downgrade_checks_the_catalog_before_the_drop[{target}]"
+        for target in ("c180a001", "c131a001")
+    },
     "tests/test_schema_upgrade.py::test_interrupted_fresh_start_is_still_empty",
     *{
         f"tests/test_schema_upgrade.py::test_interrupted_upgrade[{case}]"
@@ -93,6 +96,31 @@ DB_ENGINE_REQUIRED = {
         f"tests/test_schema_upgrade.py::test_interrupted_downgrade[{case}-{target}]"
         for case in ("mark-before", "mark-after", "revision-before", "revision-after", "drop-before", "drop-after")
         for target in ("c180a001", "c131a001")
+    },
+    *{
+        f"tests/test_schema_upgrade.py::test_interrupted_upgrade_over_two_revisions[{case}]"
+        for case in (
+            "grants-created",
+            "grants-index",
+            "grants-revision-before",
+            "grants-revision-after",
+            "config-created",
+            "config-control",
+            "config-revision-before",
+            "config-revision-after",
+        )
+    },
+    *{
+        f"tests/test_schema_upgrade.py::test_interrupted_downgrade_of_the_grants[{case}]"
+        for case in ("grants-before", "grants-after", "revision-before", "revision-after")
+    },
+    *{
+        f"tests/test_schema_upgrade.py::test_missing_grants_are_damage_without_the_exact_mark[{case}]"
+        for case in ("no-table", "c180a001", "c131a001")
+    },
+    *{
+        f"tests/test_schema_upgrade.py::test_stored_configuration_is_never_served[{case}]"
+        for case in ("database", "managed", "no-document", "document-without-mode")
     },
     "tests/test_cli_db_copy.py::test_control_row_travels[new]",
     "tests/test_cli_db_copy.py::test_control_row_travels[prepared]",
