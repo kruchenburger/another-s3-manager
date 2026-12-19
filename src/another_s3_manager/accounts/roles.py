@@ -7,7 +7,7 @@ from another_s3_manager.utils import is_valid_new_role_name, sanitize_bucket_nam
 
 
 def validate_allowed_buckets(value: object) -> list[str] | None:
-    """Return canonical names in order. Both null and an empty list leave the role unrestricted."""
+    """Return canonical names in order. `access.bucket_is_allowed` says what null and an empty list mean."""
     if value is None:
         return None
     if not isinstance(value, list):

@@ -32,6 +32,7 @@ from another_s3_manager.access.passwords import (
 from another_s3_manager.access.policies import (
     DEFAULT_TOKEN_READ_BYTES,
     MAX_READ_BYTES_CEILING,
+    allows_no_bucket,
     deletion_allowed,
     deletion_disabled,
     effective_allowed_roles,
@@ -159,6 +160,7 @@ __all__ = [
     "validate_lifetime_minutes",
     "AccessDenied",
     "allowed_roles",
+    "allows_no_bucket",
     "deletion_allowed",
     "deletion_disabled",
     "effective_allowed_roles",

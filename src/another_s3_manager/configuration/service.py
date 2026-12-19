@@ -70,12 +70,25 @@ class Authority(NamedTuple):
     value: int
 
 
+@dataclass(frozen=True, eq=False)
+class StoredState:
+    """What the settings page shows about a stored configuration besides its settings."""
+
+    key_state: str
+    # The private-endpoint exception kept from an upgrade is stored and valid.
+    endpoint_exception: bool
+    approved_roles: frozenset[str]
+    # The unusable roles as an administrator may edit them; the snapshot itself has placeholders.
+    unavailable_definitions: dict[str, dict]
+
+
 class Snapshot(dict[str, Any]):
     """A private copy of the effective configuration that remembers which one it is.
 
     Every caller reads it as the plain dictionary it always was. `authority` and
     `unavailable_roles` (role name -> stable code and safe reason) live beside the content, so
-    nothing stored or sent back can supply them. A plain `dict(snapshot)` has neither.
+    nothing stored or sent back can supply them, and so does `stored`, which is None while
+    `config.json` is the authority. A plain `dict(snapshot)` has none of them.
     """
 
     def __init__(
@@ -84,10 +97,12 @@ class Snapshot(dict[str, Any]):
         authority: Authority,
         check: Callable[[Authority, Session], None],
         unavailable_roles: dict[str, tuple[str, str]] | None = None,
+        stored: StoredState | None = None,
     ):
         super().__init__(config)
         self.authority = authority
         self.unavailable_roles = unavailable_roles or {}
+        self.stored = stored
         self._check = check
 
     def recheck(self, session: Session) -> None:
@@ -101,7 +116,7 @@ class Snapshot(dict[str, Any]):
         self._check(self.authority, session)
 
     def __deepcopy__(self, memo: dict) -> "Snapshot":
-        return Snapshot(deepcopy(dict(self), memo), self.authority, self._check, self.unavailable_roles)
+        return Snapshot(deepcopy(dict(self), memo), self.authority, self._check, self.unavailable_roles, self.stored)
 
 
 def load(source: ConfigurationFile, force_reload: bool = False) -> Dict[str, Any]:
@@ -227,9 +242,14 @@ def _publish_file_content(source: ConfigurationFile, config: Dict[str, Any]) -> 
 
 
 def _effective(source: ConfigurationFile) -> Snapshot:
-    """The published file configuration with the environment roles overlaid."""
+    """The published file configuration with the environment roles overlaid.
+
+    The file keeps its 1.x form, where an empty bucket list means every bucket; callers get the
+    one meaning Access knows.
+    """
     authority = Authority("file", source._config_revision)
     config = document.with_env_roles(source._config_cache, source.env_bootstrap())
+    document.read_legacy_bucket_lists(config.get("roles") or [])
 
     def check(seen: Authority, _session: Session) -> None:
         # In memory only: reading the file here would take the configuration lock under the writer.
@@ -285,9 +305,18 @@ def save_file(source: ConfigurationFile, config: Dict[str, Any], *, authoritativ
 
 
 def file_document(source: ConfigurationFile) -> Dict[str, Any]:
-    """The file-only config (no environment roles), freshly reloaded: the export's source."""
+    """The file-only config (no environment roles), freshly reloaded."""
     source.load_config(force_reload=True)
     return deepcopy(source._config_cache)
+
+
+def redacted_export(source: ConfigurationFile) -> str:
+    """The settings as a schema-2 document without environment roles, secrets or protection data."""
+    if (stored := source._database_configuration) is not None:
+        return stored.redacted_export()
+    legacy = file_document(source)
+    legacy.pop("schema_version", None)  # the file is always read in its 1.x form
+    return document.dump_interchange(document.convert_legacy(legacy), redacted=True)
 
 
 @contextmanager
@@ -307,7 +336,13 @@ def publish_update(
     clear_clients: Callable[[], None],
     log: logging.Logger,
 ) -> tuple[int, ...]:
-    """Serialize snapshot, validation, grant changes, publication and client invalidation."""
+    """Serialize snapshot, validation, grant changes, publication and client invalidation.
+
+    The file keeps the 1.x form. A versioned save could mean "no buckets" by an empty list, which
+    the file would read as every bucket, so it is refused.
+    """
+    if "schema_version" in new:
+        raise document.DocumentError("CONFIG_VERSION_UNSUPPORTED", "config.json has no schema version")
     with access.role_grants_lock:
         document.require_roles(new)
         candidate = document.prepare_update(new, load(force_reload=True), source)
@@ -386,6 +421,8 @@ class _Loaded:
     generation: int
     config: dict
     unavailable_roles: dict[str, tuple[str, str]]
+    document: document.StoredDocument
+    state: StoredState
 
 
 @dataclass(frozen=True, eq=False)
@@ -455,15 +492,32 @@ class DatabaseConfiguration:
     # two racing loads cost at most one more reload.
 
     def load(self, force_reload: bool = False) -> Snapshot:
+        loaded = self._load(force_reload)
+        return Snapshot(
+            deepcopy(loaded.config),
+            Authority("database", loaded.generation),
+            self._recheck,
+            loaded.unavailable_roles,
+            loaded.state,
+        )
+
+    def redacted_export(self) -> str:
+        config = self._load(force_reload=True).document.config
+        roles = [
+            {**document.editable_role(role), **{key: role[key] for key in document.ROLE_SECRET_FIELDS if key in role}}
+            for role in config["roles"]
+            if isinstance(role, dict)
+        ]
+        return document.dump_interchange({**config, "roles": roles}, redacted=True)
+
+    def _load(self, force_reload: bool) -> _Loaded:
         current = _current_operation()
         loaded = current.snapshot if current is not None and not force_reload else None
         if loaded is None:
             loaded = self._read_fresh()
             if current is not None:
                 current.snapshot = loaded
-        return Snapshot(
-            deepcopy(loaded.config), Authority("database", loaded.generation), self._recheck, loaded.unavailable_roles
-        )
+        return loaded
 
     def _read_fresh(self) -> _Loaded:
         """The cached generation when it is still the stored one, else the stored document."""
@@ -506,7 +560,7 @@ class DatabaseConfiguration:
     def _open(self, stored: _Stored) -> _Loaded:
         opened = protection.open_document(stored.document, self._key_ring())
         roles: dict[str, dict] = {}
-        unavailable = {}
+        unavailable, definitions = {}, {}
         for stored_role, role in zip(stored.document.config["roles"], opened.roles, strict=True):
             if role.name is None:
                 continue
@@ -515,13 +569,23 @@ class DatabaseConfiguration:
                 continue
             unavailable[role.name] = (role.unavailable or "", role.reason or "")
             roles[role.name] = document.unavailable_role(stored_role)
+            definitions[role.name] = document.editable_role(stored_role)
+            if stored_role.get("sse_kms_key_id") not in (None, ""):
+                definitions[role.name]["sse_kms_key_id_set"] = True
         config = {**deepcopy(stored.document.config), "roles": list(roles.values())}
         try:
             access.oidc_settings(config)
             access.mcp_oauth_settings(config)
         except ValueError as error:
             raise document.ConfigUnavailable(str(error)) from None
-        return _Loaded(stored.generation, document.with_env_roles(config, self._source.env_bootstrap()), unavailable)
+        state = StoredState(
+            opened.key_state,
+            opened.endpoint_exception == "valid",
+            frozenset(role.name for role in opened.roles if role.approved and role.name is not None),
+            definitions,
+        )
+        effective = document.with_env_roles(config, self._source.env_bootstrap())
+        return _Loaded(stored.generation, effective, unavailable, stored.document, state)
 
     def _install(self, loaded: _Loaded) -> None:
         """Switch to another generation: the old clients go first, the snapshot comes last.
@@ -548,8 +612,11 @@ class DatabaseConfiguration:
 
     # Publishing. Web saves, console commands and approvals share `publish`.
 
-    def publish_web(self, new: dict, *, actor: dict, expected_generation: int) -> Publication:
-        """Publish an administrator's save, prepared against the generation the page was loaded with."""
+    def publish_web(self, new: dict, *, actor: dict, expected_generation: int | None) -> Publication:
+        """Publish an administrator's save, prepared against the generation the page was loaded with.
+
+        None means the client didn't say: the save applies to whatever is stored now.
+        """
 
         def prepare(stored: document.StoredDocument, ring: protection.KeyRing | None) -> Change:
             opened = protection.open_document(stored, ring)
@@ -577,7 +644,7 @@ class DatabaseConfiguration:
         self,
         prepare: Callable[[document.StoredDocument, protection.KeyRing | None], Change],
         *,
-        expected_generation: int,
+        expected_generation: int | None,
         updated_by: str,
         check_writer: Callable[[Session], object],
     ) -> Publication:
@@ -596,7 +663,7 @@ class DatabaseConfiguration:
                 with database.session_scope() as session:
                     database.begin_write(session)
                     stored = _read_stored(session)
-                    if stored.generation != expected_generation:
+                    if expected_generation is not None and stored.generation != expected_generation:
                         raise document.ConfigConflict(stored.generation)
                     check_writer(session)
                     change = prepare(stored.document, self._key_ring())
