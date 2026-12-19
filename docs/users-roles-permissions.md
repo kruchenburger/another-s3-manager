@@ -10,25 +10,28 @@ the user work through that connection, within the storage policy.
 
 ## Give someone one bucket
 
-1. **Admin Console → Roles**: create a role with `allowed_buckets` set to
-   that bucket, for example `["reports"]`.
+1. **Admin Console → Roles**: create a role, choose **Selected buckets** under
+   bucket access and enter that bucket.
 2. **Admin Console → Users**: grant the role to a non-admin user.
 3. Sign in as that user and check the bucket list.
 
 - Admins get every role.
-- Omitting `allowed_buckets`, setting it to `null` or using `[]` allows every
-  bucket the role's credentials can access. The role form and the roles table
-  say "All buckets" for these. There is no "no buckets" value yet; one is
-  planned for 2.0.0.
-- To let someone sign in without access, do not grant a role with an empty
-  list. Grant nothing, or for SSO users use an
+- Bucket access of a role is one of three choices:
+
+| In the role form     | In a file, `allowed_buckets`         | Access                                 |
+| -------------------- | ------------------------------------ | -------------------------------------- |
+| **All buckets**      | omitted or `null`                    | Every bucket the credentials can reach |
+| **Selected buckets** | a list of names, such as `["reports"]` | Only these                           |
+| **No buckets**       | `[]`                                 | None                                   |
+
+- **A `config.json` from 1.x is different**: without `"schema_version": 2`, `[]` means
+  every bucket. The upgrade keeps that meaning and shows such a role as All buckets.
+- To let someone sign in without access, grant nothing, or for SSO users use an
   [`admit` mapping rule](sso.md#sign-in-without-access-admit).
-- A nonempty list restricts the role to the listed buckets. Use a JSON array
-  even for one bucket. ASM trims whitespace and lowercases each name before
-  checking for duplicates.
-- ASM rejects invalid names, duplicate names and malformed lists with HTTP 422
-  on save. If the error is in `config.json`, requests return HTTP 503 until
-  you fix the file. The error identifies the role and field.
+- ASM trims whitespace and lowercases bucket names. It refuses invalid names,
+  duplicates and malformed lists with HTTP 422 on save. In a
+  [managed file](configuration.md#managed-file) such an error makes requests answer
+  503 until you fix the file. The message names the role and field.
 - There are no prefix rules and no per-user upload or delete switches. For
   different access to one bucket, use two roles with different credentials.
 
@@ -36,7 +39,7 @@ the user work through that connection, within the storage policy.
 
 | Setting                                                              | Affects                                   |
 | -------------------------------------------------------------------- | ----------------------------------------- |
-| `DISABLE_DELETION=true` (env) or `"disable_deletion": true` (config) | Everyone on the instance                  |
+| `DISABLE_DELETION=true` (env) or **Disable deletion** in Settings | Everyone on the instance                  |
 | `"allow_delete": false` on a role                                    | Everyone using that role, admins included |
 
 - Either setting is enough to block deletion.
@@ -86,7 +89,7 @@ A personal MCP token and an app connected by signing in act as their owner
 with the owner's **current** roles: a grant added or removed applies on the
 next request, with no reconnect. Neither can see more than the owner can in the
 web UI. An admin's token or app sees every role. To keep admins out of apps,
-set `mcp_oauth.allow_admin_accounts: false`; to keep personal tokens to admins,
-set `mcp_oauth.personal_tokens: admins` ([MCP for AI agents](mcp.md)).
+set `mcp_oauth.allow_admin_accounts` to `false`; to keep personal tokens to admins,
+set `mcp_oauth.personal_tokens` to `admins` ([MCP for AI agents](mcp.md#settings)).
 
 See also [MCP tokens](mcp.md) and [encryption per role](encryption.md).
