@@ -360,9 +360,6 @@ def sse_key_from_env(role: Dict[str, Any]) -> bool:
     return bool(os.environ.get(sse_key_env_for(role.get("name")), ""))
 
 
-# Fields a web admin may still change on an operator-managed SSE-C role; everything else
-# decides where the key goes (endpoint, TLS, identity, credentials, encryption).
-_SSE_MANAGED_EDITABLE_FIELDS = frozenset({"description", "allowed_buckets", "allow_delete"})
 # Flags compared as the S3 client reads them (storage.parse_client_bool), with its defaults:
 # `verify_ssl: ""` is false to the client, so it differs from a missing (true) flag.
 _CONNECTION_FLAG_DEFAULTS = {"use_ssl": True, "verify_ssl": True, "path_style": False, "use_path_style": False}
@@ -371,7 +368,7 @@ _CONNECTION_FLAG_DEFAULTS = {"use_ssl": True, "verify_ssl": True, "path_style": 
 def _connection_fields(role: Dict[str, Any]) -> Dict[str, Any]:
     fields: Dict[str, Any] = {}
     for key, value in role.items():
-        if key in _SSE_MANAGED_EDITABLE_FIELDS:
+        if key in configuration.SSE_ROLE_EDITABLE_FIELDS:
             continue
         if key in _CONNECTION_FLAG_DEFAULTS:
             fields[key] = storage.parse_client_bool(value, _CONNECTION_FLAG_DEFAULTS[key])

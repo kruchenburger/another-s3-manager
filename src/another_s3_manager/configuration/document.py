@@ -1,10 +1,20 @@
-"""Pure rules over configuration documents: what a save may omit, change and publish.
+"""Pure rules over configuration documents: their formats, and what a save may omit, change and publish.
+
+Schema 2 has two forms. The interchange form (export, apply, files) is one flat object; a
+document without `schema_version` is its legacy 1.x version. The stored form keeps the same
+settings under `config` beside `protection` (`configuration.protection` owns those values).
 
 Nothing here reads a file, the database or the process environment. Access rules, setting
 resolvers and environment-dependent checks arrive through `UpdateEnvironment`.
 """
 
+import dataclasses
+import json
 import logging
+import math
+import re
+from collections import Counter
+from collections.abc import Collection
 from copy import deepcopy
 from typing import Any, Dict, Optional, Protocol
 
@@ -66,6 +76,24 @@ class ConfigUpdateError(Exception):
         self.detail = detail
 
 
+class DocumentError(Exception):
+    """A refused document or change: a stable `code` and a reason that names fields, never values.
+
+    Not a ValueError, for the same reason as ConfigInvalid.
+    """
+
+    def __init__(self, code: str, reason: str):
+        super().__init__(reason)
+        self.code = code
+        self.reason = reason
+
+
+SCHEMA_VERSION = 2
+MAX_INTERCHANGE_BYTES = 1024 * 1024
+MAX_STORED_BYTES = 4 * 1024 * 1024
+MAX_NESTING = 32
+
+
 # Role fields whose values are secrets: hidden from GET /api/config (and logs), accepted
 # back as missing, empty or redacted, and preserved on blank. The one list for all three.
 ROLE_SECRET_FIELDS = ("secret_access_key", "sse_kms_key_id")
@@ -73,6 +101,12 @@ ROLE_SECRET_FIELDS = ("secret_access_key", "sse_kms_key_id")
 
 # The secret placeholder a client may send back for a secret it was never shown.
 _REDACTED_SECRET = "***REDACTED***"
+
+
+# Fields of an SSE-C role that don't decide where its key goes: a web admin may change them on
+# an operator-managed role, and an approval doesn't cover them. Everything else is the
+# connection (endpoint, TLS, identity, credentials, encryption).
+SSE_ROLE_EDITABLE_FIELDS = frozenset({"description", "allowed_buckets", "allow_delete"})
 
 
 # The untouched first-boot placeholder role: it yields to an environment role of the same name.
@@ -240,13 +274,14 @@ def preserve_role_secrets(new_roles: list[dict], old_roles: list[dict]) -> None:
     The one home of the preserve-on-blank rule for ROLE_SECRET_FIELDS (`POST /api/config`).
     A sent secret is trimmed. `secret_access_key` is required for credentials and
     s3_compatible roles; `sse_kms_key_id` is optional (blank on a new role, or without a
-    stored one, means the bucket's default KMS key) and is kept only with SSE-KMS. Raises
-    ValueError with the operator-facing reason; the web route answers 400 with it.
+    stored one, means the bucket's default KMS key) and is kept only with SSE-KMS. A stored
+    secret may be an encrypted envelope: it is carried over unopened. Raises ValueError with
+    the operator-facing reason; the web route answers 400 with it.
     """
     existing = {role.get("name"): role for role in old_roles}
     for role in new_roles:
-        role.pop("sse_kms_key_id_clear", None)
-        _preserve_kms_key_id(role, existing.get(role.get("name")))
+        clear_kms = role.pop("sse_kms_key_id_clear", False)
+        _preserve_kms_key_id(role, existing.get(role.get("name")), clear=clear_kms)
         role_type = role.get("type")
         if role_type not in _SECRET_KEY_ROLE_TYPES:
             continue
@@ -260,23 +295,22 @@ def preserve_role_secrets(new_roles: list[dict], old_roles: list[dict]) -> None:
         stored = existing[name].get("secret_access_key", "")
         if not stored or stored == _REDACTED_SECRET:
             raise ValueError(f"secret_access_key is required for role '{name}'. Please provide it.")
-        role["secret_access_key"] = stored
+        role["secret_access_key"] = deepcopy(stored)
 
 
-def _preserve_kms_key_id(role: dict, old: Optional[dict]) -> None:
-    if "sse_kms_key_id" not in role:
-        return
-    value = role["sse_kms_key_id"]
+def _preserve_kms_key_id(role: dict, old: Optional[dict], *, clear: bool) -> None:
+    value = role.get("sse_kms_key_id")
     if isinstance(value, str) and value.strip() not in ("", _REDACTED_SECRET):
         role["sse_kms_key_id"] = value.strip()
         return
     if value is not None and not isinstance(value, str):
         return  # left as sent: the encryption rule refuses it with its reason
     stored = (old or {}).get("sse_kms_key_id")
-    if role.get("sse_type") == "SSE-KMS" and isinstance(stored, str) and stored not in ("", _REDACTED_SECRET):
-        role["sse_kms_key_id"] = stored
+    usable = isinstance(stored, (str, dict)) and stored not in ("", _REDACTED_SECRET)
+    if role.get("sse_type") == "SSE-KMS" and usable and not clear:
+        role["sse_kms_key_id"] = deepcopy(stored)
     else:
-        del role["sse_kms_key_id"]
+        role.pop("sse_kms_key_id", None)
 
 
 def preserve_auth_fields(new, old):
@@ -310,15 +344,15 @@ def preserve_auth_fields(new, old):
 _ABSENT = object()
 
 
+def _email_linking(config):
+    auth = config.get("auth")
+    oidc = auth.get("oidc") if isinstance(auth, dict) else None
+    return oidc.get("email_linking", _ABSENT) if isinstance(oidc, dict) else _ABSENT
+
+
 def _require_file_managed_email_linking(result, old):
     """auth.oidc.email_linking is set in config.json only: an omission keeps it, a change is refused."""
-
-    def stored(config):
-        auth = config.get("auth")
-        oidc = auth.get("oidc") if isinstance(auth, dict) else None
-        return oidc.get("email_linking", _ABSENT) if isinstance(oidc, dict) else _ABSENT
-
-    if stored(result) is not stored(old) and stored(result) != stored(old):
+    if _email_linking(result) != _email_linking(old):
         raise ValueError("Set auth.oidc.email_linking in config.json")
 
 
@@ -488,3 +522,395 @@ def prepare_update(new: dict, old: dict, env: UpdateEnvironment) -> ConfigUpdate
     except ValueError as error:
         raise ConfigUpdateError(422, str(error)) from None
     return candidate
+
+
+# --- Strict JSON ---------------------------------------------------------------------------
+
+
+class _Refused(ValueError):
+    """Refused inside a JSON hook; the text is safe to show."""
+
+
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise _Refused("an object repeats a key")
+    return result
+
+
+def _finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise _Refused("a number is out of range")
+    return value
+
+
+def _refuse_constant(_name: str) -> None:
+    raise _Refused("NaN and Infinity are not allowed")
+
+
+def _decode_json(raw: bytes) -> tuple[Any, str | None]:
+    """(value, None) or (None, problem). Never raises: decoder errors carry the whole document."""
+    try:
+        value = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_unique_object,
+            parse_float=_finite_float,
+            parse_constant=_refuse_constant,
+        )
+    except _Refused as error:
+        return None, str(error)
+    except json.JSONDecodeError as error:
+        return None, f"not valid JSON at line {error.lineno}, column {error.colno}"
+    except RecursionError:
+        return None, f"nested deeper than {MAX_NESTING} levels"
+    except ValueError:
+        return None, "not valid UTF-8 JSON"
+    return value, None
+
+
+def _too_deep(value: Any) -> bool:
+    level = [value]
+    for _ in range(MAX_NESTING + 1):
+        level = [item for item in level if isinstance(item, (dict, list))]
+        if not level:
+            return False
+        level = [child for item in level for child in (item.values() if isinstance(item, dict) else item)]
+    return True
+
+
+def parse_json(raw: bytes | str, *, max_bytes: int, require_object: bool = True) -> Any:
+    """The one reader of configuration JSON (documents, control records, single setting values).
+
+    Refuses duplicate keys, non-finite numbers, trailing content, nesting over 32 levels and
+    more than `max_bytes` of UTF-8. Raises DocumentError without any part of the input, also
+    not through the exception's context.
+    """
+    data = raw.encode("utf-8", "surrogatepass") if isinstance(raw, str) else raw
+    if len(data) > max_bytes:
+        raise DocumentError("CONFIG_TOO_LARGE", f"larger than {max_bytes} bytes")
+    value, problem = _decode_json(data)
+    if problem is None and _too_deep(value):
+        problem = f"nested deeper than {MAX_NESTING} levels"
+    if problem is None and require_object and not isinstance(value, dict):
+        problem = "must be a JSON object"
+    if problem is not None:
+        raise DocumentError("CONFIG_INVALID_JSON", problem)
+    return value
+
+
+def same_json(left: Any, right: Any) -> bool:
+    """Equal as JSON values: unlike `==`, `1`, `1.0` and `true` differ. Key order is ignored."""
+    return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+
+
+# --- What never comes in, and never goes out -------------------------------------------------
+
+# Computed by ASM for GET /api/config, or owned by the deployment: never stored intent.
+_RUNTIME_SETTINGS = frozenset(
+    {"auth_runtime", "configuration", "current_role", "data_dir", "generation", "is_read_only"}
+)
+_RUNTIME_ROLE_FIELDS = frozenset(
+    {"available", "managed_by_env", "sse_approved", "sse_key_from_env", "sse_kms_key_id_set", "unavailable_code"}
+)
+# Parts of the stored form and its control record.
+_INTERNAL_SETTINGS = frozenset({"config", "control", "protection"})
+
+
+def _envelope_path(value: Any, path: str) -> str | None:
+    """Where a stored envelope (any object with an `encrypted` key) sits inside `value`."""
+    if isinstance(value, dict):
+        if "encrypted" in value:
+            return path
+        children = [(f"{path}.{key}", child) for key, child in value.items()]
+    elif isinstance(value, list):
+        children = [(f"{path}[{index}]", child) for index, child in enumerate(value)]
+    else:
+        return None
+    return next((found for where, child in children if (found := _envelope_path(child, where))), None)
+
+
+def refuse_internal_fields(config: dict) -> None:
+    """Refuse runtime markers, envelopes, control and protection data in external settings."""
+    for key in sorted((_RUNTIME_SETTINGS | _INTERNAL_SETTINGS) & config.keys()):
+        raise DocumentError("CONFIG_RUNTIME_FIELD", f"{key} cannot be set")
+    roles = config.get("roles")
+    for index, role in enumerate(roles if isinstance(roles, list) else []):
+        for key in sorted(_RUNTIME_ROLE_FIELDS & role.keys() if isinstance(role, dict) else ()):
+            raise DocumentError("CONFIG_RUNTIME_FIELD", f"roles[{index}].{key} cannot be set")
+    for key, value in config.items():
+        if path := _envelope_path(value, key):
+            raise DocumentError("CONFIG_RUNTIME_FIELD", f"{path} holds an encrypted value")
+
+
+# --- Interchange form ------------------------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class Interchange:
+    """Settings read from outside, as schema 2 whatever the source version was."""
+
+    config: dict = dataclasses.field(repr=False)
+    legacy: bool = False
+    redacted: bool = False
+
+
+def _require_schema_version(value: Any) -> None:
+    if type(value) is not int or value != SCHEMA_VERSION:
+        raise DocumentError("CONFIG_VERSION_UNSUPPORTED", f"schema_version must be {SCHEMA_VERSION}")
+
+
+def _require_role_objects(config: dict) -> None:
+    roles = config.get("roles")
+    if not isinstance(roles, list):
+        raise DocumentError("CONFIG_INVALID", "roles must be a list")
+    for index, role in enumerate(roles):
+        if not isinstance(role, dict):
+            raise DocumentError("CONFIG_INVALID", f"roles[{index}] must be an object")
+        for key in ROLE_SECRET_FIELDS:
+            value = role.get(key)
+            if not (value is None or isinstance(value, str) or (isinstance(value, dict) and "encrypted" in value)):
+                raise DocumentError("CONFIG_INVALID", f"roles[{index}].{key} must be a string")
+
+
+def convert_legacy(legacy: dict) -> dict:
+    """A 1.x configuration as schema-2 settings (a private copy).
+
+    In 1.x an empty `allowed_buckets` meant "all buckets"; schema 2 reads it as "no buckets",
+    so `[]` becomes `null`. Computed fields an old client may have saved are dropped, and so is
+    `data_dir`: only the deployment decides it, and location resolution reads it from the source.
+    """
+    config = {key: deepcopy(value) for key, value in legacy.items() if key not in _RUNTIME_SETTINGS}
+    config.setdefault("roles", [])
+    _require_role_objects(config)
+    for role in config["roles"]:
+        for key in _RUNTIME_ROLE_FIELDS & role.keys():
+            del role[key]
+        if role.get("allowed_buckets") == []:
+            role["allowed_buckets"] = None
+    return config
+
+
+def parse_interchange(raw: bytes | str) -> Interchange:
+    """Read an exported, applied or imported document; a missing version means the 1.x form."""
+    document = parse_json(raw, max_bytes=MAX_INTERCHANGE_BYTES)
+    if "schema_version" not in document:
+        config = convert_legacy(document)
+        refuse_internal_fields(config)
+        return Interchange(config, legacy=True)
+    _require_schema_version(document.pop("schema_version"))
+    redacted = document.pop("redacted", False)
+    if type(redacted) is not bool:
+        raise DocumentError("CONFIG_INVALID", "redacted must be true or false")
+    _require_role_objects(document)
+    refuse_internal_fields(document)
+    return Interchange(document, redacted=redacted)
+
+
+def dump_interchange(config: dict, *, redacted: bool) -> str:
+    """The export text of schema-2 settings. Redacted: without secret fields.
+
+    A full export takes roles with opened secrets; an envelope left anywhere refuses the export.
+    """
+    document: dict[str, Any] = {"schema_version": SCHEMA_VERSION}
+    if redacted:
+        document["redacted"] = True
+        roles = [role for role in config["roles"] if isinstance(role, dict)]
+        config = {
+            **config,
+            "roles": [{key: role[key] for key in role if key not in ROLE_SECRET_FIELDS} for role in roles],
+        }
+    refuse_internal_fields(config)
+    text = json.dumps({**document, **config}, indent=2, ensure_ascii=False, allow_nan=False)
+    # A lone surrogate (JSON accepts its escape) has no UTF-8 form: write it as an escape again.
+    return re.sub(r"[\ud800-\udfff]", lambda match: f"\\u{ord(match[0]):04x}", text)
+
+
+# --- Stored form -----------------------------------------------------------------------------
+
+PROTECTION_FORMAT = 1
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class Protection:
+    """What `configuration.protection` keeps beside the settings. Opaque here."""
+
+    key_check: str | None = dataclasses.field(default=None, repr=False)
+    endpoint_exception_tag: str | None = dataclasses.field(default=None, repr=False)
+    # Role name -> approval tag. A tag of the wrong type only leaves that role unapproved.
+    sse_roles: dict[str, Any] = dataclasses.field(default_factory=dict, repr=False)
+
+
+@dataclasses.dataclass(frozen=True, eq=False)
+class StoredDocument:
+    """The stored configuration. Treated as immutable: every change builds a new one."""
+
+    config: dict = dataclasses.field(repr=False)
+    protection: Protection = dataclasses.field(default_factory=Protection)
+
+
+def _require_keys(value: Any, keys: set[str], where: str) -> None:
+    if not isinstance(value, dict) or value.keys() != keys:
+        raise DocumentError("CONFIG_INVALID", f"{where} must be an object with exactly {', '.join(sorted(keys))}")
+
+
+def parse_stored(raw: bytes | str) -> StoredDocument:
+    """Read the stored form. Only a broken structure is refused here; one bad role is not."""
+    document = parse_json(raw, max_bytes=MAX_STORED_BYTES)
+    _require_schema_version(document.get("schema_version"))
+    _require_keys(document, {"schema_version", "config", "protection"}, "the stored document")
+    config, protection = document["config"], document["protection"]
+    if not isinstance(config, dict) or not isinstance(config.get("roles"), list):
+        raise DocumentError("CONFIG_INVALID", "config must be an object with a list of roles")
+    _require_keys(protection, {"format", "key_check", "endpoint_exception_tag", "sse_roles"}, "protection")
+    if type(protection["format"]) is not int or protection["format"] != PROTECTION_FORMAT:
+        raise DocumentError("CONFIG_VERSION_UNSUPPORTED", f"protection.format must be {PROTECTION_FORMAT}")
+    for key in ("key_check", "endpoint_exception_tag"):
+        if protection[key] is not None and not isinstance(protection[key], str):
+            raise DocumentError("CONFIG_INVALID", f"protection.{key} must be a string or null")
+    if not isinstance(protection["sse_roles"], dict):
+        raise DocumentError("CONFIG_INVALID", "protection.sse_roles must be an object")
+    return StoredDocument(
+        config,
+        Protection(protection["key_check"], protection["endpoint_exception_tag"], protection["sse_roles"]),
+    )
+
+
+def dump_stored(document: StoredDocument) -> str:
+    """The text to store. Envelopes and tags this version can't read come out as they went in."""
+    protection = document.protection
+    text = json.dumps(
+        {
+            "schema_version": SCHEMA_VERSION,
+            "config": document.config,
+            "protection": {
+                "format": PROTECTION_FORMAT,
+                "key_check": protection.key_check,
+                "endpoint_exception_tag": protection.endpoint_exception_tag,
+                "sse_roles": protection.sse_roles,
+            },
+        },
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    )
+    parse_stored(text)  # never store what the next start would refuse (size, nesting, structure)
+    return text
+
+
+# --- Who may change what ---------------------------------------------------------------------
+
+
+def changed_operator_settings(new: dict, old: dict) -> tuple[str, ...]:
+    """Paths of the operator-only settings that differ; an absent key differs from any value."""
+    changed = []
+    before, after = _email_linking(old), _email_linking(new)
+    if before is not after and (before is _ABSENT or after is _ABSENT or not same_json(before, after)):
+        changed.append("auth.oidc.email_linking")
+    before, after = old.get("mcp_oauth", {}), new.get("mcp_oauth", {})
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return (*changed, *(() if same_json(before, after) else ("mcp_oauth",)))
+    for key in sorted(before.keys() | after.keys()):
+        if key not in before or key not in after or not same_json(before[key], after[key]):
+            changed.append(f"mcp_oauth.{key}")
+    return tuple(changed)
+
+
+def connection_fields(role: dict) -> dict:
+    """Everything of a role but SSE_ROLE_EDITABLE_FIELDS, exactly as stored (not normalized)."""
+    return {key: value for key, value in role.items() if key not in SSE_ROLE_EDITABLE_FIELDS}
+
+
+def _same_or_both_empty(left: Any, right: Any) -> bool:
+    def empty(value: Any) -> bool:
+        return value is None or value == "" or value == []
+
+    return (empty(left) and empty(right)) or same_json(left, right)
+
+
+def _approved_role_edit(sent: dict, stored: dict) -> dict:
+    """The stored role with only the editable fields taken from a web save.
+
+    Copying the rest from the stored role keeps `null` versus absent, and so the approval.
+    """
+    for key in sorted((sent.keys() | stored.keys()) - SSE_ROLE_EDITABLE_FIELDS - {"sse_kms_key_id_clear"}):
+        value = sent.get(key)
+        kept_secret = key in ROLE_SECRET_FIELDS and (
+            value is None or (isinstance(value, str) and value.strip() in ("", _REDACTED_SECRET))
+        )
+        if kept_secret or (key in _ROLE_SSE_FIELDS and key not in sent):
+            continue
+        if not _same_or_both_empty(value, stored.get(key)):
+            raise DocumentError("CONFIG_OPERATOR_ONLY", f"role '{stored['name']}': {key} is part of an approved role")
+    result = deepcopy(stored)
+    for key in SSE_ROLE_EDITABLE_FIELDS:
+        if key in sent:
+            result[key] = deepcopy(sent[key])
+        elif key != "allow_delete":  # an omitted delete permission is kept, as in every web save
+            result.pop(key, None)
+    return result
+
+
+def enforce_web_authority(candidate: dict, stored: dict, approved_roles: Collection[str]) -> None:
+    """Refuse a web save that changes what only the operator may change (DocumentError).
+
+    `candidate` is a private copy after `preserve_auth_fields`, so omitted settings are already
+    filled in. An approved SSE-C role is replaced by its stored definition plus the fields a web
+    admin may edit; deleting it, or creating a role under a new name, stays allowed.
+    """
+    for path in changed_operator_settings(candidate, stored):
+        raise DocumentError("CONFIG_OPERATOR_ONLY", f"{path} is set by the operator")
+    existing = {role.get("name"): role for role in stored["roles"] if isinstance(role, dict)}
+    candidate["roles"] = [
+        _approved_role_edit(role, existing[role["name"]]) if role.get("name") in approved_roles else role
+        for role in candidate["roles"]
+    ]
+
+
+# --- One bad stored role never takes the document down ---------------------------------------
+
+
+def stored_role_problems(roles: list) -> list[str | None]:
+    """Per stored role, why it can't be used (safe text), from its structure alone.
+
+    Duplicate names and SSE-C roles that share a key variable disable every participant: no
+    arbitrary winner is picked.
+    """
+    named = [role for role in roles if isinstance(role, dict) and isinstance(role.get("name"), str)]
+    names = Counter(role["name"] for role in named)
+    variables = Counter(
+        role["sse_customer_key_env"]
+        for role in named
+        if role.get("sse_type") == "SSE-C" and isinstance(role.get("sse_customer_key_env"), str)
+    )
+
+    def problem(role: Any) -> str | None:
+        if not isinstance(role, dict):
+            return "the role is not an object"
+        if not isinstance(role.get("name"), str) or not role["name"]:
+            return "the role has no name"
+        if not isinstance(role.get("type"), str):
+            return "type is missing"
+        if names[role["name"]] > 1:
+            return "another role has the same name"
+        for key in sorted((_RUNTIME_ROLE_FIELDS | {"sse_kms_key_id_clear"}) & role.keys()):
+            return f"{key} is not a stored field"
+        for key, value in role.items():
+            if key not in ROLE_SECRET_FIELDS and (path := _envelope_path(value, key)):
+                return f"{path} holds an encrypted value"
+        variable = role.get("sse_customer_key_env")
+        if role.get("sse_type") == "SSE-C" and isinstance(variable, str) and variables[variable] > 1:
+            return "another SSE-C role uses the same key variable"
+        return None
+
+    return [problem(role) for role in roles]
+
+
+def role_settings_problem(role: dict) -> str | None:
+    """Why a role with opened secrets can't be used: its encryption or bucket settings."""
+    try:
+        storage.check_encryption_fields(role)
+        accounts.validate_allowed_buckets(role.get("allowed_buckets"))
+    except ValueError as error:
+        return str(error)
+    return None
