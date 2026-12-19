@@ -1289,6 +1289,22 @@ def stored_role_problems(roles: list) -> list[str | None]:
     return [problem(role) for role in roles]
 
 
+UNUSABLE_ENDPOINT = (
+    "the role can't be approved until its endpoint_url is corrected: it must be an http:// or https:// URL with a "
+    "plain host name or IP address, without credentials, query or fragment"
+)
+
+
+def role_endpoint(role: dict) -> Any:
+    """Where a role's requests go: its exact endpoint URL, or `aws`. For comparison only, never for output."""
+    return role.get("endpoint_url") or "aws"
+
+
+def shown_endpoint(role: dict) -> str:
+    """`role_endpoint` for output. It differs only when the URL can't be used, and may hold a credential."""
+    return accounts.displayed_endpoint(role["endpoint_url"]) if role.get("endpoint_url") else "aws"
+
+
 def role_settings_problem(role: dict) -> str | None:
     """Why a role with opened secrets can't be used: its connection, encryption or bucket settings."""
     if problem := accounts.role_definition_problem(role):

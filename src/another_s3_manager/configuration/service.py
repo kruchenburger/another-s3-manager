@@ -904,6 +904,8 @@ class ModeSwitch:
 
     mode: str
     review: Review
+    # The managed file as reviewed: the new authority, or what decides which names lose their grants.
+    managed: document.Interchange = field(repr=False)
     # For database mode: the document to store, and the role names that lose their grants.
     prepare: Callable[[protection.KeyRing | None], tuple[Change, set[str]]] | None = field(default=None, repr=False)
 
@@ -1019,7 +1021,10 @@ class Console:
             opened = self._add_roles(state.document, result)
         elif mode == "managed":
             try:
-                self._managed_settings(self._configured_file())
+                config, _ = self._managed_settings(self._configured_file())
+                result["sse_roles"] = [
+                    _sse_role(role, approved=None) for role in config["roles"] if role.get("sse_type") == "SSE-C"
+                ]
             except (document.ConfigInvalid, document.DocumentError) as error:
                 result["warnings"].append(f"The managed file can't be used: {error}")
         result["endpoint_policy"] = self._endpoint_policy(state.control, opened)
@@ -1051,13 +1056,7 @@ class Console:
                     {"role": checked.name, "code": checked.unavailable, "reason": checked.reason}
                 )
             if checked.name is not None and role.get("sse_type") == "SSE-C":
-                result["sse_roles"].append(
-                    {
-                        "role": checked.name,
-                        "endpoint": protection.approval_endpoint(role),
-                        "approved": checked.approved,
-                    }
-                )
+                result["sse_roles"].append(_sse_role(role, approved=checked.approved))
         return opened
 
     def _key_warnings(self, stored: document.StoredDocument, state: str) -> tuple[str, ...]:
@@ -1246,7 +1245,10 @@ class Console:
             connection=(
                 ("role", name),
                 ("type", str(role["type"])),
-                ("endpoint", role.get("endpoint_url") or "aws (no explicit endpoint)"),
+                (
+                    "endpoint",
+                    document.shown_endpoint(role) if role.get("endpoint_url") else "aws (no explicit endpoint)",
+                ),
                 *((key, str(role[key])) for key in shown if role.get(key) is not None),
                 ("variable", str(role["sse_customer_key_env"])),
             ),
@@ -1305,12 +1307,13 @@ class Console:
         *,
         hidden_kms: tuple[str, ...] = (),
         shown: document.StoredDocument | None = None,
+        adopting: bool = False,
         count_access: bool = True,
     ) -> Proposal:
         """Run the change without writing anything, not even a key, and describe the result.
 
-        `shown` replaces the stored document in the description only. Without `count_access` the
-        database isn't asked who loses a role.
+        `shown` replaces the stored document in the description only. `adopting`: added names keep
+        the grants they have. Without `count_access` the database isn't asked who loses a role.
         """
         assert state.document is not None  # noqa: S101
         ring = self._authority._key_ring()
@@ -1331,7 +1334,7 @@ class Console:
         before = replace(state, document=shown or state.document)
         review = self._review(before, result, opened, added, removed)
         if count_access:
-            review = replace(review, access=_role_assignments(added | removed))
+            review = replace(review, access=_role_assignments(removed if adopting else added | removed))
         names = {role["name"]: role for role in _named_roles(result)}
         missing = [name for name in hidden_kms if name in names and names[name].get("sse_kms_key_id") in (None, "")]
         notes = tuple(
@@ -1379,7 +1382,7 @@ class Console:
             operator_settings=document.changed_operator_settings(new.config, old_config),
             secrets=tuple(secrets),
             unapproved=tuple(
-                (role.name, protection.approval_endpoint(new_roles[role.name]))
+                (role.name, document.shown_endpoint(new_roles[role.name]))
                 for role in opened.roles
                 if role.unavailable == waiting and role.name is not None
             ),
@@ -1421,7 +1424,18 @@ class Console:
         action: Callable[[document.StoredDocument, protection.KeyRing | None], protection.KeyMaintenance],
     ) -> Publication:
         def prepare(stored: document.StoredDocument, _ring: protection.KeyRing | None) -> Change:
-            result = action(stored, self._ring()).document
+            done = action(stored, self._ring())
+            result = done.document
+            if (done.unreadable, done.approvals, done.endpoint_exception) != (
+                work.unreadable,
+                work.approvals,
+                work.endpoint_exception,
+            ):
+                raise document.OperatorRefusal(
+                    "CONFIG_CONFLICT",
+                    "The configuration key changed since you confirmed, so other credentials or approvals would be "
+                    "affected. Nothing was changed. Run the command again.",
+                )
             # Without any protected value there is nothing to renew, so no new generation either.
             return Change(result, always=result is not stored)
 
@@ -1473,38 +1487,56 @@ class Console:
                 removed=tuple(sorted(old - new)),
                 endpoint_policy=policy["effective"],
             ),
+            parsed,
         )
 
     def _plan_database(self, state: _State, path: Path) -> ModeSwitch:
-        """Names the managed file had and the new one keeps hold their grants; every other name loses them.
+        """Only names the managed file has and the new one drops lose their grants.
 
-        So a name that returns after it was gone never inherits old grants, as in every publication.
+        Unlike a publication, this adopts every name of the new file with the grants it still has:
+        a managed file never pruned them.
         """
         parsed = self.read(path)
         document.refuse_references(parsed.config)
         _refuse_redacted(parsed)
-        current = document.StoredDocument(self._with_defaults(self._configured_file().config))
+        managed = self._configured_file()
+        current = document.StoredDocument(self._with_defaults(managed.config))
         # Names only: nothing of the managed file is taken over, so every secret must be in the new one.
         known = sorted({role["name"] for role in _named_roles(current)})
         names = document.StoredDocument({"roles": [{"name": name} for name in known]})
         before = _State(replace(state.control, mode="database"), state.generation, names)
         prepare = self._replacement(parsed, carry_unavailable=False)
-        proposal = self._propose(before, prepare, state.generation, shown=current)
+        proposal = self._propose(before, prepare, state.generation, shown=current, adopting=True)
 
         def build(ring: protection.KeyRing | None) -> tuple[Change, set[str]]:
             change = proposal.prepare(names, ring)
-            added, removed = self._authority._role_name_changes(change.document, names)
-            return _without_role_references(change, removed), added | removed
+            _, removed = self._authority._role_name_changes(change.document, names)
+            return _without_role_references(change, removed), removed
 
-        return ModeSwitch("database", proposal.review, build)
+        return ModeSwitch("database", proposal.review, managed, build)
+
+    def _require_managed_file(self, reviewed: document.Interchange) -> None:
+        """The same content needs no second validation: it passed the first one."""
+        current = self._configured_file()
+        if (current.legacy, current.redacted) != (reviewed.legacy, reviewed.redacted) or not document.same_json(
+            current.config, reviewed.config
+        ):
+            raise document.OperatorRefusal(
+                "CONFIG_CONFLICT",
+                "The managed configuration file changed since you confirmed. Nothing was changed. Run the command again.",
+            )
 
     def switch_mode(self, switch: ModeSwitch) -> int:
-        """Change the authority in one transaction; returns the new generation."""
+        """Change the authority in one transaction; returns the new generation.
+
+        Refused when the stored generation or the managed file is not the reviewed one any more.
+        """
         pruned: dict[str, int] = {}
         with self._authority._writing() as writer:
             session = writer.session
             state = _read_state(session)
             _require_generation(state, switch.review.generation)
+            self._require_managed_file(switch.managed)
             generation = _next_generation(state.generation)
             stamp = {"generation": generation, "updated_at": datetime.now(UTC), "updated_by": _CONSOLE}
             if switch.prepare is None:
@@ -1555,6 +1587,16 @@ def check_copyable(query: Callable[[str], Iterable], key_source: protection.KeyS
             "Nothing was changed.",
         )
     return tuple(f"role '{role.name}' can't be used: {role.reason}" for role in opened.roles if role.unavailable)
+
+
+def _sse_role(role: dict, *, approved: bool | None) -> dict[str, Any]:
+    """`approved` is None for a managed role: its file is the operator's word, the database holds no approval."""
+    return {
+        "role": role["name"],
+        "endpoint": document.shown_endpoint(role),
+        "trust": "managed-file" if approved is None else "approval",
+        "approved": approved,
+    }
 
 
 def _role_assignments(names: set[str]) -> dict[str, tuple[int, int]]:

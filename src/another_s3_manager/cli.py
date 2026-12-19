@@ -6,6 +6,7 @@ Parses, asks and prints. Every rule lives behind it, in `schema`, `database_copy
 
 import argparse
 import json
+import shlex
 import sys
 from pathlib import Path
 
@@ -204,7 +205,8 @@ def _print_review(review: configuration.Review) -> None:
     for role, name, action in review.secrets:
         print(f"Secret:           {role}.{name} {action}")
     for role, endpoint in review.unapproved:
-        print(f"Not approved:     {role}. To use it: asm config approve-sse '{role}' --endpoint '{endpoint}'")
+        command = f"asm config approve-sse {shlex.quote(role)} --endpoint {shlex.quote(endpoint)}"
+        print(f"Not approved:     {role}. To use it: {command}")
     print(f"Storage endpoint policy: {review.endpoint_policy}")
     _warn(review.warnings)
 
@@ -230,7 +232,8 @@ def _config_status(args, parser) -> int:
         print(f"allowed origins:  {', '.join(policy['allowed_origins'])}")
     print(f"upgrade access to private endpoints: {policy['retained_compatibility']}")
     for role in status["sse_roles"]:
-        print(f"SSE-C role:       {role['role']} ({'approved' if role['approved'] else 'not approved'})")
+        trusted = {None: "trusted by the managed file", True: "approved", False: "not approved"}[role["approved"]]
+        print(f"SSE-C role:       {role['role']} ({trusted})")
         print(f"                  endpoint {role['endpoint']}")
     for role in status["unavailable_roles"]:
         print(f"unavailable role: {role['role'] or 'without a name'}: {role['reason']} ({role['code']})")
@@ -255,12 +258,17 @@ def _export(args, parser) -> int:
     configuration.refuse_existing_output(args.output)
     export = _console().export(include_secrets=args.include_secrets, resolve_references=args.resolve_references)
     if args.include_secrets:
-        print(f"Credentials: {_fields(export.secrets)}")
-        if export.resolved:
-            _warn(["This export includes credentials resolved from the environment."])
+        _print_exported(export)
         if not _confirmed(args, "Write the listed credentials in plaintext to the selected file? [y/N]"):
             return 1
     return _write_export(args.output, export)
+
+
+def _print_exported(export: configuration.Export) -> None:
+    print(f"Credentials: {_fields(export.secrets)}")
+    if export.resolved:
+        print(f"Resolved from the environment: {_fields(export.resolved)}")
+        _warn(["This export includes credentials resolved from the environment."])
 
 
 def _write_export(path: Path, export: configuration.Export) -> int:
@@ -379,9 +387,7 @@ def _prepare_rollback(args, parser) -> int:
     _require_tty(args, parser)
     configuration.refuse_existing_output(args.output)
     export = _console().rollback_export()
-    print(f"Credentials: {_fields(export.secrets)}")
-    if export.resolved:
-        _warn(["This export includes credentials resolved from the environment."])
+    _print_exported(export)
     if not _confirmed(args, "Write a plaintext configuration for ASM 1.8? [y/N]"):
         return 1
     return _write_export(args.output, export)

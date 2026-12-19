@@ -4,6 +4,7 @@ import builtins
 import io
 import json
 import os
+import shlex
 import sys
 from copy import deepcopy
 from types import SimpleNamespace
@@ -11,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import select
 
-from another_s3_manager import cli, config, control_record, database, schema
+from another_s3_manager import cli, config, control_record, database, schema, storage
 from another_s3_manager.access import users
 from another_s3_manager.configuration import document, protection
 from another_s3_manager.database import session_scope
@@ -254,7 +255,7 @@ def test_status_shows_the_mode_key_roles_and_endpoint_policy(run, monkeypatch):
         "generation": 3,
         "key": {"state": "available", "source": "ASM_CONFIG_KEY"},
         "unavailable_roles": [],
-        "sse_roles": [{"role": "Vault", "endpoint": "https://s3.example.com", "approved": True}],
+        "sse_roles": [{"role": "Vault", "endpoint": "https://s3.example.com", "trust": "approval", "approved": True}],
         "warnings": [ignored],
         "endpoint_policy": {
             "effective": "compatible",
@@ -297,6 +298,20 @@ def test_status_in_managed_mode_names_a_broken_file(run):
     assert status["warnings"] == [
         "The managed file can't be used: Managed mode requires a readable configuration file."
     ]
+
+
+def test_status_in_managed_mode_names_its_sse_roles(run):
+    """Before the customer key is installed: the operator checks where it would go."""
+    write_rows(None, generation=4, control=MANAGED)
+    config.CONFIG_FILE.write_text(json.dumps(settings({**VAULT, "secret_access_key": SECRET}, DEFAULT)))
+    status = json.loads(run("config", "status", "--json").out)
+    assert status["sse_roles"] == [
+        {"role": "Vault", "endpoint": "https://s3.example.com", "trust": "managed-file", "approved": None}
+    ]
+    assert status["warnings"] == [] and status["unavailable_roles"] == []
+    lines = run("config", "status").lines
+    assert "SSE-C role:       Vault (trusted by the managed file)" in lines
+    assert "                  endpoint https://s3.example.com" in lines
 
 
 # --- validate ---
@@ -557,9 +572,66 @@ def test_a_changed_connection_needs_a_new_approval(run, write, monkeypatch):
     moved = {key: value for key, value in VAULT.items() if key != "secret_access_key"}
     moved["endpoint_url"] = "https://s3.example.org"
     result = run("config", "apply", "--from", write(settings(moved)), "--force", "--yes")
-    command = "asm config approve-sse 'Vault' --endpoint 'https://s3.example.org'"
+    command = "asm config approve-sse Vault --endpoint https://s3.example.org"
     assert f"Not approved:     Vault. To use it: {command}" in result.lines
     assert stored_document()["protection"]["sse_roles"] == {}
+
+
+def test_the_suggested_approval_is_safe_to_paste(run, write):
+    store(DEFAULT)
+    name, endpoint = "Team's $(id); vault", "https://s3.example.org/a;b$(id)"
+    role = {
+        **VAULT,
+        "name": name,
+        "endpoint_url": endpoint,
+        "secret_access_key": SECRET,
+        "sse_customer_key_env": storage.sse_key_env_for(name),
+    }
+    result = run("config", "apply", "--from", write(settings(role)), "--force", "--yes")
+    (line,) = [line for line in result.lines if line.startswith("Not approved:")]
+    command = shlex.split(line.partition("To use it: ")[2])
+    assert command == ["asm", "config", "approve-sse", name, "--endpoint", endpoint]
+    run(*command[1:], "--yes")
+    assert json.loads(run("config", "status", "--json").out)["sse_roles"][0]["approved"] is True
+
+
+@pytest.mark.parametrize(
+    "endpoint,shown",
+    [
+        ("https://MARK:MARK@s3.example.com:9000", "https://s3.example.com:9000"),
+        ("https://s3.example.com?token=MARK", "https://s3.example.com"),
+        ("https://s3.example.com/path#MARK", "https://s3.example.com"),
+        ("https://user:MARK/MARK@s3.example.com", "<redacted>"),
+    ],
+    ids=["userinfo", "query", "fragment", "unescaped"],
+)
+def test_an_endpoint_with_credentials_is_never_shown_or_approved(run, write, monkeypatch, endpoint, shown):
+    """Only a role from before the endpoint rule can hold one."""
+    monkeypatch.setenv("ASM_CONFIG_KEY", KEY_1)
+    stored = deepcopy(PINNED)
+    stored["config"]["roles"][0]["endpoint_url"] = endpoint
+    stored["protection"]["sse_roles"] = {}
+    write_rows(json.dumps(stored), generation=3)
+    before = table()
+
+    def unseen(*args, code=0):
+        result = run(*args, code=code)
+        assert "MARK" not in result.out + result.err
+        return result
+
+    (role,) = json.loads(unseen("config", "status", "--json").out)["sse_roles"]
+    assert (role["endpoint"], role["approved"]) == (shown, False)
+    assert f"                  endpoint {shown}" in unseen("config", "status").lines
+    # Neither the exact value nor the shown one: the endpoint has to be corrected first.
+    for typed in (endpoint, shown):
+        refused = unseen("config", "approve-sse", "Vault", "--endpoint", typed, "--yes", code=1)
+        assert refused.err.rstrip() == (
+            "Configuration refused: the role can't be approved until its endpoint_url is corrected: it must be an "
+            "http:// or https:// URL with a plain host name or IP address, without credentials, query or fragment."
+        )
+    unchanged = write(settings(*[role for role in stored["config"]["roles"] if role["name"] == "Plain"]))
+    unseen("config", "validate", "--from", unchanged)
+    assert table() == before
 
 
 # --- export ---
@@ -597,14 +669,29 @@ def test_a_full_export_without_the_key_writes_nothing(run, tmp_path, monkeypatch
 
 def test_a_managed_export_resolves_references_only_when_asked(run, tmp_path, monkeypatch):
     write_rows(None, generation=4, control=MANAGED)
+    monkeypatch.setenv("TEAM_ID", KEYED["access_key_id"])
     monkeypatch.setenv("TEAM_SECRET", SECRET)
-    config.CONFIG_FILE.write_text(json.dumps(settings({**KEYED, "secret_access_key": "${TEAM_SECRET}"})))
+    references = {"access_key_id": "${TEAM_ID}", "secret_access_key": "${TEAM_SECRET}"}
+    config.CONFIG_FILE.write_text(json.dumps(settings({**KEYED, **references})))
     plain, resolved = tmp_path / "plain.json", tmp_path / "resolved.json"
     run("config", "export", "--output", plain, "--include-secrets", "--yes")
     assert "${TEAM_SECRET}" in plain.read_text() and SECRET not in plain.read_text()
-    result = run("config", "export", "--output", resolved, "--include-secrets", "--resolve-references", "--yes")
-    assert "Warning: This export includes credentials resolved from the environment.\n" in result.err
-    assert SECRET in resolved.read_text()
+    rollback = tmp_path / "rollback.json"
+    for output, command in (
+        (resolved, ("export", "--include-secrets", "--resolve-references")),
+        (rollback, ("prepare-rollback", "--to", "1.8")),
+    ):
+        # Named before the question, so also when the answer is no.
+        for answer, code in (("n", 1), ("y", 0)):
+            result = run("config", *command, "--output", output, answer=answer, code=code)
+            assert "Credentials: Keyed.secret_access_key" in result.lines
+            (line,) = [line for line in result.lines if line.startswith("Resolved from the environment: ")]
+            listed = line.removeprefix("Resolved from the environment: ").split(", ")
+            assert sorted(listed) == ["Keyed.access_key_id", "Keyed.secret_access_key"]
+            assert "Warning: This export includes credentials resolved from the environment.\n" in result.err
+            assert KEYED["access_key_id"] not in result.out + result.err
+            assert output.exists() is (answer == "y")
+        assert SECRET in output.read_text() and KEYED["access_key_id"] in output.read_text()
 
 
 # --- switch-mode ---
@@ -612,7 +699,7 @@ def test_a_managed_export_resolves_references_only_when_asked(run, tmp_path, mon
 
 def test_switching_to_managed_and_back(run, write, monkeypatch):
     store_pinned(monkeypatch)
-    member("Vault", "Plain", "Returning")
+    member("Vault", "Plain", "Returning", "Dropped", default="Returning")
     monkeypatch.setenv("TEAM_SECRET", SECRET)
     vault = {**VAULT, "secret_access_key": "${TEAM_SECRET}"}
     other = write(settings(vault), "other.json")
@@ -632,14 +719,52 @@ def test_switching_to_managed_and_back(run, write, monkeypatch):
     command = ("config", "switch-mode", "database", "--from")
     refused = run(*command, config.CONFIG_FILE, "--yes", code=1)
     assert refused.err.startswith("This file contains environment references.")
+    config.CONFIG_FILE.write_text(json.dumps(settings(vault, {**TEAM, "name": "Dropped"})), encoding="utf-8")
     complete = write(settings({**vault, "secret_access_key": SECRET}, {**TEAM, "name": "Returning"}))
     result = run(*command, complete, "--yes")
+    assert "Roles added:      Returning" in result.lines and "Roles removed:    Dropped" in result.lines
+    assert [line for line in result.lines if line.startswith("Access removed:")] == [
+        "Access removed:   Dropped: 1 grants, 0 default roles"
+    ]
     assert result.lines[-1] == "Switched to database mode, generation 5."
     assert rows()[0] == rows()[1] == (5, "console")
     assert SECRET not in rows()[2]
-    # A new authority approves nothing by itself, and a name that comes back inherits no old grant.
+    # A new authority approves nothing by itself. Only a name the new file drops loses its grants:
+    # a managed file never pruned the dormant ones.
     assert stored_document()["protection"]["sse_roles"] == {}
-    assert users.get_user_by_username("member")["allowed_roles"] == ["Plain", "Vault"]
+    user = users.get_user_by_username("member")
+    assert (user["allowed_roles"], user["default_role"]) == (["Plain", "Returning", "Vault"], "Returning")
+
+
+@pytest.mark.parametrize("change", ["replaced", "removed"])
+@pytest.mark.parametrize("mode", ["managed", "database"])
+def test_a_managed_file_changed_during_the_confirmation_stops_the_switch(run, write, mode, change):
+    """Towards managed it would be an unreviewed authority; away from it, it decides which grants go."""
+    if mode == "managed":
+        store(DEFAULT)
+    else:
+        write_rows(None, generation=4, control=MANAGED)
+    member("Team", default="Team")
+    config.CONFIG_FILE.write_text(json.dumps(settings(DEFAULT, TEAM)), encoding="utf-8")
+    source = config.CONFIG_FILE if mode == "managed" else write(settings(DEFAULT))
+    before = table()
+
+    def change_file():
+        if change == "removed":
+            config.CONFIG_FILE.unlink()
+        else:
+            config.CONFIG_FILE.write_text(json.dumps(settings(DEFAULT)), encoding="utf-8")
+
+    command = ("config", "switch-mode", mode, "--from", source)
+    refused = run(*command, answer="y", before_answer=change_file, code=1)
+    assert refused.err.rstrip() == (
+        "Managed mode requires a readable configuration file."
+        if change == "removed"
+        else "The managed configuration file changed since you confirmed. Nothing was changed. Run the command again."
+    )
+    assert len(refused.prompts) == 1 and table() == before
+    user = users.get_user_by_username("member")
+    assert (user["allowed_roles"], user["default_role"]) == (["Team"], "Team")
 
 
 def test_a_managed_switch_is_refused_when_a_role_could_not_be_used(run):
@@ -667,6 +792,21 @@ def test_rekey_moves_everything_to_the_first_key(run, monkeypatch):
     status = json.loads(run("config", "status", "--json").out)
     assert status["key"]["state"] == "available" and status["unavailable_roles"] == []
     assert status["sse_roles"][0]["approved"] and status["endpoint_policy"]["retained_compatibility"] == "valid"
+
+
+def test_a_key_changed_during_the_confirmation_stops_rekey(run, monkeypatch):
+    """With fewer keys more credentials would stay behind than the operator agreed to."""
+    stored = deepcopy(PINNED)
+    second = protection.read_key_ring(protection.KeySource("ASM_CONFIG_KEY", None, value=KEY_2))
+    stored["config"]["roles"][0]["secret_access_key"] = protection._seal(second, "Vault", "secret_access_key", SECRET)
+    write_rows(json.dumps(stored), generation=3)
+    monkeypatch.setenv("ASM_CONFIG_KEY", f"{KEY_1} {KEY_2}")
+    before = table()
+    refused = run(
+        "config", "rekey", answer="y", before_answer=lambda: monkeypatch.setenv("ASM_CONFIG_KEY", KEY_1), code=1
+    )
+    assert "Unreadable credentials: none" in refused.lines
+    assert refused.err.startswith("The configuration key changed since you confirmed,") and table() == before
 
 
 def test_recover_starts_over_with_a_new_key(run, tmp_path, monkeypatch):

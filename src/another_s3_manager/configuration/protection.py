@@ -486,11 +486,6 @@ def _same_connection(new: list[dict], old: list[dict]) -> bool:
 # --- Operator approval -----------------------------------------------------------------------
 
 
-def approval_endpoint(role: dict) -> str:
-    """How the operator names where a role's customer key goes: its exact endpoint URL, or `aws`."""
-    return role.get("endpoint_url") or "aws"
-
-
 def approve_sse_role(document: StoredDocument, name: str, ring: KeyRing | None, *, endpoint: str) -> StoredDocument:
     """Approve the stored connection of one SSE-C role; `endpoint` must name where its key goes.
 
@@ -511,10 +506,13 @@ def approve_sse_role(document: StoredDocument, name: str, ring: KeyRing | None, 
         role, unreadable = _open_role(role, ring)
         if unreadable:
             raise DocumentError("ROLE_CREDENTIAL_UNAVAILABLE", f"{', '.join(unreadable)} could not be read")
-        problem = documents.role_settings_problem(role)
+        if documents.shown_endpoint(role) != documents.role_endpoint(role):
+            problem = documents.UNUSABLE_ENDPOINT
+        else:
+            problem = documents.role_settings_problem(role)
     if problem is None and role.get("sse_type") != "SSE-C":
         problem = "the role does not use SSE-C"
-    if problem is None and endpoint != approval_endpoint(role):
+    if problem is None and endpoint != documents.role_endpoint(role):
         problem = "the endpoint differs from the stored one"
     if problem is not None:
         raise DocumentError("ROLE_CONFIGURATION_INVALID", problem)

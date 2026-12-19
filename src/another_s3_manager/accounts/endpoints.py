@@ -64,6 +64,25 @@ def endpoint_origin(url: str, *, origin_only: bool = False) -> EndpointOrigin:
     return EndpointOrigin(parts.scheme, host, parts.port or _DEFAULT_PORTS[parts.scheme])
 
 
+def displayed_endpoint(url: object) -> str:
+    """A stored endpoint for output: as written if a role can use it, else only what can't hold a credential."""
+    if not isinstance(url, str):
+        return "<redacted>"
+    try:
+        endpoint_origin(url.strip())
+        return url
+    except ValueError:
+        pass
+    try:
+        parts = urlsplit(url.strip())
+        # An unescaped "/", "?" or "#" in a password ends the host part early: then the host is unknown.
+        if "@" in parts.path + parts.query + parts.fragment:
+            return "<redacted>"
+        return str(endpoint_origin(f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}"))
+    except ValueError:
+        return "<redacted>"
+
+
 def _classify_ip(ip: IPv4Address | IPv6Address) -> AddressClass:
     if ip.is_link_local or ip.is_unspecified or ip.is_multicast or ip in _METADATA_IPS:
         return "never-storage"
