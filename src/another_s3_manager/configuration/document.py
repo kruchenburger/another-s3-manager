@@ -524,6 +524,40 @@ def _prepare_mcp_settings(candidate: dict, old: dict, env: UpdateEnvironment) ->
             candidate[field] = old.get(field)
 
 
+def _prepare_settings(candidate: dict, old: dict, env: UpdateEnvironment) -> None:
+    """Every setting beside the roles and the sign-in: checked, normalized, omissions restored."""
+    try:
+        _prepare_limits(candidate, old, env)
+    except storage.InvalidLimitSetting as error:
+        raise ConfigUpdateError(400, str(error)) from None
+    _prepare_extensions(candidate, old)
+    try:
+        env.access.validate_policy_settings(candidate, old)
+    except ValueError as error:
+        raise ConfigUpdateError(400, str(error)) from None
+    try:
+        _prepare_mcp_settings(candidate, old, env)
+    except storage.InvalidLimitSetting as error:
+        raise ConfigUpdateError(422, str(error)) from None
+
+
+# Stand-ins for what a file omits, so that checking it reads no environment variable. Never stored.
+_OMITTED_LIMITS = {"enable_lazy_loading": None, "max_file_size": None, "move_max_objects": 1, "max_client_load": None}
+
+
+def normalize_file_settings(config: dict, env: UpdateEnvironment) -> None:
+    """The rules of a save for the settings a file gives, in place. An omitted one stays omitted.
+
+    Raises ValueError naming the setting.
+    """
+    prepared = dict(config)
+    try:
+        _prepare_settings(prepared, _OMITTED_LIMITS, env)
+    except ConfigUpdateError as error:
+        raise ValueError(error.detail) from None
+    config.update({key: prepared[key] for key in config})
+
+
 def require_roles(new: dict) -> None:
     if "roles" not in new:
         raise ConfigUpdateError(400, "Invalid config structure: 'roles' is required")
@@ -549,19 +583,10 @@ def prepare_update(new: dict, old: dict, env: UpdateEnvironment, *, compatible: 
         raise ConfigUpdateError(422, str(error)) from None
     candidate.added_roles, candidate.removed_roles = role_name_changes(names, old, env.env_role_names())
 
-    try:
-        _prepare_limits(candidate, old, env)
-    except storage.InvalidLimitSetting as error:
-        raise ConfigUpdateError(400, str(error)) from None
-    _prepare_extensions(candidate, old)
-    try:
-        env.access.validate_policy_settings(candidate, old)
-    except ValueError as error:
-        raise ConfigUpdateError(400, str(error)) from None
+    _prepare_settings(candidate, old, env)
 
     roles = candidate["roles"]
     try:
-        _prepare_mcp_settings(candidate, old, env)
         # A second pass over the prepared roles: it changes nothing that the first one settled.
         merge_role_security_fields(roles, old_roles)
     except ValueError as error:

@@ -365,6 +365,7 @@ def test_validate_shows_the_change_and_writes_nothing(run, write):
         ('{"schema_version": 2, "roles": [], "roles": []}', (), "an object repeats a key"),
         ('{"schema_version": 3, "roles": []}', (), "schema_version must be 2"),
         ('{"roles": []}', (), "Pass --legacy to confirm that."),
+        ('{"schema_version": 2, "roles": [], "mcp_enabled": "no"}', (), "mcp_enabled must be boolean"),
         ('{"schema_version": 2, "roles": []}', ("--legacy",), "Run the command without --legacy."),
         (
             '{"schema_version": 2, "roles": [{"name": "a", "type": "default", "description": "${HOME}"}]}',

@@ -264,6 +264,7 @@ INVALID = {
     "reference": json.dumps({"roles": [{**KEYED, "secret_access_key": "${STORE_SECRET}"}]}),
     "redacted": json.dumps({"schema_version": 2, "redacted": True, "roles": [TEAM]}),
     "version": json.dumps({"schema_version": 3, "roles": [TEAM]}),
+    "limit": json.dumps({"roles": [TEAM], "max_file_size": 12}),
     "unsafe-encryption": json.dumps({"roles": [{**VAULT, "endpoint_url": "http://store.example.com"}]}),
 }
 
@@ -283,6 +284,14 @@ def test_an_invalid_file_is_never_imported(monkeypatch, origin, mode, case):
     write(TEAM)
     start(monkeypatch)
     assert control().origin == origin and role("Team")
+
+
+def test_an_import_names_the_invalid_setting_and_normalizes_the_others(monkeypatch):
+    write(TEAM, password_min_length="12", mcp_list_page_size="many")
+    assert "cannot be imported: mcp_list_page_size must be 1..10000" in refusal(monkeypatch)
+    write(TEAM, password_min_length="12")
+    start(monkeypatch)
+    assert config.load_config()["password_min_length"] == 12
 
 
 def test_a_file_with_references_names_managed_mode(monkeypatch):

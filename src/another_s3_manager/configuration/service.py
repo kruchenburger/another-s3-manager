@@ -323,10 +323,14 @@ def _check_role_names(roles: list) -> None:
 
 
 def validate_file_settings(source: ConfigurationFile, config: Dict[str, Any]) -> None:
-    """What makes the content of a configuration file usable as a whole; normalizes its bucket lists."""
+    """What makes the content of a configuration file usable as a whole; normalizes its settings.
+
+    An incomplete role is usable content: only that role refuses its requests.
+    """
     try:
         access.oidc_settings(config)
         access.mcp_oauth_settings(config)
+        document.normalize_file_settings(config, source)
         document.check_env_role_conflicts(config, source.env_bootstrap())
         _check_role_names(config.get("roles", []))
         document.normalize_allowed_buckets(config.get("roles", []))

@@ -110,12 +110,21 @@ def test_an_upgrade_imports_the_file_and_keeps_access(engine):
     assert control_of(engine) == recorded
 
 
-def test_a_file_that_can_not_be_imported_stops_before_the_schema_changes(engine, caplog):
+@pytest.mark.parametrize(
+    ("settings", "reason"),
+    [
+        ({"roles": [{**KEYED, "allowed_buckets": "all"}]}, "allowed_buckets"),
+        ({"roles": [KEYED], "max_client_load": 0}, "max_client_load must be between 1 and 200000"),
+    ],
+    ids=["role", "setting"],
+)
+def test_a_file_that_can_not_be_imported_stops_before_the_schema_changes(engine, caplog, settings, reason):
     """ASM 1.8 still starts on this data."""
     previous_release_schema(engine, BEFORE_CONFIG)
-    config.CONFIG_FILE.write_text(json.dumps({"roles": [{**KEYED, "allowed_buckets": "all"}]}), encoding="utf-8")
+    config.CONFIG_FILE.write_text(json.dumps(settings), encoding="utf-8")
     before = config.CONFIG_FILE.read_bytes()
-    assert "cannot be imported" in refused(caplog)
+    message = refused(caplog)
+    assert "cannot be imported" in message and reason in message
     assert revision(engine) == BEFORE_CONFIG and "app_config" not in inspect(engine).get_table_names()
     assert config.CONFIG_FILE.read_bytes() == before and not has_key()
 
