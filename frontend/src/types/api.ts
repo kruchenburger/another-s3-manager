@@ -360,6 +360,8 @@ export interface ConfigurationState {
   endpoint_policy: "strict" | "compatible";
   key_state: "not-needed" | "available" | "missing" | "mismatch";
   warnings: string[];
+  // Roles whose endpoint URL the redacted download shows with what may be a credential.
+  endpoint_credentials: string[];
 }
 
 export interface PasswordPolicy {

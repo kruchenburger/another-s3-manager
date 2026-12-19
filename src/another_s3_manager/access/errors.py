@@ -36,9 +36,11 @@ class ConfigurationChanged(Exception):
     """
 
     code = "CONFIG_UNAVAILABLE"
+    # What the stopped request left in the storage: a sentence for the client, set by Storage.
+    left_behind = ""
 
     def public_message(self) -> str:
-        return "The configuration is being changed. Try again in a moment."
+        return f"The configuration is being changed. Try again in a moment. {self.left_behind}".rstrip()
 
     def public_detail(self) -> dict[str, str]:
         return {"code": self.code, "message": self.public_message()}

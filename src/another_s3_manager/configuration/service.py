@@ -28,7 +28,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from another_s3_manager import access, control_record, database
-from another_s3_manager.configuration import document, protection
+from another_s3_manager.configuration import document, legacy_settings, protection
 from another_s3_manager.configuration.source_file import (
     PLAINTEXT_LEFT,
     file_identity,
@@ -67,6 +67,7 @@ class ConfigurationFile(document.UpdateEnvironment, Protocol):
     def follow_source(self, control: control_record.ControlRecord, /) -> None: ...
     def _get_default_config(self) -> Dict[str, Any]: ...
     def _migrate_config(self, config: Dict[str, Any], /) -> None: ...
+    def resolve_presigned_ttls(self, config: Dict[str, Any], /, *, report: bool) -> tuple[int, int]: ...
 
 
 class Authority(NamedTuple):
@@ -87,6 +88,8 @@ class StoredState:
     approved_roles: frozenset[str]
     # The unusable roles as an administrator may edit them; the snapshot itself has placeholders.
     unavailable_definitions: dict[str, dict]
+    # The roles whose endpoint URL the redacted export shows with what may be a credential.
+    endpoint_credentials: tuple[str, ...]
 
 
 class Snapshot(dict[str, Any]):
@@ -232,7 +235,7 @@ def load_managed(source: ConfigurationFile, force_reload: bool = False) -> Dict[
             if not force_reload and old is not None and old.identity == identity:
                 return _effective(source)  # another thread was faster
             content = _read_managed_content(source.CONFIG_FILE)
-            config, _ = managed_settings(source, _parse_managed(content))
+            config, _, notes = managed_settings(source, _parse_managed(content))
         except document.ConfigInvalid as error:
             if old is not None:
                 # No decision made with the older settings may commit any more.
@@ -257,6 +260,8 @@ def load_managed(source: ConfigurationFile, force_reload: bool = False) -> Dict[
             logger.info(
                 "Managed configuration loaded revision=%d roles=%d", source._config_revision, len(config["roles"])
             )
+            for note in notes:
+                logger.warning("Managed configuration: %s", note)
         return _effective(source)
 
 
@@ -278,15 +283,17 @@ def _parse_managed(content: bytes) -> document.Interchange:
 
 def managed_settings(
     source: ConfigurationFile, parsed: document.Interchange
-) -> tuple[dict, tuple[tuple[str, str], ...]]:
-    """The checked settings of a managed file, and the (role, field) of every resolved reference."""
+) -> tuple[dict, tuple[tuple[str, str], ...], tuple[str, ...]]:
+    """The checked settings of a managed file, the (role, field) of every resolved reference, and the
+    notes on a 1.x file (`legacy_settings`)."""
     try:
+        parsed = legacy_settings.carry_over(parsed, source)
         refuse_redacted(parsed)
         config, resolved = document.resolve_references(parsed.config, os.environ)
     except document.DocumentError as error:
         raise document.ConfigInvalid(error.reason) from None
-    validate_file_settings(source, config)
-    return config, resolved
+    validate_file_settings(source, config, legacy=parsed.legacy)
+    return config, resolved, parsed.notes
 
 
 def check_managed_roles(source: ConfigurationFile) -> None:
@@ -322,11 +329,17 @@ def _check_role_names(roles: list) -> None:
             raise document.StoredNameInvalid(f"Role name {problem}")
 
 
-def validate_file_settings(source: ConfigurationFile, config: Dict[str, Any]) -> None:
-    """What makes the content of a configuration file usable as a whole; normalizes its bucket lists."""
+def validate_file_settings(source: ConfigurationFile, config: Dict[str, Any], *, legacy: bool) -> None:
+    """What makes the content of a configuration file usable as a whole; normalizes its settings.
+
+    `legacy`: they are from a 1.x file and already the ones 1.8 worked with (`legacy_settings`).
+    An incomplete role is usable content: only that role refuses its requests.
+    """
     try:
         access.oidc_settings(config)
         access.mcp_oauth_settings(config)
+        if not legacy:
+            document.normalize_file_settings(config, source)
         document.check_env_role_conflicts(config, source.env_bootstrap())
         _check_role_names(config.get("roles", []))
         document.normalize_allowed_buckets(config.get("roles", []))
@@ -373,7 +386,8 @@ def redacted_export(source: ConfigurationFile) -> str:
         return stored.redacted_export()
     load_managed(source, force_reload=True)  # refuses an unusable file
     # As written: a reference to the environment is shown, not what it stands for.
-    return _redacted_text(source, _parse_managed(_read_managed_content(source.CONFIG_FILE)).config)
+    parsed = _parse_managed(_read_managed_content(source.CONFIG_FILE))
+    return _redacted_text(source, legacy_settings.carry_over_if_usable(parsed, source).config)
 
 
 def _redacted_text(source: ConfigurationFile, config: dict) -> str:
@@ -684,6 +698,7 @@ class DatabaseConfiguration:
             opened.endpoint_exception == "valid",
             frozenset(role.name for role in opened.roles if role.approved and role.name is not None),
             definitions,
+            document.roles_exposing_credentials(_without_env_names(self._source, stored.document.config)["roles"]),
         )
         effective = document.with_env_roles(config, self._source.env_bootstrap())
         return _Loaded(stored.generation, effective, unavailable, stored.document, state)
@@ -797,7 +812,7 @@ class DatabaseConfiguration:
             "Configuration published mode=database generation=%d by=%s fields=%s roles=%d added=%d removed=%d",
             generation,
             updated_by,
-            _changed_fields(change.document.config, stored.document.config),
+            _changed_settings(self._source, change.document.config, stored.document.config),
             len(change.document.config["roles"]),
             len(added),
             len(removed),
@@ -945,6 +960,17 @@ def _without_role_references(change: Change, removed: set[str]) -> Change:
 def _same_document(left: document.StoredDocument, right: document.StoredDocument) -> bool:
     """Compared as stored, so key order does not count."""
     return document.same_json(json.loads(document.dump_stored(left)), json.loads(document.dump_stored(right)))
+
+
+def _changed_settings(source: ConfigurationFile, new: dict, old: dict) -> list[str]:
+    """What works differently now: writing down the default of an omitted setting is no change."""
+
+    def effective(config: dict) -> dict:
+        result = {"disable_deletion": False, "auth": {}, **config}
+        source._migrate_config(result)  # adds keys, changes no value
+        return result
+
+    return _changed_fields(effective(new), effective(old))
 
 
 def _changed_fields(new: dict, old: dict) -> list[str]:
@@ -1144,13 +1170,15 @@ class Console:
             ) from None
         return document.parse_interchange(content)
 
-    def _managed_settings(self, parsed: document.Interchange) -> tuple[dict, tuple[tuple[str, str], ...]]:
+    def _managed_settings(
+        self, parsed: document.Interchange
+    ) -> tuple[dict, tuple[tuple[str, str], ...], tuple[str, ...]]:
         """A managed file's settings with resolved references, refused unless every role could be used."""
-        config, resolved = managed_settings(self._source, parsed)
+        config, resolved, notes = managed_settings(self._source, parsed)
         for role, problem in zip(config["roles"], document.stored_role_problems(config["roles"])):
             if problem := problem or document.role_settings_problem(role):
                 raise document.ConfigInvalid(f"role '{role.get('name')}': {problem}")
-        return config, resolved
+        return config, resolved, notes
 
     def _with_defaults(self, config: dict) -> dict:
         result = deepcopy(config)
@@ -1168,7 +1196,7 @@ class Console:
                 if parsed.legacy
                 else "This file has a schema_version. Run the command without --legacy.",
             )
-        return parsed
+        return legacy_settings.carry_over(parsed, self._source)
 
     # Status.
 
@@ -1178,7 +1206,8 @@ class Console:
         mode = state.control.mode
         result: dict[str, Any] = {
             "mode": mode,
-            "generation": state.generation,
+            # Text as in the API: it can exceed what JSON readers hold exactly in a number.
+            "generation": str(state.generation),
             "key": {"state": "not-needed", "source": None},
             "unavailable_roles": [],
             "sse_roles": [],
@@ -1189,7 +1218,8 @@ class Console:
             opened = self._add_roles(state.document, result)
         elif mode == "managed":
             try:
-                config, _ = self._managed_settings(self._configured_file())
+                config, _, notes = self._managed_settings(self._configured_file())
+                result["warnings"] += notes
                 result["sse_roles"] = [
                     _sse_role(role, approved=None) for role in config["roles"] if role.get("sse_type") == "SSE-C"
                 ]
@@ -1265,7 +1295,9 @@ class Console:
         state = self._state()
         resolved: tuple[tuple[str, str], ...] = ()
         if state.document is None:
-            config = self._configured_file(state.control.mode).config
+            config = legacy_settings.carry_over_if_usable(
+                self._configured_file(state.control.mode), self._source
+            ).config
             if resolve_references and state.control.mode == "managed":
                 config, resolved = document.resolve_references(config, os.environ)
         elif include_secrets:
@@ -1282,12 +1314,10 @@ class Console:
         if include_secrets:
             text = document.dump_interchange(config, redacted=False)
             return Export(text, state.generation, document.secret_fields(config), resolved)
-        # The endpoint stays as stored: a changed one would change the role when the file is applied.
         warnings = tuple(
-            f"role '{role.get('name')}': its endpoint URL contains credentials, a query or a fragment, and the export "
+            f"role '{name}': its endpoint URL contains credentials, a query or a fragment, and the export "
             "keeps it as stored. Treat the file as a secret and correct the endpoint."
-            for role in config["roles"]
-            if document.endpoint_may_hold_credentials(role)
+            for name in document.roles_exposing_credentials(config["roles"])
         )
         text = _redacted_text(self._source, config)
         return Export(text, state.generation, resolved=resolved, warnings=warnings)
@@ -1313,7 +1343,7 @@ class Console:
         if state.document is not None:
             config = self._usable_settings(state.document)
         elif state.control.mode == "managed":
-            config, resolved = self._managed_settings(self._configured_file())
+            config, resolved, _ = self._managed_settings(self._configured_file())
         else:
             raise document.OperatorRefusal(
                 "CONFIG_UNINITIALIZED",
@@ -1368,14 +1398,16 @@ class Console:
 
     # Live changes.
 
-    def validate(self, path: Path, *, legacy: bool, managed: bool, compare: bool) -> Review | None:
-        """Check a file as `apply` (or, with `managed`, as the managed source) would. Writes nothing.
+    def validate_managed(self, path: Path, *, legacy: bool) -> tuple[str, ...]:
+        """Check a file as the managed source; returns the notes on a 1.x file."""
+        _, _, notes = self._managed_settings(self.read(path, legacy=True if legacy else None))
+        return notes
+
+    def validate(self, path: Path, *, legacy: bool, compare: bool) -> Review:
+        """Check a file as `apply` would. Writes nothing.
 
         `compare`: the database is ready, so a stored configuration may lend its secrets.
         """
-        if managed:
-            self._managed_settings(self.read(path, legacy=True if legacy else None))
-            return None
         parsed = self.read(path, legacy=legacy)
         state = self._state() if compare else None
         stored = state is not None and state.document is not None
@@ -1386,7 +1418,7 @@ class Console:
             prepare = self._replacement(parsed, compatible=origin != control_record.FRESH)
         else:
             prepare = self._replacement(parsed)
-        return self._propose(state, prepare, None, hidden_kms=parsed.hidden_kms_roles, count_access=stored).review
+        return self._propose(state, prepare, None, parsed=parsed, count_access=stored).review
 
     def propose_apply(
         self, path: Path, *, legacy: bool, expected_generation: int | None, strict_endpoints: bool = False
@@ -1395,7 +1427,7 @@ class Console:
         parsed = self.read(path, legacy=legacy)
         state, _ = self._database_state(expected_generation)
         prepare = self._replacement(parsed, strict_endpoints=strict_endpoints)
-        return self._propose(state, prepare, expected_generation, hidden_kms=parsed.hidden_kms_roles)
+        return self._propose(state, prepare, expected_generation, parsed=parsed)
 
     def propose_set(self, path: str, value: Path | bytes, *, expected_generation: int | None = None) -> Proposal:
         """Replace one operator setting with the JSON in a file (or given); the rest stays as it is stored."""
@@ -1483,6 +1515,7 @@ class Console:
                 defaults=self._source._get_default_config(),
                 compatible=not strict_endpoints
                 and (opened.endpoint_exception == "valid" if compatible is None else compatible),
+                carried=config if parsed.legacy else None,
             )
             _check_operator_settings(candidate)
             if protection.needs_key(candidate, stored):
@@ -1500,13 +1533,14 @@ class Console:
         prepare: _Prepare,
         expected_generation: int | None,
         *,
-        hidden_kms: tuple[str, ...] = (),
+        parsed: document.Interchange | None = None,
         shown: document.StoredDocument | None = None,
         adopting: bool = False,
         count_access: bool = True,
     ) -> Proposal:
         """Run the change without writing anything, not even a key, and describe the result.
 
+        `parsed`: the file it comes from, if any; the description says what is special about it.
         `shown` replaces the stored document in the description only. `adopting`: added names keep
         the grants they have. Without `count_access` the database isn't asked who loses a role.
         """
@@ -1531,8 +1565,10 @@ class Console:
         if count_access:
             review = replace(review, access=_role_assignments(removed if adopting else added | removed))
         names = {role["name"]: role for role in _named_roles(result)}
+        hidden_kms = () if parsed is None else parsed.hidden_kms_roles
         missing = [name for name in hidden_kms if name in names and names[name].get("sse_kms_key_id") in (None, "")]
-        notes = tuple(
+        notes = () if parsed is None else parsed.notes
+        notes += tuple(
             f"role '{name}': the export leaves out a KMS key ID, and this configuration has none for the role. "
             "The bucket's default key will be used."
             for name in missing
@@ -1573,7 +1609,11 @@ class Console:
                 for name in sorted(old_roles.keys() & new_roles.keys())
                 if not document.same_json(old_roles[name], new_roles[name])
             ),
-            settings=tuple(key for key in _changed_fields(new.config, old_config) if key not in ("roles", "mcp_oauth")),
+            settings=tuple(
+                key
+                for key in _changed_settings(self._source, new.config, old_config)
+                if key not in ("roles", "mcp_oauth")
+            ),
             operator_settings=document.changed_operator_settings(new.config, old_config),
             secrets=tuple(secrets),
             unapproved=tuple(
@@ -1596,7 +1636,7 @@ class Console:
         return self._key_work(state, stored, protection.rekey(stored, self._ring()))
 
     def rekey(self, work: KeyWork) -> Publication:
-        return self._maintain(work, protection.rekey)
+        return self._maintain("rekey", work, protection.rekey)
 
     def plan_recovery(self) -> KeyWork:
         """Without any key yet, `recover` will generate the default one."""
@@ -1607,7 +1647,7 @@ class Console:
         def action(stored: document.StoredDocument, ring: protection.KeyRing | None) -> protection.KeyMaintenance:
             return protection.recover(stored, ring or protection.create_default_key(self._key_source))
 
-        return self._maintain(work, action)
+        return self._maintain("recover", work, action)
 
     def _key_work(self, state: _State, stored: document.StoredDocument, done: protection.KeyMaintenance) -> KeyWork:
         warnings = key_warnings(stored, protection.key_state(stored, self._ring()), self._key_source)
@@ -1615,6 +1655,7 @@ class Console:
 
     def _maintain(
         self,
+        name: str,
         work: KeyWork,
         action: Callable[[document.StoredDocument, protection.KeyRing | None], protection.KeyMaintenance],
     ) -> Publication:
@@ -1635,9 +1676,22 @@ class Console:
             return Change(result, always=result is not stored)
 
         try:
-            return self._publish(prepare, work.generation)
+            publication = self._publish(prepare, work.generation)
         except protection.KeySourceError as error:
             raise document.OperatorRefusal("CONFIG_KEY_UNAVAILABLE", f"{error}.") from None
+        if publication.changed:
+            # What KeyWork lists: rekey keeps invalid approvals as they are, recover removes every approval.
+            logger.info(
+                "Configuration key maintenance action=%s generation=%d by=%s unreadable_credentials=%d "
+                "approvals=%d private_endpoints=%d",
+                name,
+                publication.generation,
+                _CONSOLE,
+                len(work.unreadable),
+                len(work.approvals),
+                work.endpoint_exception,
+            )
+        return publication
 
     # Switching the authority, with ASM stopped.
 
@@ -1661,7 +1715,7 @@ class Console:
                 f"Managed mode reads {configured}. Pass that file with --from, or set S3_FILE_MANAGER_CONFIG to the "
                 "file you want first.",
             )
-        config, _ = self._managed_settings(parsed)
+        config, _, notes = self._managed_settings(parsed)
         # Compared with opened secrets, so that an unchanged credential reads as kept.
         current, _ = protection.open_settings(state.document, self._authority._key_ring())
         before = document.StoredDocument(current)
@@ -1678,6 +1732,7 @@ class Console:
                 added=tuple(sorted(new - old)),
                 removed=tuple(sorted(old - new)),
                 endpoint_policy=policy["effective"],
+                warnings=review.warnings + notes,
             ),
             parsed,
         )
@@ -1692,13 +1747,14 @@ class Console:
         document.refuse_references(parsed.config)
         refuse_redacted(parsed)
         managed = self._configured_file()
-        current = document.StoredDocument(self._with_defaults(managed.config))
+        shown = legacy_settings.carry_over_if_usable(managed, self._source)
+        current = document.StoredDocument(self._with_defaults(shown.config))
         # Names only: nothing of the managed file is taken over, so every secret must be in the new one.
         known = sorted({role["name"] for role in _named_roles(current)})
         names = document.StoredDocument({"roles": [{"name": name} for name in known]})
         before = _State(replace(state.control, mode="database"), state.generation, names)
         prepare = self._replacement(parsed, carry_unavailable=False)
-        proposal = self._propose(before, prepare, state.generation, shown=current, adopting=True)
+        proposal = self._propose(before, prepare, state.generation, parsed=parsed, shown=current, adopting=True)
 
         def build(ring: protection.KeyRing | None) -> tuple[Change, set[str]]:
             change = proposal.prepare(names, ring)

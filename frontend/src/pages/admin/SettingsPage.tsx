@@ -1,4 +1,5 @@
 import {
+  Alert,
   Button,
   Group,
   Paper,
@@ -104,7 +105,8 @@ export function SettingsPage() {
     // works for any field added here later.
     validateInputOnChange: true,
     validate: {
-      max_client_load: (value) => {
+      max_client_load: (value): string | null => {
+        if (value === form.getInitialValues().max_client_load) return null;
         if (value < 1) return "Minimum is 1";
         if (value > 200000) return "Maximum is 200000";
         return null;
@@ -214,6 +216,7 @@ export function SettingsPage() {
 
   if (!config) return null;
 
+  const exposedRoles = config.configuration?.endpoint_credentials ?? [];
   const readOnly = config.is_read_only === true;
   // The fields also lock while a save that names a version is on its way.
   const fieldsLocked = readOnly || editor.locked;
@@ -322,11 +325,20 @@ export function SettingsPage() {
             Download redacted config
           </Button>
           <Text size="xs" c="dimmed">
-            Credentials are omitted. This download is not a complete backup.
+            {exposedRoles.length === 0 && "Credentials are omitted. "}
+            This download is not a complete backup.
           </Text>
         </Stack>
       </Group>
 
+      {exposedRoles.length > 0 && (
+        <Alert color="yellow" title="The download may contain credentials">
+          The endpoint URL of these roles contains credentials, a query or a
+          fragment, and the download keeps it as stored:{" "}
+          {exposedRoles.join(", ")}. Treat the file as a secret and correct the
+          endpoints.
+        </Alert>
+      )}
       <ConfigNotices config={config} />
       <StaleDraftAlert editor={editor} />
       <ConfigConflictDialog editor={editor} />
@@ -344,7 +356,11 @@ export function SettingsPage() {
           </Tabs.List>
 
           <Tabs.Panel value="general">
-            <SettingsGeneralTab form={form} readOnly={fieldsLocked} />
+            <SettingsGeneralTab
+              form={form}
+              readOnly={fieldsLocked}
+              maxFileSize={config.max_file_size}
+            />
           </Tabs.Panel>
 
           <Tabs.Panel value="security">
@@ -356,7 +372,11 @@ export function SettingsPage() {
           </Tabs.Panel>
 
           <Tabs.Panel value="mcp">
-            <SettingsMcpTab form={form} readOnly={fieldsLocked} />
+            <SettingsMcpTab
+              form={form}
+              readOnly={fieldsLocked}
+              maxReadBytes={config.mcp_global_max_read_bytes}
+            />
           </Tabs.Panel>
         </Tabs>
 

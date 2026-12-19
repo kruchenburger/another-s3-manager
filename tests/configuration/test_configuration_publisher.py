@@ -108,11 +108,12 @@ def database_error():
 
 
 @contextmanager
-def failing_update(position):
+def failing_statement(start, position=1):
+    """The database refuses the statement at this position among those that begin like this."""
     seen = []
 
     def fail(_connection, _cursor, statement, *_rest):
-        if statement.startswith("UPDATE app_config"):
+        if statement.startswith(start):
             seen.append(None)
             if len(seen) == position:
                 raise database_error()
@@ -153,7 +154,12 @@ def failing_prune():
 
 @pytest.mark.parametrize(
     "failure",
-    [failing_prune, lambda: failing_update(1), lambda: failing_update(2), failing_commit],
+    [
+        failing_prune,
+        lambda: failing_statement("UPDATE app_config"),
+        lambda: failing_statement("UPDATE app_config", 2),
+        failing_commit,
+    ],
     ids=["after-prune", "document-row", "control-row", "commit"],
 )
 def test_a_database_failure_at_any_step_changes_nothing(open_store, boss, member, caplog, failure):

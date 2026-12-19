@@ -188,7 +188,7 @@ async def test_web_spa_refuses_dot_dot_segments(spa_dir, full_path):
     from another_s3_manager import main
 
     with pytest.raises(HTTPException) as caught:
-        await main.serve_spa(full_path)
+        main.serve_spa(full_path)
     assert caught.value.status_code == 400
 
 

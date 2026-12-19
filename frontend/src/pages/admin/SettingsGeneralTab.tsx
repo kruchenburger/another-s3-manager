@@ -3,13 +3,16 @@ import type { UseFormReturnType } from "@mantine/form";
 import { FieldLabelWithHelp } from "@/components/FieldLabelWithHelp/FieldLabelWithHelp";
 import { ttlSelectDataUpTo, withConfiguredValue } from "@/utils/ttlPresets";
 import type { SettingsFormValues } from "./SettingsPage";
+import { exactSize, storedRange } from "./storedRange";
 
 interface SettingsGeneralTabProps {
   form: UseFormReturnType<SettingsFormValues>;
   readOnly: boolean;
+  /** Bytes, as stored. */
+  maxFileSize: number;
 }
 
-export function SettingsGeneralTab({ form, readOnly }: SettingsGeneralTabProps) {
+export function SettingsGeneralTab({ form, readOnly, maxFileSize }: SettingsGeneralTabProps) {
   return (
     <Stack gap="md" maw={520} mt="md">
       <NumberInput
@@ -20,8 +23,7 @@ export function SettingsGeneralTab({ form, readOnly }: SettingsGeneralTabProps) 
           />
         }
         description="Default 10000."
-        min={1}
-        max={200000}
+        {...storedRange(form, "max_client_load", 1, 200000)}
         step={1000}
         disabled={readOnly}
         {...form.getInputProps("max_client_load")}
@@ -45,8 +47,8 @@ export function SettingsGeneralTab({ form, readOnly }: SettingsGeneralTabProps) 
       />
       <NumberInput
         label="Max upload file size (MB)"
-        min={1}
-        max={5120}
+        description={exactSize(maxFileSize)}
+        {...storedRange(form, "max_file_size_mb", 1, 5120)}
         disabled={readOnly}
         {...form.getInputProps("max_file_size_mb")}
       />

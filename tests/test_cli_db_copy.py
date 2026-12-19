@@ -859,7 +859,7 @@ def test_stored_configuration_travels_unchanged(disposable_database, source, cap
     # The same key opens the copy: nothing has to be entered or approved again.
     assert cli.main(["config", "status", "--json"]) == 0
     status = json.loads(capsys.readouterr().out)
-    assert (status["generation"], status["key"]["state"], status["unavailable_roles"]) == (5, "available", [])
+    assert (status["generation"], status["key"]["state"], status["unavailable_roles"]) == ("5", "available", [])
     assert status["sse_roles"][0]["approved"] is True
 
 

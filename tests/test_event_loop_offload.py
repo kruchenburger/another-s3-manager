@@ -20,16 +20,26 @@ operation never runs and the bounded wait reports it.
 """
 
 import asyncio
+import re
 import threading
+from contextlib import suppress
 from unittest.mock import patch
 
 import httpx
 import pytest
+from fastapi.routing import APIRoute
+from fastapi.testclient import TestClient
+from sqlalchemy import event
 
 from another_s3_manager import api_tokens as svc
-from another_s3_manager.database import session_scope
+from another_s3_manager import users
+from another_s3_manager.configuration import service
+from another_s3_manager.database import get_engine, session_scope
+from another_s3_manager.mcp_errors import McpError
 from another_s3_manager.mcp_server import _current_request
 from another_s3_manager.models import User, UserRole
+from tests.configuration.stored_config import DatabaseStore
+from tests.test_web_user_lifecycle import authenticate
 
 # ---------------------------------------------------------------------------
 # HTTP level: GET /api/buckets (slow, patched) vs. GET /health
@@ -198,3 +208,144 @@ async def test_bucket_summary_offload_does_not_stall_event_loop(alice_offload, t
 
     assert result["scanned_objects"] == 3
     assert answers == [True], "the event loop was blocked while the S3 call was in flight"
+
+
+# ---------------------------------------------------------------------------
+# The configuration and the accounts: their database may be slow or away.
+# ---------------------------------------------------------------------------
+
+DEFAULT = {"name": "Default", "type": "default"}
+
+
+@pytest.fixture
+def stored(app_client, monkeypatch):
+    """The settings are in the database, and no request reaches a storage."""
+    import another_s3_manager.main as main
+    from another_s3_manager import s3_client
+
+    def no_storage(role=None):
+        raise ValueError("no storage in this test")
+
+    DatabaseStore(monkeypatch, {"roles": [DEFAULT]})
+    monkeypatch.setattr(s3_client, "get_s3_client", no_storage)
+    monkeypatch.setattr(main, "s3_generate_presigned_url_for_role", lambda *args, **kwargs: "https://storage.test/")
+    return main
+
+
+@pytest.fixture
+def statements_on_the_loop():
+    """Every SQL statement that a thread with a running event loop sends."""
+    found = []
+
+    def record(_connection, _cursor, statement, *_):
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        found.append(statement)
+
+    event.listen(get_engine(), "before_cursor_execute", record)
+    yield found
+    event.remove(get_engine(), "before_cursor_execute", record)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "url"),
+    [
+        ("GET", "/api/app-info"),
+        ("GET", "/api/config"),
+        ("POST", "/api/buckets/bucket/upload"),  # its guard asks for the size limit
+        ("POST", "/mcp/"),  # its guard and the kill switch
+    ],
+)
+async def test_health_answers_while_the_configuration_query_waits(stored, monkeypatch, method, url):
+    read = service._read_generation
+    in_flight, answered = threading.Event(), threading.Event()
+    answers: list[bool] = []
+
+    def paused(session):
+        if not in_flight.is_set():
+            in_flight.set()
+            answers.append(answered.wait(timeout=10))
+        return read(session)
+
+    transport = httpx.ASGITransport(app=stored.app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        login = await client.post("/api/login", data={"username": "admin", "password": "admin123"})
+        assert login.status_code == 200
+        monkeypatch.setattr(service, "_read_generation", paused)
+        waiting = asyncio.create_task(client.request(method, url, **({"json": {}} if method == "POST" else {})))
+        while not waiting.done() and not in_flight.is_set():
+            await asyncio.sleep(0.01)
+        health = await client.get("/health")
+        answered.set()
+        await waiting
+    assert health.status_code == 200
+    assert answers == [True], "the event loop was blocked while the configuration query waited"
+
+
+# What a route needs to get past its own checks; every other one is asked with an empty JSON object.
+_BODIES = {
+    ("POST", "/api/login"): {"data": {"username": "admin", "password": "admin123"}},
+    ("POST", "/api/config"): {"json": {"schema_version": 2, "roles": [DEFAULT]}},
+    ("POST", "/api/buckets/{bucket_name}/upload"): {
+        "data": {"key": "file", "role": "Default"},
+        "files": {"file": ("file", b"abc")},
+    },
+    ("POST", "/api/buckets/{bucket_name}/folders"): {"json": {"path": "folder"}},
+    ("POST", "/api/admin/users"): {"data": {"username": "new", "password": "Example-pass-1"}},
+    ("PUT", "/api/admin/users/{username}"): {"data": {"allowed_roles": "Default"}},
+    ("PUT", "/api/admin/users/{username}/password"): {"json": {"password": "Example-pass-1"}},
+    ("PUT", "/api/me/default-role"): {"json": {"role": "Default"}},
+    ("PUT", "/api/user/theme"): {"json": {"theme": "dark"}},
+    ("POST", "/api/me/tokens"): {"json": {"name": "token"}},
+    ("POST", "/api/admin/users/by-id/{user_id}/sso-link"): {"json": {"mode": "pending"}},
+    ("POST", "/oauth/token"): {"data": {"grant_type": "refresh_token"}},
+}
+
+
+def test_no_route_reads_the_database_on_the_event_loop(stored, statements_on_the_loop):
+    client = TestClient(stored.app, raise_server_exceptions=False)
+    boss = users.create_user("boss", "hash", is_admin=True, must_change_password=False)
+    params = {"role": "Default", "path": "file", "client_load": "1", "expires_in": "7200"}
+    asked = {}
+    for route in stored.app.routes:
+        if not isinstance(route, APIRoute):
+            continue
+        for method in sorted(route.methods):
+            headers = authenticate(client, boss)
+            url = re.sub(r"\{[^}]+\}", "1", route.path)
+            body = _BODIES.get((method, route.path), {} if method == "GET" else {"json": {}})
+            client.request(method, url, params=params, headers=headers, follow_redirects=False, **body)
+            if statements_on_the_loop:
+                asked[method, route.path] = list(statements_on_the_loop)
+                statements_on_the_loop.clear()
+    assert asked == {}
+
+
+@pytest.mark.asyncio
+async def test_no_mcp_tool_reads_the_database_on_the_event_loop(
+    stored, alice_offload, tool_registry, statements_on_the_loop
+):
+    request = _fake_request(alice_offload[1])
+    place = {"role": "Default", "bucket": "bucket"}
+    arguments = {
+        "list_roles": {},
+        "list_buckets": {"role": "Default"},
+        "bucket_summary": place,
+        "list_files": place,
+        "upload_file": {**place, "path": "file", "content_base64": "YWJj"},
+        "copy_object": {
+            "role": "Default",
+            "source_bucket": "bucket",
+            "source_path": "file",
+            "dest_bucket": "bucket",
+            "dest_path": "copy",
+        },
+    }
+    for name in tool_registry:
+        statements_on_the_loop.clear()
+        with suppress(McpError):
+            await _call(tool_registry, name, request, **arguments.get(name, {**place, "path": "file"}))
+        assert statements_on_the_loop == [], name
