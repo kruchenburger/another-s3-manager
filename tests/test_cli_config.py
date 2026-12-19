@@ -383,7 +383,17 @@ def test_validate_shows_the_change_and_writes_nothing(run, write):
         ('{"schema_version": 2, "redacted": true, "roles": []}', ("--managed",), "This is a redacted export"),
         ('{"schema_version": 2, "roles": [{"name": "a", "type": "other"}]}', (), "Unknown role type"),
     ],
-    ids=["duplicate", "version", "legacy", "not-legacy", "reference", "missing-variable", "redacted", "role"],
+    ids=[
+        "duplicate",
+        "version",
+        "legacy",
+        "setting",
+        "not-legacy",
+        "reference",
+        "missing-variable",
+        "redacted",
+        "role",
+    ],
 )
 def test_validate_refuses(run, write, text, options, message):
     result = run("config", "validate", "--from", write(text), *options, code=1)
