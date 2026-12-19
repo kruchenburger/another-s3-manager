@@ -855,13 +855,13 @@ def test_upload_file_too_large(app_client, mocker):
     import another_s3_manager.config as config_module
 
     config_data = config_module.load_config(force_reload=True)
-    config_data["max_file_size"] = 1024
+    config_data["max_file_size"] = 1
     save_config(config_data)
     _, headers = login(app_client)
     response = app_client.post(
         "/api/buckets/test-bucket/upload",
         data={"role": "Default", "key": "file.txt"},
-        files={"file": ("file.txt", io.BytesIO(b"toolarge" * 1024), "text/plain")},
+        files={"file": ("file.txt", io.BytesIO(b"toolarge"), "text/plain")},
         headers=headers,
     )
     assert response.status_code == status.HTTP_413_REQUEST_ENTITY_TOO_LARGE

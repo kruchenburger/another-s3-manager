@@ -114,7 +114,7 @@ def test_an_upgrade_imports_the_file_and_keeps_access(engine):
     ("settings", "reason"),
     [
         ({"roles": [{**KEYED, "allowed_buckets": "all"}]}, "allowed_buckets"),
-        ({"roles": [KEYED], "max_client_load": 0}, "max_client_load must be between 1 and 200000"),
+        ({"roles": [KEYED], "move_max_objects": 0}, "move_max_objects has a value that ASM 1.8 could not use"),
     ],
     ids=["role", "setting"],
 )

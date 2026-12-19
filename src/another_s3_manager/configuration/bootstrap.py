@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from another_s3_manager import control_record
-from another_s3_manager.configuration import document, protection, source_file
+from another_s3_manager.configuration import document, legacy_settings, protection, source_file
 from another_s3_manager.configuration.service import (
     MANAGED_SOURCE_REQUIRED,
     ConfigurationFile,
@@ -153,17 +153,19 @@ def _read_key_ring(key_source: protection.KeySource) -> protection.KeyRing | Non
         ) from None
 
 
-def _read_import(source: ConfigurationFile, file: source_file.SourceFile) -> tuple[dict, str | None]:
-    """The complete settings of the first configuration, and the digest of the file they came from."""
+def _read_import(source: ConfigurationFile, file: source_file.SourceFile) -> tuple[dict, str | None, tuple[str, ...]]:
+    """The complete settings of the first configuration, the digest of the file they came from, and
+    the notes on a 1.x file (`legacy_settings`)."""
     if file.state == "missing":
-        return source._get_default_config(), None
+        return source._get_default_config(), None, ()
     problem = None
     try:
         content = source_file.read_operator_file(file.path)
         parsed = document.parse_interchange(content)
         refuse_redacted(parsed)
         document.refuse_references(parsed.config)
-        validate_file_settings(source, parsed.config)
+        parsed = legacy_settings.carry_over(parsed, source)
+        validate_file_settings(source, parsed.config, legacy=parsed.legacy)
     except document.DocumentError as error:
         problem = error.reason
     except document.ConfigInvalid as error:
@@ -177,7 +179,7 @@ def _read_import(source: ConfigurationFile, file: source_file.SourceFile) -> tup
             "Nothing was imported and the file was not changed. Fix it, then restart.",
         )
     source._migrate_config(parsed.config)
-    return parsed.config, source_file.digest(content)
+    return parsed.config, source_file.digest(content), parsed.notes
 
 
 @dataclass(frozen=True, eq=False)
@@ -188,7 +190,8 @@ class _Import:
     roles: int
     # The digest of the file, None for the defaults.
     sha256: str | None
-    # The SSE-C connections and the roles that can't be used, by name; logged once it is stored.
+    # The SSE-C connections, the roles that can't be used, and the settings whose 1.8 value differs
+    # from the written one; logged once it is stored.
     notes: tuple[str, ...]
 
 
@@ -196,7 +199,7 @@ def _prepare_import(
     source: ConfigurationFile, key_source: protection.KeySource, file: source_file.SourceFile, origin: str
 ) -> _Import:
     """Everything of an import that can be refused, and the key it needs. Writes nothing else."""
-    config, sha256 = _read_import(source, file)
+    config, sha256, carried = _read_import(source, file)
     try:
         first, notes = _first_document(
             source, config, key_source, keep_private_endpoints=origin != control_record.FRESH
@@ -208,7 +211,7 @@ def _prepare_import(
         raise
     except document.DocumentError as error:
         raise _not_stored(error) from None
-    return _Import(first, len(config["roles"]), sha256, notes)
+    return _Import(first, len(config["roles"]), sha256, (*carried, *notes))
 
 
 def _not_stored(error: document.DocumentError) -> document.OperatorRefusal:

@@ -44,7 +44,7 @@ class UpdateEnvironment(Protocol):
     def env_role_names(self) -> frozenset[str]: ...
     def default_lazy_loading(self) -> bool: ...
     def resolve_max_file_size(self, config: dict, /) -> int: ...
-    def resolve_max_client_load(self, config: dict, /) -> int: ...
+    def resolve_max_client_load(self, config: dict, /, *, env_fallback: bool = True) -> int: ...
     def resolve_move_max_objects(self, config: dict, /) -> int: ...
     def check_roles_encryption(self, roles: list, /) -> None: ...
     def check_changed_endpoints(self, roles: list, old_roles: list, /, *, compatible: bool) -> None: ...
@@ -529,8 +529,43 @@ def _prepare_mcp_settings(candidate: dict, old: dict, env: UpdateEnvironment) ->
             candidate[field] = old.get(field)
 
 
-def _prepare_settings(candidate: dict, old: dict, env: UpdateEnvironment) -> None:
-    """Every setting beside the roles and the sign-in: checked, normalized, omissions restored."""
+# The settings whose range or form ASM 1.x didn't enforce in a file (`legacy_settings`).
+_CARRIED_SETTINGS = (
+    "max_file_size",
+    "max_client_load",
+    "preview_text_extensions",
+    "upload_inline_extensions",
+    "password_min_length",
+    "password_min_uppercase",
+    "password_min_lowercase",
+    "password_min_digits",
+    "password_min_special",
+    "mcp_text_extensions",
+    "mcp_global_max_read_bytes",
+    "mcp_summary_max_keys",
+    "mcp_summary_prefix_scan_pages",
+    "mcp_list_page_size",
+    "mcp_list_max_page_size",
+)
+
+
+def _prepare_settings(candidate: dict, old: dict, env: UpdateEnvironment, accepted: dict | None = None) -> None:
+    """Every setting beside the roles and the sign-in: checked, normalized, omissions restored.
+
+    A value that is the same in `accepted` is kept as it is: one that a 1.x file brought in must
+    not stop an unrelated save.
+    """
+    accepted = accepted or {}
+    kept = {
+        name: candidate.pop(name)
+        for name in _CARRIED_SETTINGS
+        if name in candidate and name in accepted and same_json(candidate[name], accepted[name])
+    }
+    _check_settings(candidate, old, env)
+    candidate.update(kept)
+
+
+def _check_settings(candidate: dict, old: dict, env: UpdateEnvironment) -> None:
     try:
         _prepare_limits(candidate, old, env)
     except storage.InvalidLimitSetting as error:
@@ -568,8 +603,12 @@ def require_roles(new: dict) -> None:
         raise ConfigUpdateError(400, "Invalid config structure: 'roles' is required")
 
 
-def prepare_update(new: dict, old: dict, env: UpdateEnvironment, *, compatible: bool) -> ConfigUpdate:
+def prepare_update(
+    new: dict, old: dict, env: UpdateEnvironment, *, compatible: bool, accepted: dict | None = None
+) -> ConfigUpdate:
     """Prepare a save against one snapshot. A managed file has separate omission semantics.
+
+    `accepted`: settings that are valid as they are (`_prepare_settings`).
 
     `compatible`: the stored configuration may still use private storage endpoints without an
     explicit list. The caller guards the connection of an approved SSE-C role
@@ -588,7 +627,7 @@ def prepare_update(new: dict, old: dict, env: UpdateEnvironment, *, compatible: 
         raise ConfigUpdateError(422, str(error)) from None
     candidate.added_roles, candidate.removed_roles = role_name_changes(names, old, env.env_role_names())
 
-    _prepare_settings(candidate, old, env)
+    _prepare_settings(candidate, old, env, accepted)
 
     roles = candidate["roles"]
     try:
@@ -752,6 +791,8 @@ class Interchange:
     redacted: bool = False
     # Redacted only: roles whose source had a KMS key ID that the file leaves out.
     hidden_kms_roles: tuple[str, ...] = ()
+    # 1.x only: the settings whose effective value differs from the written one (`legacy_settings`).
+    notes: tuple[str, ...] = ()
 
 
 def _require_schema_version(value: Any) -> None:
@@ -1169,7 +1210,7 @@ def prepare_web_publication(
         _refuse_operator_settings(preserve_auth_fields(sent, old), old)
     except ValueError as error:
         raise ConfigUpdateError(422, str(error)) from None
-    update = _prepare_publication(sent, old, env, unavailable, old, compatible=compatible)
+    update = _prepare_publication(sent, old, env, unavailable, old, compatible=compatible, accepted=old)
     enforce_web_authority(update, old, locked)
     update["roles"] = without_env_roles(update["roles"], env.env_role_names(), old["roles"])
     return update
@@ -1183,12 +1224,14 @@ def prepare_console_publication(
     unavailable: Collection[str],
     defaults: dict,
     compatible: bool,
+    carried: dict | None = None,
 ) -> ConfigUpdate:
     """The settings an operator's file publishes: it replaces the stored ones as a whole.
 
     An omitted (or null) optional setting takes its documented default, an omitted role goes, an
     omitted role field is absent. Only a secret that is left out, blank or redacted is kept, for a
-    role of the same name. The other arguments and the errors are those of `prepare_web_publication`.
+    role of the same name. `carried`: the settings of a 1.x file, which keep the value 1.8 used.
+    The other arguments and the errors are those of `prepare_web_publication`.
     """
     require_roles(new)
     refuse_references(new)
@@ -1199,7 +1242,16 @@ def prepare_console_publication(
     # What a whole replacement may take from a stored role: its secrets, and the endpoint it already used.
     inherited = ("name", "type", "endpoint_url", *ROLE_SECRET_FIELDS)
     baseline = {**sent, "roles": [{key: role[key] for key in inherited if key in role} for role in old["roles"]]}
-    update = _prepare_publication(sent, old, env, unavailable, baseline, compatible=compatible, omissions_keep=False)
+    update = _prepare_publication(
+        sent,
+        old,
+        env,
+        unavailable,
+        baseline,
+        compatible=compatible,
+        accepted={**old, **(carried or {})},
+        omissions_keep=False,
+    )
     existing = {role["name"]: role for role in old["roles"]}
     update["roles"] = [_with_stored_connection(role, existing.get(role["name"])) for role in update["roles"]]
     update["roles"] = without_env_roles(update["roles"], env.env_role_names(), old["roles"])
@@ -1262,6 +1314,7 @@ def _prepare_publication(
     baseline: dict,
     *,
     compatible: bool,
+    accepted: dict,
     omissions_keep: bool = True,
 ) -> ConfigUpdate:
     """Validate `sent` over the stored settings `old`; `baseline` is what its omissions fall back to."""
@@ -1281,6 +1334,7 @@ def _prepare_publication(
         {**baseline, "roles": old_roles},
         env,
         compatible=compatible,
+        accepted=accepted,
     )
     for role in update["roles"]:
         # Not carried, so new or changed: it must be usable once its stored secret can be read. The

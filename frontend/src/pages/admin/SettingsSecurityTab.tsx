@@ -12,6 +12,7 @@ import type { UseFormReturnType } from "@mantine/form";
 import { OPERATOR_HINT } from "@/features/admin/configState";
 import type { AppConfig } from "@/types/api";
 import type { SettingsFormValues } from "./SettingsPage";
+import { storedRange } from "./storedRange";
 
 interface SettingsSecurityTabProps {
   form: UseFormReturnType<SettingsFormValues>;
@@ -41,8 +42,7 @@ export function SettingsSecurityTab({
       <NumberInput
         label="Minimum length"
         description="Set to 0 to disable"
-        min={0}
-        max={50}
+        {...storedRange(form, "password_min_length", 0, 50)}
         step={1}
         disabled={readOnly}
         {...form.getInputProps("password_min_length")}
@@ -50,8 +50,7 @@ export function SettingsSecurityTab({
       <NumberInput
         label="Minimum uppercase letters"
         description="Set to 0 to disable"
-        min={0}
-        max={50}
+        {...storedRange(form, "password_min_uppercase", 0, 50)}
         step={1}
         disabled={readOnly}
         {...form.getInputProps("password_min_uppercase")}
@@ -59,8 +58,7 @@ export function SettingsSecurityTab({
       <NumberInput
         label="Minimum lowercase letters"
         description="Set to 0 to disable"
-        min={0}
-        max={50}
+        {...storedRange(form, "password_min_lowercase", 0, 50)}
         step={1}
         disabled={readOnly}
         {...form.getInputProps("password_min_lowercase")}
@@ -68,8 +66,7 @@ export function SettingsSecurityTab({
       <NumberInput
         label="Minimum digits"
         description="Set to 0 to disable"
-        min={0}
-        max={50}
+        {...storedRange(form, "password_min_digits", 0, 50)}
         step={1}
         disabled={readOnly}
         {...form.getInputProps("password_min_digits")}
@@ -77,8 +74,7 @@ export function SettingsSecurityTab({
       <NumberInput
         label="Minimum special characters"
         description="Set to 0 to disable"
-        min={0}
-        max={50}
+        {...storedRange(form, "password_min_special", 0, 50)}
         step={1}
         disabled={readOnly}
         {...form.getInputProps("password_min_special")}

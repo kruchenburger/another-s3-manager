@@ -105,7 +105,8 @@ export function SettingsPage() {
     // works for any field added here later.
     validateInputOnChange: true,
     validate: {
-      max_client_load: (value) => {
+      max_client_load: (value): string | null => {
+        if (value === form.getInitialValues().max_client_load) return null;
         if (value < 1) return "Minimum is 1";
         if (value > 200000) return "Maximum is 200000";
         return null;
@@ -355,7 +356,11 @@ export function SettingsPage() {
           </Tabs.List>
 
           <Tabs.Panel value="general">
-            <SettingsGeneralTab form={form} readOnly={fieldsLocked} />
+            <SettingsGeneralTab
+              form={form}
+              readOnly={fieldsLocked}
+              maxFileSize={config.max_file_size}
+            />
           </Tabs.Panel>
 
           <Tabs.Panel value="security">
@@ -367,7 +372,11 @@ export function SettingsPage() {
           </Tabs.Panel>
 
           <Tabs.Panel value="mcp">
-            <SettingsMcpTab form={form} readOnly={fieldsLocked} />
+            <SettingsMcpTab
+              form={form}
+              readOnly={fieldsLocked}
+              maxReadBytes={config.mcp_global_max_read_bytes}
+            />
           </Tabs.Panel>
         </Tabs>
 

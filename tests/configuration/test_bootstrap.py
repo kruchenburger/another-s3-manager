@@ -266,7 +266,7 @@ INVALID = {
     "reference": json.dumps({"roles": [{**KEYED, "secret_access_key": "${STORE_SECRET}"}]}),
     "redacted": json.dumps({"schema_version": 2, "redacted": True, "roles": [TEAM]}),
     "version": json.dumps({"schema_version": 3, "roles": [TEAM]}),
-    "limit": json.dumps({"roles": [TEAM], "max_file_size": 12}),
+    "limit": json.dumps({"schema_version": 2, "roles": [TEAM], "max_file_size": 12}),
     "unsafe-encryption": json.dumps({"roles": [{**VAULT, "endpoint_url": "http://store.example.com"}]}),
 }
 
@@ -289,11 +289,43 @@ def test_an_invalid_file_is_never_imported(monkeypatch, origin, mode, case):
 
 
 def test_an_import_names_the_invalid_setting_and_normalizes_the_others(monkeypatch):
-    write(TEAM, password_min_length="12", mcp_list_page_size="many")
+    write(TEAM, schema_version=2, password_min_length="12", mcp_list_page_size="many")
     assert "cannot be imported: mcp_list_page_size must be 1..10000" in refusal(monkeypatch)
-    write(TEAM, password_min_length="12")
+    write(TEAM, schema_version=2, password_min_length="12")
     start(monkeypatch)
     assert config.load_config()["password_min_length"] == 12
+
+
+def test_a_1x_import_keeps_the_values_1_8_worked_with_and_the_page_saves_them(app_client, monkeypatch, caplog):
+    write(TEAM, move_max_objects=0)
+    assert "cannot be imported: move_max_objects has a value that ASM 1.8 could not use" in refusal(monkeypatch)
+    carried = {
+        "max_file_size": 512,
+        "max_client_load": 300_000,
+        "password_min_length": 60,
+        "mcp_list_page_size": 20_000,
+    }
+    write(TEAM, **{**carried, "max_file_size": "512"}, presigned_url_max_ttl=600)
+    with caplog.at_level(logging.WARNING):
+        start(monkeypatch)
+    notes = [record.getMessage() for record in caplog.records if "ASM 1.8" in record.getMessage()]
+    assert notes == [
+        "max_file_size is 512, as ASM 1.8 used it. The file has another value or none.",
+        "presigned_url_default_ttl is 600, as ASM 1.8 used it. The file has another value or none.",
+    ]
+
+    boss = users.create_user("boss", "hash", is_admin=True, must_change_password=False)
+    headers = authenticate(app_client, boss)
+    body = sent_back(app_client.get("/api/config").json())
+    assert carried.items() <= body.items()
+    saved = app_client.post("/api/config", json={**body, "disable_deletion": True}, headers=headers)
+    assert saved.status_code == 200, saved.text
+    stored = config.load_config()
+    assert carried.items() <= stored.items() and stored["disable_deletion"] is True
+    assert config.resolve_presigned_ttls(stored) == (600, 600)
+    # Another value outside the range is still refused.
+    refused = app_client.post("/api/config", json={**body, "max_file_size": 513}, headers=headers)
+    assert refused.status_code == 400 and "max_file_size" in refused.text
 
 
 def test_an_incomplete_role_is_imported_as_unavailable_and_completed_on_the_page(app_client, monkeypatch, caplog):

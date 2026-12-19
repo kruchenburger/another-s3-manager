@@ -263,7 +263,7 @@ call it and translate its error.
   botocore `provide-client-params` handler per client and scrubs KMS key IDs from error
   responses in an `after-call` handler; `verify=None` when checks are on, so `AWS_CA_BUNDLE`
   is honoured. Web routes and MCP tools carry no SSE code.
-  `config` → `storage` and `configuration.document` → `storage` / `accounts` are allowed imports
+  `config` → `storage` and `configuration.document` → `storage` / `accounts` and `configuration.legacy_settings` → `storage` are allowed imports
   (ignored edges in `access-no-adapters`). Limit values are resolved only by
   `config.py` (`resolve_max_file_size`, `resolve_presigned_ttls`,
   `resolve_max_client_load`, `resolve_global_read_cap`, `resolve_move_max_objects`).
@@ -326,8 +326,10 @@ call it and translate its error.
   remembers (`package-file`); `config.follow_source` then switches to the configured path, except for a managed
   installation that has no other file; `activate` forgets the package file once a usable one is configured.
   Every step may run again after an interruption, and an initialized configuration is never imported over.
-  An import keeps every grant. The settings of a file pass the checks of a web save
-  (`document.normalize_file_settings`), in managed mode too, and a wrong one refuses the file by name. An incomplete
+  An import keeps every grant. The settings of a schema-2 file pass the checks of a web save
+  (`document.normalize_file_settings`), in managed mode too, and a wrong one refuses the file by name. Those of a
+  1.x file keep the value 1.8.0 worked with, also outside today's range (`legacy_settings.carry_over`, with a log line
+  for each that differs from the text); a save accepts such a stored value while it is unchanged. An incomplete
   role doesn't refuse an import, as in 1.x: it is imported as unavailable and logged.
   `source_file.py` reads and classifies the file (missing, unreadable, read-only, writable are four different
   states) and retires exactly the imported content to `*.migrated.bak`, 0600, never over an older backup.

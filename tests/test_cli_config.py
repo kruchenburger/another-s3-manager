@@ -368,6 +368,8 @@ def test_validate_shows_the_change_and_writes_nothing(run, write):
         ('{"schema_version": 3, "roles": []}', (), "schema_version must be 2"),
         ('{"roles": []}', (), "Pass --legacy to confirm that."),
         ('{"schema_version": 2, "roles": [], "mcp_enabled": "no"}', (), "mcp_enabled must be boolean"),
+        ('{"schema_version": 2, "roles": [], "max_file_size": 512}', (), "max_file_size must be at least 1024"),
+        ('{"roles": [], "move_max_objects": 0}', ("--legacy",), "move_max_objects has a value that ASM 1.8"),
         ('{"schema_version": 2, "roles": []}', ("--legacy",), "Run the command without --legacy."),
         (
             '{"schema_version": 2, "roles": [{"name": "a", "type": "default", "description": "${HOME}"}]}',
@@ -388,6 +390,8 @@ def test_validate_shows_the_change_and_writes_nothing(run, write):
         "version",
         "legacy",
         "setting",
+        "small-limit",
+        "unusable-1x-setting",
         "not-legacy",
         "reference",
         "missing-variable",
@@ -405,7 +409,40 @@ def test_validate_reads_a_1x_file(run, write):
     assert "Roles added:      Team" in run("config", "validate", "--from", source, "--legacy").lines
 
 
+@pytest.mark.parametrize("options", [("--legacy",), ("--legacy", "--managed")], ids=["apply", "managed"])
+def test_validate_names_the_settings_of_a_1x_file_that_work_differently_than_written(run, write, options):
+    source = write({"roles": [TEAM], "max_file_size": 512, "max_client_load": "300000"})
+    result = run("config", "validate", "--from", source, *options)
+    assert result.err == "Warning: max_client_load is 300000, as ASM 1.8 used it. The file has another value or none.\n"
+    assert result.lines[-1] == "The configuration file is valid."
+
+
 # --- apply ---
+
+
+def test_apply_keeps_the_values_a_1x_file_had_in_1_8(run, write, tmp_path):
+    store(TEAM)
+    source = write(
+        {"roles": [TEAM], "max_file_size": "512", "mcp_list_page_size": 20_000, "presigned_url_max_ttl": 600}
+    )
+    result = run("config", "apply", "--from", source, "--legacy", "--if-generation", 3, "--yes")
+    assert "Warning: max_file_size is 512, as ASM 1.8 used it. The file has another value or none." in result.err
+    stored = stored_document()["config"]
+    assert (stored["max_file_size"], stored["mcp_list_page_size"]) == (512, 20_000)
+    assert (stored["presigned_url_default_ttl"], stored["presigned_url_max_ttl"]) == (600, 600)
+    # What is stored may come back through an export.
+    exported = tmp_path / "exported.json"
+    run("config", "export", "--output", exported, "--include-secrets", "--yes")
+    run("config", "apply", "--from", exported, "--if-generation", 4, "--yes")
+    assert stored_document()["config"]["max_file_size"] == 512
+
+
+def test_writing_a_default_down_is_no_changed_setting(run, write):
+    store(TEAM)
+    same = run("config", "validate", "--from", write(settings(TEAM, disable_deletion=False)))
+    assert "disable_deletion" not in same.out
+    changed = run("config", "validate", "--from", write(settings(TEAM, disable_deletion=True)))
+    assert any(line.startswith("Settings changed:") and line.endswith(" disable_deletion") for line in changed.lines)
 
 
 def test_apply_keeps_the_secrets_that_a_redacted_export_leaves_out(run, write, tmp_path, monkeypatch):

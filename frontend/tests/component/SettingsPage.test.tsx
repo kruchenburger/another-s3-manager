@@ -211,6 +211,47 @@ describe("SettingsPage", () => {
     expect(submitted.max_file_size).toBe(oddByteCount); // exact byte count preserved
   });
 
+  it("shows and keeps values below or above the range that a 1.x file brought in", async () => {
+    const stored = {
+      ...baseConfig,
+      max_file_size: 512,
+      max_client_load: 300000,
+      password_min_length: 60,
+      mcp_summary_max_keys: 2000000,
+    };
+    vi.mocked(getConfig).mockResolvedValue(stored);
+    vi.mocked(saveConfig).mockResolvedValue({ ok: true } as never);
+    renderPage();
+    expect(
+      await screen.findByText("Stored value: 512 bytes."),
+    ).toBeInTheDocument();
+    // Leaving a field must not move its value into the range.
+    const size = screen.getByLabelText("Max upload file size (MB)");
+    const load = screen.getByLabelText("Max client load", {
+      selector: "input",
+    });
+    const length = screen.getByLabelText("Minimum length");
+    const keys = screen.getByLabelText("Summary scan cap", {
+      selector: "input",
+    });
+    for (const field of [size, load, length, keys]) {
+      fireEvent.focus(field);
+      fireEvent.blur(field);
+    }
+    expect(size).toHaveValue("0");
+    expect(load).toHaveValue("300000");
+    fireEvent.click(screen.getByRole("switch", { name: /disable deletion/i }));
+    clickSaveSettings();
+    await waitFor(() => expect(saveConfig).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(saveConfig).mock.calls[0]![0]).toMatchObject({
+      max_file_size: 512,
+      max_client_load: 300000,
+      password_min_length: 60,
+      mcp_summary_max_keys: 2000000,
+      disable_deletion: true,
+    });
+  });
+
   it("renders error EmptyState when getConfig fails", async () => {
     vi.mocked(getConfig).mockRejectedValue(new Error("Server error"));
     renderPage();

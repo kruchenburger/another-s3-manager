@@ -15,7 +15,7 @@ from tests.test_web_user_lifecycle import authenticate
 from another_s3_manager import access, config, configuration, mcp_server
 from another_s3_manager.access import users
 
-SETTINGS = {"roles": [{"name": "Default", "type": "default"}], "max_file_size": 1024}
+SETTINGS = {"roles": [{"name": "Default", "type": "default"}], "max_file_size": 1000}
 UNAVAILABLE = "Configuration is temporarily unavailable. Try again after the operator restores it."
 
 
@@ -43,9 +43,9 @@ def confirm(snapshot):
 
 def test_an_operation_sees_one_generation_until_it_asks_again(stored):
     with config.operation():
-        assert size() == 1024
+        assert size() == 1000
         stored.change(max_file_size=2000)
-        assert size() == 1024
+        assert size() == 1000
         assert size(force_reload=True) == 2000
         assert size() == 2000
     stored.change(max_file_size=3000)
@@ -53,7 +53,7 @@ def test_an_operation_sees_one_generation_until_it_asks_again(stored):
 
 
 def test_without_an_operation_every_load_is_current(stored):
-    assert size() == 1024
+    assert size() == 1000
     stored.change(max_file_size=2000)
     assert size() == 2000
 
@@ -78,17 +78,17 @@ def test_a_publication_moves_its_own_operation_on(stored):
 
 def test_a_nested_operation_is_its_own(stored):
     with config.operation():
-        assert size() == 1024
+        assert size() == 1000
         stored.change(max_file_size=2000)
         with config.operation():
             assert size() == 2000
-        assert size() == 1024
+        assert size() == 1000
 
 
 def test_a_closed_operation_pins_nothing_in_a_copied_context(stored):
     """An MCP session task keeps the context of the request that started it."""
     with config.operation():
-        assert size() == 1024
+        assert size() == 1000
         kept = contextvars.copy_context()
     stored.change(max_file_size=2000)
     assert kept.run(size) == 2000
@@ -155,7 +155,7 @@ def test_a_snapshot_is_private_and_its_copies_are_still_checked(stored):
 def test_a_file_edit_is_visible_inside_an_operation(filed):
     """As in 1.8.0: pinning the file would delay a revocation."""
     with config.operation():
-        assert size() == 1024
+        assert size() == 1000
         config.CONFIG_FILE.write_text(json.dumps({**SETTINGS, "max_file_size": 22222}), encoding="utf-8")
         assert size() == 22222
 
@@ -209,7 +209,7 @@ def test_one_http_request_is_one_operation(app_client, stored):
 
     wrapped = main._ConfigurationOperation(endpoint)
     asyncio.run(wrapped({"type": "http"}, None, None))
-    assert seen == [1024, 1024] and size() == 2000
+    assert seen == [1000, 1000] and size() == 2000
 
 
 @pytest.mark.sqlite_only
@@ -222,9 +222,9 @@ def test_the_operation_covers_every_guard_and_middleware(app_client):
 
 def test_one_tool_call_is_one_operation(stored):
     with mcp_server._tool_call("list_roles"):
-        assert size() == 1024
+        assert size() == 1000
         stored.change(max_file_size=2000)
-        assert size() == 1024
+        assert size() == 1000
     assert size() == 2000
 
 

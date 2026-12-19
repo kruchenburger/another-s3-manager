@@ -159,12 +159,13 @@ forbidden_modules = [
 # Config also resolves role encryption through the pure Storage package root (ASM-85):
 # the same single exempt edge shape, a direct Access -> Storage import still breaks it.
 # The update rules config calls live in configuration.document, which uses the same two pure
-# packages; its two edges are exempt for the same reason.
+# packages; its two edges are exempt for the same reason, like the one of legacy_settings.
 ignore_imports = [
     "another_s3_manager.config -> another_s3_manager.accounts",
     "another_s3_manager.config -> another_s3_manager.storage",
     "another_s3_manager.configuration.document -> another_s3_manager.accounts",
     "another_s3_manager.configuration.document -> another_s3_manager.storage",
+    "another_s3_manager.configuration.legacy_settings -> another_s3_manager.storage",
 ]
 
 [[tool.importlinter.contracts]]
@@ -477,6 +478,7 @@ source_modules = [
 forbidden_modules = [
     "another_s3_manager.configuration.bootstrap",
     "another_s3_manager.configuration.document",
+    "another_s3_manager.configuration.legacy_settings",
     "another_s3_manager.configuration.protection",
     "another_s3_manager.configuration.service",
     "another_s3_manager.configuration.source_file",

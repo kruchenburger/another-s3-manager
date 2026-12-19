@@ -69,7 +69,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **`asm config`**: `status`, `validate`, `export`, `apply`, `set`, `approve-sse`,
-  `switch-mode`, `rekey`, `recover` and `prepare-rollback`.
+  `switch-mode`, `rekey`, `recover` and `prepare-rollback`. `status --json` gives the generation
+  as text, as the web API does.
 - **Two admins no longer overwrite each other.** A save over settings that somebody else has
   changed is refused, and the page says so.
 - **No buckets** is a choice of its own in the role form, next to All buckets and
@@ -89,11 +90,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   PostgreSQL and MySQL. Accounts, tokens and connected MCP apps are untouched, also when you go back.
 - One damaged or incomplete role makes only itself unavailable; the others keep working. The
   first start imports an incomplete role, names it in the log, and you complete it on the Roles page.
-- **Settings in a file are checked like settings saved in the browser**, at the import and in
-  managed mode: limits, password policy, extension lists, MCP settings and link validity. A
-  number written as text (`"12"`) is accepted. A value that the Settings page would refuse, `null`
-  included, stops the start before anything changes, and the message names the setting. 1.8
-  replaced some of them with a default.
+- **A configuration file from 1.x keeps the settings it had in 1.8.** In a file without
+  `schema_version`, a limit, password rule, extension list, MCP setting or link validity keeps the
+  value that 1.8 worked with, also one that the Settings page would refuse today, such as a file
+  size limit of 512 bytes. Where that value differs from what the file says (`null`, a number
+  written as text, a default link validity above the maximum), the log names the setting and the
+  value. Only what 1.8 could not work with is refused, such as `move_max_objects: 0` or a password
+  rule that isn't a number.
+- **A file with `"schema_version": 2` is checked like settings saved in the browser**, and the
+  message names a wrong setting.
+- A refused setting stops the first start before anything changes when the file is imported. In
+  managed mode ASM starts and answers 503 until the file is corrected; only unsafe role encryption
+  or an invalid role name stops that start.
 - Turning off writes via MCP also stops an upload, copy or delete that an agent has already started.
 - Settings that only the operator may change (`mcp_oauth`, `auth.oidc.email_linking`) are
   changed with `asm config set`, or in the managed file.
