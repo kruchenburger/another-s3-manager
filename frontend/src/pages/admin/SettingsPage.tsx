@@ -11,7 +11,7 @@ import {
 import { useForm } from "@mantine/form";
 import { notifications } from "@mantine/notifications";
 import { Download } from "lucide-react";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState, type FocusEvent } from "react";
 import {
   isManaged,
   isVersioned,
@@ -177,6 +177,34 @@ export function SettingsPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [config, revision]);
 
+  // An outage replaces the form with the error, and Retry brings the form back. Keyboard
+  // focus goes with them, unless it is somewhere else on the page.
+  const [tab, setTab] = useState<string | null>("general");
+  const formRef = useRef<HTMLFormElement>(null);
+  const retryRef = useRef<HTMLButtonElement>(null);
+  const editedField = useRef<string | null>(null);
+  const wasHidden = useRef(false);
+  const formHidden = config !== undefined && editor.error !== null;
+  useEffect(() => {
+    if (formHidden === wasHidden.current) return;
+    wasHidden.current = formHidden;
+    if (document.activeElement !== document.body) return;
+    if (formHidden) {
+      retryRef.current?.focus();
+      return;
+    }
+    const field = formRef.current?.querySelector<HTMLElement>(
+      `[data-path="${editedField.current}"]`,
+    );
+    const activeTab = formRef.current?.querySelector<HTMLElement>(
+      '[role="tab"][aria-selected="true"]',
+    );
+    (field ?? activeTab)?.focus();
+  }, [formHidden]);
+  const rememberField = (event: FocusEvent<HTMLFormElement>): void => {
+    editedField.current = event.target.getAttribute("data-path");
+  };
+
   if (editor.isLoading) return <ConfigLoading />;
 
   if (editor.error) {
@@ -185,6 +213,7 @@ export function SettingsPage() {
         title="Couldn't load settings"
         error={editor.error}
         onRetry={editor.retry}
+        retryRef={retryRef}
       />
     );
   }
@@ -315,12 +344,12 @@ export function SettingsPage() {
         </Alert>
       )}
 
-      <form onSubmit={onSubmit}>
+      <form ref={formRef} onSubmit={onSubmit} onFocus={rememberField}>
         {/* keepMounted: keeps inactive tab panels in the DOM so their inputs
             participate in the form, screen-readers can announce them, and
             React Testing Library can find them by label without a tab click.
             Field count is small (14 total), perf cost is negligible. */}
-        <Tabs defaultValue="general" keepMounted>
+        <Tabs value={tab} onChange={setTab} keepMounted>
           <Tabs.List>
             <Tabs.Tab value="general">General</Tabs.Tab>
             <Tabs.Tab value="security">Security</Tabs.Tab>

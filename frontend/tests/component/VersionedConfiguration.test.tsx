@@ -158,7 +158,7 @@ describe("settings with versions", () => {
 
   it("saves over the version it was loaded with", async () => {
     vi.mocked(getConfig).mockResolvedValue(stored());
-    vi.mocked(saveConfig).mockResolvedValue({ generation: "8" });
+    vi.mocked(saveConfig).mockResolvedValue({});
     await editAndSave();
     await waitFor(() => expect(saveConfig).toHaveBeenCalledTimes(1));
     const [config, generation] = vi.mocked(saveConfig).mock.calls[0]!;
@@ -214,7 +214,7 @@ describe("settings with versions", () => {
       stored({ generation: "8", max_client_load: 900 }),
     );
     vi.mocked(saveConfig).mockRejectedValueOnce(conflict());
-    vi.mocked(saveConfig).mockResolvedValue({ generation: "8" });
+    vi.mocked(saveConfig).mockResolvedValue({});
     const user = await editAndSave();
 
     const dialog = await screen.findByRole("dialog", {
@@ -243,11 +243,23 @@ describe("settings with versions", () => {
     expect(vi.mocked(saveConfig).mock.calls[1]![1]).toBe("8");
   });
 
-  it("goes on from the saved version even when reloading it fails", async () => {
-    vi.mocked(getConfig).mockResolvedValueOnce(stored());
+  it("goes on from what the server stored even when reloading it fails", async () => {
+    const withRules = (rules: unknown[]) =>
+      ({ oidc: { role_mapping: { rules } } }) as unknown as AppConfig["auth"];
+    const rule = { claim: "groups", value: "gone", roles: ["Gone"] };
+    vi.mocked(getConfig).mockResolvedValueOnce(
+      stored({ auth: withRules([rule]) }),
+    );
     vi.mocked(getConfig).mockRejectedValue(new TypeError("Failed to fetch"));
-    vi.mocked(saveConfig).mockResolvedValueOnce({ generation: "8" });
-    vi.mocked(saveConfig).mockResolvedValue({ generation: "9" });
+    // The server dropped a rule: sending it again would restore it.
+    vi.mocked(saveConfig).mockResolvedValueOnce({
+      config: stored({
+        generation: "8",
+        max_client_load: 500,
+        auth: withRules([]),
+      }),
+    });
+    vi.mocked(saveConfig).mockResolvedValue({});
     const user = await editAndSave();
     await waitFor(() => expect(getConfig).toHaveBeenCalledTimes(2));
     expect(await maxLoad()).toHaveValue("500");
@@ -260,6 +272,7 @@ describe("settings with versions", () => {
     const [config, generation] = vi.mocked(saveConfig).mock.calls[1]!;
     expect(generation).toBe("8");
     expect(config.max_client_load).toBe(600);
+    expect(config.auth).toEqual(withRules([]));
   });
 
   it("hides the form during an outage and brings the draft back with its own version", async () => {
@@ -268,7 +281,7 @@ describe("settings with versions", () => {
     vi.mocked(getConfig).mockResolvedValue(
       stored({ generation: "8", max_client_load: 900 }),
     );
-    vi.mocked(saveConfig).mockResolvedValue({ generation: "9" });
+    vi.mocked(saveConfig).mockResolvedValue({});
     const { user, client } = openWithClient("/admin/settings");
     const input = await maxLoad();
     await user.clear(input);
@@ -286,6 +299,31 @@ describe("settings with versions", () => {
     await user.click(screen.getByRole("button", { name: "Save settings" }));
     await waitFor(() => expect(saveConfig).toHaveBeenCalledTimes(1));
     expect(vi.mocked(saveConfig).mock.calls[0]![1]).toBe("7");
+  });
+
+  it("returns the keyboard to the edited field of its tab after an outage", async () => {
+    vi.mocked(getConfig).mockResolvedValueOnce(stored());
+    vi.mocked(getConfig).mockRejectedValueOnce(outage());
+    vi.mocked(getConfig).mockResolvedValue(stored());
+    const { user, client } = openWithClient("/admin/settings");
+    await user.click(await screen.findByRole("tab", { name: "MCP" }));
+    const pageSize = () =>
+      screen.findByLabelText(/Default list page size/, { selector: "input" });
+    const input = await pageSize();
+    await user.clear(input);
+    await user.type(input, "200");
+    void client.invalidateQueries();
+
+    const retry = await screen.findByRole("button", { name: "Retry" });
+    await waitFor(() => expect(retry).toHaveFocus());
+    await user.keyboard("{Enter}");
+    const restored = await pageSize();
+    await waitFor(() => expect(restored).toHaveFocus());
+    expect(restored).toHaveValue("200");
+    expect(screen.getByRole("tab", { name: "MCP" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
   });
 
   it("offers Retry instead of a form when the configuration can't be loaded", async () => {
@@ -357,7 +395,7 @@ describe("bucket access of a role", () => {
 
   it("asks before it takes every bucket away, and sends an empty list", async () => {
     vi.mocked(getConfig).mockResolvedValue(stored());
-    vi.mocked(saveConfig).mockResolvedValue({ generation: "8" });
+    vi.mocked(saveConfig).mockResolvedValue({});
     const user = open("/admin/roles/Files");
     await user.click(await screen.findByRole("radio", { name: "No buckets" }));
     const dialog = await screen.findByRole("dialog", {
@@ -392,7 +430,7 @@ describe("bucket access of a role", () => {
 
   it("sends null for every bucket", async () => {
     vi.mocked(getConfig).mockResolvedValue(stored());
-    vi.mocked(saveConfig).mockResolvedValue({ generation: "8" });
+    vi.mocked(saveConfig).mockResolvedValue({});
     const user = open("/admin/roles/Files");
     await user.click(await screen.findByRole("radio", { name: "All buckets" }));
     await user.click(screen.getByRole("button", { name: /^save/i }));
@@ -441,7 +479,7 @@ describe("roles with versions", () => {
 
   it("sends an unusable role back as received when another one is saved", async () => {
     vi.mocked(getConfig).mockResolvedValue(stored({ roles: [files, broken] }));
-    vi.mocked(saveConfig).mockResolvedValue({ generation: "8" });
+    vi.mocked(saveConfig).mockResolvedValue({});
     const user = open("/admin/roles/Files");
     const description = await screen.findByLabelText("Description");
     await user.clear(description);
@@ -457,6 +495,29 @@ describe("roles with versions", () => {
     });
   });
 
+  it("keeps a role waiting for approval after a save whose reload fails", async () => {
+    const waiting = {
+      ...approved,
+      available: false,
+      unavailable_code: "ROLE_OPERATOR_APPROVAL_REQUIRED",
+      sse_approved: false,
+    } as AppRole;
+    vi.mocked(getConfig).mockResolvedValueOnce(stored({ roles: [waiting] }));
+    vi.mocked(getConfig).mockRejectedValue(new TypeError("Failed to fetch"));
+    vi.mocked(saveConfig).mockResolvedValue({
+      config: stored({
+        generation: "8",
+        roles: [{ ...waiting, description: "edited" }],
+      }),
+    });
+    const user = open("/admin/roles/Sealed");
+    await user.type(await screen.findByLabelText("Description"), "edited");
+    await user.click(screen.getByRole("button", { name: /^save/i }));
+    await waitFor(() => expect(getConfig).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText("edited")).toBeInTheDocument();
+    expect(screen.getByText("Operator approval required")).toBeInTheDocument();
+  });
+
   it("shows why a role can't be used; one of an unknown type can only be deleted", async () => {
     vi.mocked(getConfig).mockResolvedValue(stored({ roles: [broken] }));
     open("/admin/roles");
@@ -468,7 +529,7 @@ describe("roles with versions", () => {
 
   it("lets only the three open fields of an approved connection change", async () => {
     vi.mocked(getConfig).mockResolvedValue(stored({ roles: [approved] }));
-    vi.mocked(saveConfig).mockResolvedValue({ generation: "8" });
+    vi.mocked(saveConfig).mockResolvedValue({});
     const user = open("/admin/roles/Sealed");
     expect(
       await screen.findByText(/The operator approved this connection/),

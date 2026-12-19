@@ -1,3 +1,4 @@
+import type { Ref } from "react";
 import { Alert, Button, Stack, Text } from "@mantine/core";
 import { EmptyState } from "@/components/EmptyState/EmptyState";
 import {
@@ -77,10 +78,12 @@ export function ConfigErrorState({
   title,
   error,
   onRetry,
+  retryRef,
 }: {
   title: string;
   error: unknown;
   onRetry: () => void;
+  retryRef?: Ref<HTMLButtonElement>;
 }) {
   return (
     <EmptyState
@@ -89,7 +92,9 @@ export function ConfigErrorState({
       description={getErrorMessage(error)}
       cta={
         getErrorCode(error)?.startsWith("CONFIG_") ? (
-          <Button onClick={onRetry}>Retry</Button>
+          <Button ref={retryRef} onClick={onRetry}>
+            Retry
+          </Button>
         ) : undefined
       }
     />
