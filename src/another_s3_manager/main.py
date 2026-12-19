@@ -19,7 +19,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
-from typing import Annotated, Any, Dict, Literal, Optional
+from typing import Annotated, Any, Dict, Literal, NoReturn, Optional
 from urllib.parse import parse_qsl
 
 from alembic import command as command  # Preserve the main.command.upgrade patch point.
@@ -78,7 +78,7 @@ from another_s3_manager.auth import (
     set_session_cookie,
     verify_csrf_token,
 )
-from another_s3_manager.config import load_config, resolve_max_file_size, resolve_presigned_ttls, save_config
+from another_s3_manager.config import load_config, resolve_max_file_size, resolve_presigned_ttls
 from another_s3_manager.constants import (
     APP_DESCRIPTION,
     APP_NAME,
@@ -87,6 +87,8 @@ from another_s3_manager.constants import (
     PASSWORD_SET_VIA_UI,
     PRESIGNED_STS_WARNING_THRESHOLD,
     STATIC_DIR,
+    LocationError,
+    resolve_data_dir,
 )
 from another_s3_manager.errors import (
     MoveError,
@@ -137,6 +139,13 @@ from another_s3_manager.utils import (
     sanitize_bucket_name,
     validate_password,
 )
+
+# Before anything looks for its files: a wrong data directory would start an empty ASM beside the real one.
+try:
+    resolve_data_dir()
+except LocationError as e:
+    print(f"ERROR: {e}")
+    sys.exit(1)
 
 # Validate required environment variables at startup
 try:
@@ -286,15 +295,6 @@ def run_startup_tasks() -> None:
     # served; names, booleans and enumerated settings only are logged, never a secret.
     refuse_invalid_s3manager_env()  # already passed at import; repeated for a changed environment
     compat = config_module.env_bootstrap()
-    try:
-        schema.check_startup_database()
-        # Refuses stored names a server engine cannot hold; roles are re-read below.
-        access_service.startup_roles()
-    except (schema.DatabaseStartupError, config_module.StoredNameInvalid) as error:
-        logger.critical("%s", str(error))
-        raise SystemExit(1) from None
-    except (config_module.ConfigInvalid, ValueError):
-        pass  # Other invalid content retains the normal ConfigInvalid handling.
     if compat.active:
         for line in compat.warnings:
             logger.warning("s3manager environment: %s", line)
@@ -303,8 +303,11 @@ def run_startup_tasks() -> None:
             len(compat.roles),
             ", ".join(role["name"] for role in compat.roles),
         )
-    _check_and_log_role_settings()
-    refuse_invalid_role_encryption()
+    try:
+        config_module.storage_endpoint_policy(compatible=False)
+    except ValueError as error:
+        logger.critical("%s", str(error))
+        raise SystemExit(1) from None
 
     # Sub-path hosting (ASM-86): an invalid BASE_PATH/ROOT_URL, or PUBLIC_URL outside the
     # base with SSO on, stops startup naming the variable.
@@ -314,7 +317,19 @@ def run_startup_tasks() -> None:
         install_access_log_filter(base_path)  # replaces the step-0 filter: /teamx/health is noise too
     _refuse_public_url_outside_base(base_path)
 
-    # 1. DB migrations — must complete before any request hits a model
+    # 1. Location, source and schema. A source that can't be imported is refused before the schema
+    #    changes, so the previous release can still start.
+    try:
+        resolve_data_dir()
+        schema.check_startup_database()
+        access_service.check_startup_issuer()
+        if (recorded := _recorded_mode()) is not None:
+            config_module.check_startup(recorded)
+    except (LocationError, schema.DatabaseStartupError, config_module.StoredNameInvalid) as error:
+        logger.critical("%s", str(error))
+        raise SystemExit(1) from None
+    except config_module.DocumentError as error:
+        _refuse_configuration(error)
     try:
         _run_alembic_upgrade()
     except schema.DatabaseStartupError as error:
@@ -324,7 +339,25 @@ def run_startup_tasks() -> None:
         logger.critical("alembic upgrade failed", exc_info=True)
         raise
 
-    # 2. Legacy JSON → SQLite migration (idempotent)
+    # 2. The configuration authority: follow the recorded one, or record it and import the 1.x file.
+    try:
+        config_module.activate(clear_s3_clients_cache)
+    except config_module.DocumentError as error:
+        _refuse_configuration(error)
+    except config_module.ConfigInvalid as error:
+        logger.critical("The stored configuration can't be used: %s", str(error))
+        raise SystemExit(1) from None
+    try:
+        access_service.startup_roles()
+    except config_module.StoredNameInvalid as error:
+        logger.critical("%s", str(error))
+        raise SystemExit(1) from None
+    except config_module.ConfigInvalid:
+        pass  # Other invalid content keeps answering with the reason until it is fixed.
+    _check_and_log_role_settings()
+    refuse_invalid_role_encryption()
+
+    # 3. Legacy JSON → SQLite migration (idempotent)
     try:
         from another_s3_manager.migration import migrate_json_if_needed
 
@@ -347,17 +380,23 @@ def run_startup_tasks() -> None:
     _report_dangling_role_grants()
     _warn_default_placeholder_yielded()
 
-    # 3. One-time migration: legacy global config.default_role → per-user records
+    # 4. One-time migration: legacy global config.default_role → per-user records
     try:
         _migrate_legacy_default_role()
     except Exception:
         logger.warning("Legacy default_role migration failed; continuing startup", exc_info=True)
 
-    # 4. Admin password: env sync, then the default-password warning.
+    # 5. The configuration and the accounts are both adopted now: rename the imported file.
+    try:
+        config_module.retire_imported_source()
+    except (config_module.ConfigInvalid, config_module.DocumentError) as error:
+        logger.warning("The imported configuration file could not be retired; the next start tries again: %s", error)
+
+    # 6. Admin password: env sync, then the default-password warning.
     #    The sync runs unconditionally — it is a no-op unless the environment governs the
     #    admin password (users.password_set_via == "env") or the operator explicitly set
     #    ADMIN_PASSWORD_FORCE. It also performs the one-time classification of rows that
-    #    predate the provenance column. Placed after steps 1-3 so the password_set_via
+    #    predate the provenance column. Placed after steps 1-4 so the password_set_via
     #    column exists and a legacy-JSON-migrated admin row is present before it runs.
     try:
         sync_admin_password_from_env()
@@ -382,22 +421,40 @@ def run_startup_tasks() -> None:
         )
 
 
-def _check_and_log_role_settings() -> None:
-    """Validate the operator policy independently of the current file contents."""
+def _recorded_mode() -> str | None:
+    """The configuration mode this database records; None when the schema step has to explain a problem."""
     try:
-        policy = config_module.storage_endpoint_policy()
-    except ValueError as error:
-        logger.critical("%s", str(error))
-        sys.exit(1)
+        recorded = schema.database_status().configuration
+    except schema.DatabaseStartupError:
+        return None
+    return "uninitialized" if recorded is None else recorded.mode
 
+
+def _refuse_configuration(error: "config_module.DocumentError") -> NoReturn:
+    logger.critical("%s", error.reason)
+    raise SystemExit(1) from None
+
+
+def _check_and_log_role_settings() -> None:
+    """What an operator should know about the roles after this start. Refuses nothing."""
     try:
-        roles = load_config(force_reload=True).get("roles", [])
-    except (config_module.ConfigInvalid, ValueError):
-        return  # every config read answers with the reason until the file is fixed
+        config = load_config(force_reload=True)
+        policy = config_module.storage_endpoint_policy()
+    except config_module.ConfigInvalid as error:
+        logger.error("The configuration can't be used, so ASM answers with errors until it is fixed: %s", error)
+        return
+    roles = config.get("roles", [])
+    unavailable = getattr(config, "unavailable_roles", {})
+    for name, (_, reason) in unavailable.items():
+        logger.warning("role '%s' is unavailable: %s", name, reason)
+    if policy.strict:
+        for line in config_module.refused_endpoints(roles):
+            logger.warning("Storage endpoint policy: strict mode. %s", line)
     if not policy.strict and (origins := config_module.storage_endpoint_inventory(roles)):
         logger.warning(
-            "Storage endpoint policy: compatible mode. A web admin can point a role at any private or loopback address. "
-            "Roles in config.json use these endpoints: %s. "
+            "Storage endpoint policy: compatible mode. Access to private and loopback addresses was preserved during "
+            "the upgrade, not approved: a web admin can point a role at any of them. "
+            "Roles use these endpoints: %s. "
             "Check each one. To allow private and loopback destinations only for origins you trust, "
             "list those origins in ASM_ALLOWED_STORAGE_ORIGINS.",
             ", ".join(origins),
@@ -412,7 +469,7 @@ def _check_and_log_role_settings() -> None:
         if summary is not None:
             logger.info("role '%s': server-side encryption %s", role.get("name"), summary)
     # Fail closed per role: the instance starts, that role refuses its S3 requests.
-    for name, variable in config_module.missing_sse_keys(roles):
+    for name, variable in config_module.missing_sse_keys([r for r in roles if r.get("name") not in unavailable]):
         logger.warning(
             "role %s: SSE-C key variable %s is not set; the role refuses its S3 requests until it is set "
             "(exactly 32 bytes) and ASM restarts",
@@ -422,7 +479,7 @@ def _check_and_log_role_settings() -> None:
 
 
 def refuse_invalid_role_encryption() -> None:
-    """Stop with one CRITICAL line when a config.json role's encryption is unsafe or malformed.
+    """Stop with one CRITICAL line when the encryption of a role in a managed file is unsafe or malformed.
 
     A missing key is only a warning (`_check_and_log_role_settings`); that role refuses its requests.
 
@@ -431,9 +488,9 @@ def refuse_invalid_role_encryption() -> None:
     a string so the log redaction filter sees the final text.
     """
     try:
-        config_module.check_file_roles_encryption_at_startup()
+        config_module.check_managed_roles_encryption()
     except ValueError as error:
-        logger.critical("config.json: %s", str(error))
+        logger.critical("The managed configuration file: %s", str(error))
         sys.exit(1)
 
 
@@ -481,8 +538,14 @@ async def lifespan(app_: FastAPI):
         # Hosts other than serve() (an ASGI server CLI, tests): a refusal propagates as usual.
         run_startup_tasks()
     log_cookie_mode()
-    oidc_settings = access_service.oidc_startup(load_config(force_reload=True))
-    oauth_root_paths = access_service.mcp_oauth_root_paths(load_config())
+    try:
+        startup_config = load_config(force_reload=True)
+    except config_module.ConfigInvalid:
+        # Already logged. The process stays up and answers with the reason; what the environment
+        # alone decides about SSO is still checked, so a corrected file needs no restart.
+        startup_config = {}
+    oidc_settings = access_service.oidc_startup(startup_config)
+    oauth_root_paths = access_service.mcp_oauth_root_paths(startup_config)
     if oauth_root_paths:
         logger.info(
             "MCP OAuth is on under a base path: the reverse proxy must route %s and %s from the host root to ASM",
@@ -784,6 +847,8 @@ _CONFIG_ERROR_STATUS = {
     "CONFIG_PRECONDITION_INVALID": 400,
     "CONFIG_CONFLICT": 412,
     "CONFIG_TOO_LARGE": 413,
+    "CONFIG_MANAGED": 403,
+    "CONFIG_INTERPOLATION_FORBIDDEN": 422,
     "CONFIG_VERSION_UNSUPPORTED": 422,
     "CONFIG_VERSION_REQUIRED": 422,
     "CONFIG_OPERATOR_ONLY": 422,
@@ -804,13 +869,9 @@ async def config_document_handler(request: Request, exc: config_module.DocumentE
     return JSONResponse(status_code=_CONFIG_ERROR_STATUS.get(exc.code, 500), content={"detail": detail})
 
 
-def _is_stored_config_save(method: str, path: str) -> bool:
-    return method == "POST" and path == "/api/config" and config_module.is_stored_in_database()
-
-
 @app.exception_handler(RequestValidationError)
 async def request_validation_handler(request: Request, exc: RequestValidationError):
-    if _is_stored_config_save(request.method, request.url.path):
+    if request.method == "POST" and request.url.path == "/api/config":
         # The only thing FastAPI checks on this route is that the body is a JSON object.
         return await config_document_handler(
             request, config_module.DocumentError("CONFIG_INVALID_JSON", "the body is not a JSON object")
@@ -900,7 +961,7 @@ class _RequestBodyLimit:
         self.max_bytes = max_bytes
 
     def _too_large(self, scope):
-        if _is_stored_config_save(scope["method"], scope["path"]):
+        if scope["method"] == "POST" and scope["path"] == "/api/config":
             error = config_module.DocumentError("CONFIG_TOO_LARGE", "the request body is too large")
             return JSONResponse(
                 status_code=413, content={"detail": {"code": error.code, "message": error.public_message()}}
@@ -1096,7 +1157,7 @@ def _check_metrics_auth(request: Request) -> None:
 
 # Scrape-time callbacks. Computing at scrape time (rather than hooking every
 # mutation) means the gauge can never drift out of sync with its source of truth
-# (the database, or config.json for roles_gauge).
+# (the database, or the configuration for roles_gauge).
 auth_bans_active.set_function(lambda: float(len(load_bans())))
 mcp_active_tokens.set_function(lambda: float(access_service.count_active_tokens()))
 users_gauge.set_function(lambda: float(count_users()))
@@ -1129,8 +1190,8 @@ def _migrate_legacy_default_role() -> None:
     Runs at startup. Idempotent. Only updates users whose `default_role IS NULL`
     AND who have the legacy role in their `allowed_roles`. Skips silently if
     config has no legacy default. After this migration, `config.default_role`
-    is silently ignored on read (the field may still appear in config.json on
-    disk — that's fine, harmless legacy data).
+    is silently ignored on read (the imported or managed settings may still carry
+    it — that's fine, harmless legacy data).
     """
     from another_s3_manager import users  # avoid circular imports
 
@@ -2101,17 +2162,20 @@ def _set_config_version(response: Response, generation: int) -> None:
     response.headers["Cache-Control"] = "no-store"
 
 
-def _stored_config_fields(config: Dict[str, Any], *, admin: bool) -> Dict[str, Any]:
-    """What GET /api/config adds when the settings are stored in the database."""
-    fields: Dict[str, Any] = {"schema_version": 2, "generation": str(config.authority.value)}
+def _config_state_fields(stored: Any, generation: int | None, *, admin: bool) -> Dict[str, Any]:
+    """Which configuration GET /api/config shows. A managed file has no generation: nobody saves over it."""
+    fields: Dict[str, Any] = {"schema_version": 2, "generation": None if generation is None else str(generation)}
     if admin:
         strict = config_module.storage_endpoint_policy().strict
-        kept_private_access = config.stored.endpoint_exception and not strict
+        kept_private_access = not strict and (stored is None or stored.endpoint_exception)
         fields["configuration"] = {
-            "mode": "database",
+            "mode": "managed" if stored is None else "database",
             "endpoint_policy": "strict" if strict else "compatible",
-            "key_state": config.stored.key_state,
-            "warnings": ["ENDPOINT_COMPATIBILITY"] if kept_private_access else [],
+            "key_state": "not-needed" if stored is None else stored.key_state,
+            "warnings": [
+                *(["ENDPOINT_COMPATIBILITY"] if kept_private_access else []),
+                *config_module.source_warnings(),
+            ],
         }
     return fields
 
@@ -2132,9 +2196,10 @@ async def get_config(
 def _config_view(config: Dict[str, Any], current_user: Dict[str, Any]) -> Dict[str, Any]:
     """The settings as this user may see them: what GET answers, and POST for what it has just stored."""
     is_admin = current_user.get("is_admin", False)
-    # Only a stored configuration has a version and roles that can be unavailable.
+    # Only a stored configuration has a generation and roles that can be unavailable.
     stored = getattr(config, "stored", None)
-    version_fields = {} if stored is None else _stored_config_fields(config, admin=is_admin)
+    generation = None if stored is None else config.authority.value
+    version_fields = _config_state_fields(stored, generation, admin=is_admin)
 
     # Check if deletion is disabled (from environment variable or config)
     disable_deletion = config_module.is_deletion_disabled(config)
@@ -2174,12 +2239,8 @@ def _config_view(config: Dict[str, Any], current_user: Dict[str, Any]) -> Dict[s
         if role.get("name") in env_role_names:
             # Response-only, like is_read_only: the SPA leaves these roles out of saves.
             sanitized["managed_by_env"] = True
-        elif config_module.sse_key_from_env(role):
-            # Response-only: the SSE-C key is in the environment, so the Roles form locks
-            # the connection fields (the save rule refuses changing them anyway).
-            sanitized["sse_key_from_env"] = True
+        sanitized["available"] = unavailable is None
         if stored is not None:
-            sanitized["available"] = unavailable is None
             if unavailable is not None:
                 sanitized["unavailable_code"] = unavailable[0]
             if is_admin:
@@ -2191,7 +2252,6 @@ def _config_view(config: Dict[str, Any], current_user: Dict[str, Any]) -> Dict[s
 
     # If user is admin, return config but without credentials
     if is_admin:
-        from another_s3_manager.config import is_config_writable
         from another_s3_manager.constants import get_data_dir
 
         # default_role removed from config in Phase 6a-4 (now per-user via /api/me).
@@ -2217,7 +2277,7 @@ def _config_view(config: Dict[str, Any], current_user: Dict[str, Any]) -> Dict[s
             "preview_text_extensions": config.get("preview_text_extensions", []),
             "upload_inline_extensions": config.get("upload_inline_extensions", []),
             "data_dir": str(get_data_dir()),  # Return current DATA_DIR value (read-only)
-            "is_read_only": stored is None and not is_config_writable(),
+            "is_read_only": stored is None,  # the operator's file is never written
             "password_min_length": config.get("password_min_length", 0),
             "password_min_uppercase": config.get("password_min_uppercase", 0),
             "password_min_lowercase": config.get("password_min_lowercase", 0),
@@ -2299,7 +2359,7 @@ async def export_config(current_user: Dict[str, Any] = Depends(get_current_user)
     )
 
 
-async def _publish_stored_config(request: Request, response: Response, actor: Dict[str, Any]) -> Dict[str, Any]:
+async def _publish_config(request: Request, response: Response, actor: Dict[str, Any]) -> Dict[str, Any]:
     """Save the settings into the database, if they are still the ones named by `If-Match`."""
     expected = _expected_generation(request)
     # Read again from the raw body: FastAPI's parser accepts repeated keys and NaN.
@@ -2334,56 +2394,14 @@ async def update_config(
     csrf_verified: bool = Depends(verify_csrf_token),
     response: Response = None,
 ):
-    """Update configuration (admin only)"""
+    """Save the settings (admin only). In managed mode the operator's file is the only way to change them."""
     # Only admins can update config
     if not current_user.get("is_admin", False):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail="Admin privileges required to update configuration"
         )
 
-    if config_module.is_stored_in_database():
-        return await _publish_stored_config(request, response, current_user)
-
-    # Check if config is read-only
-    from another_s3_manager.config import is_config_writable
-
-    if not is_config_writable():
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="The application does not have write access to the configuration file (e.g., mounted as read-only from Kubernetes ConfigMap). Configuration management must be handled externally.",
-        )
-
-    try:
-        removed_rules = config_module.apply_config_update(
-            config,
-            load=load_config,
-            save=save_config,
-            prune=users_module.prune_role_grants,
-            clear_clients=clear_s3_clients_cache,
-            log=logger,
-        )
-        return {
-            "message": "Configuration updated successfully",
-            "removed_mapping_rules": list(removed_rules),
-        }
-    except config_module.ConfigUpdateError as error:
-        raise HTTPException(error.status_code, detail=error.detail) from None
-    except config_module.GrantPruningError as error:
-        raise HTTPException(
-            status_code=500,
-            detail={"code": "INTERNAL", "message": "Failed to update config - see server logs"},
-        ) from error
-    except PermissionError as e:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
-    except (HTTPException, config_module.DocumentError):
-        raise
-    except Exception as e:
-        config_module.reraise_config_invalid(e)
-        logger.exception("Unexpected error in update_config")
-        raise HTTPException(
-            status_code=500,
-            detail={"code": "INTERNAL", "message": "Failed to update config — see server logs"},
-        ) from e
+    return await _publish_config(request, response, current_user)
 
 
 def _s3_error_to_http(error: S3OperationError) -> HTTPException:

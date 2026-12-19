@@ -20,7 +20,7 @@ from sqlalchemy import URL, Connection, Engine, create_engine, event, make_url, 
 from sqlalchemy.exc import ArgumentError
 from sqlalchemy.orm import Session, sessionmaker
 
-from another_s3_manager.constants import SQLITE_JOURNAL_MODE, get_db_path, peek_db_path
+from another_s3_manager.constants import SQLITE_JOURNAL_MODE, LocationError, get_db_path, peek_db_path
 
 logger = logging.getLogger(__name__)
 
@@ -179,7 +179,10 @@ def resolve_database_url(*, read_only: bool = False, override: str | None = None
     if not raw:
         if require_target:
             raise DatabaseError("No target database: set DATABASE_URL or pass --to.")
-        return URL.create("sqlite", database=str(peek_db_path() if read_only else get_db_path()))
+        try:
+            return URL.create("sqlite", database=str(peek_db_path() if read_only else get_db_path()))
+        except LocationError as error:
+            raise DatabaseError(str(error)) from None
     body, _, query = raw.partition("?")
     scheme, sep, rest = body.partition("://")
     if not sep or not re.fullmatch(r"[a-zA-Z][\w.-]*(?:\+[\w.-]+)?", scheme) or not raw.isprintable():
@@ -512,7 +515,7 @@ def get_engine(*, for_startup: bool = False, existing: bool = False) -> Engine:
     """Lazy-initialize the module-level engine. Thread-safe via double-checked locking.
 
     `existing`: the caller has seen that the database exists, so locating it must not create a
-    directory or load (and migrate) config.json.
+    directory.
     """
     global _engine, _SessionLocal
     # Initialize with the exact URL checked before Access runs, without reopening the secret file.

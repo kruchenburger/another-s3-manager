@@ -131,8 +131,7 @@ def validate_new_username(username: str) -> None:
 
 def stored_name_problem(name: str) -> str | None:
     """Return a diagnostic suffix for an existing role or issuer on a server database."""
-    # Resolving the default SQLite path can itself load config. Never initialize
-    # the engine from inside that load. Startup rechecks the effective names.
+    # Never connect from inside a configuration load. Startup rechecks the effective names.
     engine = database._engine
     if engine is None or engine.dialect.name == "sqlite":
         return None
@@ -143,15 +142,20 @@ def stored_name_problem(name: str) -> str | None:
     return None
 
 
-def startup_roles() -> list[dict]:
-    """Resolve the dialect outside publication locks, then check the effective startup snapshot."""
-    from another_s3_manager.config import StoredNameInvalid, load_config
+def check_startup_issuer() -> None:
+    """Resolve the dialect outside publication locks, then check the one stored name the environment supplies."""
+    from another_s3_manager.config import StoredNameInvalid
 
     database.get_engine()
-    # OIDC_ISSUER comes from the environment only. Check it before loading
-    # config.json so invalid file content cannot hide the stored-name limit.
     if problem := stored_name_problem(os.environ.get("OIDC_ISSUER", "")):
         raise StoredNameInvalid(f"OIDC_ISSUER {problem}")
+
+
+def startup_roles() -> list[dict]:
+    """Check the effective startup snapshot against what the database can store."""
+    from another_s3_manager.config import StoredNameInvalid, load_config
+
+    check_startup_issuer()
     roles = load_config(force_reload=True).get("roles", [])
     for role in roles:
         name = role.get("name")

@@ -1,8 +1,9 @@
 """Loading, caching and publishing the configuration, and the snapshot every operation works with.
 
-The authority is `config.json`, or the database rows once the `config` module holds a
-`DatabaseConfiguration` (nothing sets one at runtime yet). Whatever the authority, callers get a
-`Snapshot`, and a write that depends on it calls `Snapshot.recheck` inside its transaction.
+The authority is the database rows while the `config` module holds a `DatabaseConfiguration`, else
+the operator's managed file, which is only ever read (`bootstrap` decides at startup). Whatever the
+authority, callers get a `Snapshot`, and a write that depends on it calls `Snapshot.recheck` inside
+its transaction.
 
 Lock order: `access.role_grants_lock`, then the configuration lock, then the database writer.
 `recheck` runs under the writer, so it takes no lock.
@@ -11,7 +12,6 @@ Lock order: `access.role_grants_lock`, then the configuration lock, then the dat
 import json
 import logging
 import os
-import tempfile
 import threading
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
@@ -28,6 +28,13 @@ from sqlalchemy.orm import Session
 
 from another_s3_manager import access, control_record, database
 from another_s3_manager.configuration import document, protection
+from another_s3_manager.configuration.source_file import (
+    PLAINTEXT_LEFT,
+    file_identity,
+    os_problem,
+    plaintext_leftovers,
+    read_operator_file,
+)
 from another_s3_manager.models import AppConfig
 from another_s3_manager.secret_files import create_secret_file
 
@@ -35,40 +42,33 @@ from another_s3_manager.secret_files import create_secret_file
 logger = logging.getLogger("another_s3_manager.config")
 
 
-class GrantPruningError(Exception):
-    """Publication stopped before a new role could inherit grants."""
-
-
 class ConfigurationFile(document.UpdateEnvironment, Protocol):
-    """The file, its published cache and the setting resolvers, all owned by the `config` module.
+    """The file, its published settings and the setting resolvers, all owned by the `config` module.
 
     Every attribute is read at use and never copied here, so the state has one owner and
-    replacing a name on `config` (the file path, the cache, `is_config_writable`,
-    `load_config`) takes effect in this module.
+    replacing a name on `config` (the file path, `load_config`) takes effect in this module.
     """
 
     CONFIG_FILE: Path
-    _config_cache: Dict[str, Any]
-    _config_mtime: int
-    _config_size: int
-    # A published configuration and the exact file content it came from.
-    _config_parsed: tuple[Dict[str, Any], bytes] | None
-    # Advances when a load or save publishes changed content; never stored.
+    # The managed file as it was loaded last; None until that worked, and again after it failed.
+    _managed: "ManagedFile | None"
+    # Advances when a load publishes changed content or the file becomes unusable; never stored.
     _config_revision: int
-    # The database authority, or None while config.json is the authority.
+    # The database authority, or None while the managed file is the authority.
     _database_configuration: "DatabaseConfiguration | None"
-    # Serializes save and reload (file I/O + cache/mtime publication) across threads.
+    # Serializes reloads and publications across threads.
     _config_lock: AbstractContextManager
 
     def load_config(self, force_reload: bool = False) -> Dict[str, Any]: ...
-    def is_config_writable(self) -> bool: ...
     def storage_endpoint_policy(self) -> Any: ...  # accounts.EndpointPolicy
+    def customer_key_problem(self, role: Dict[str, Any], /) -> str | None: ...
     def _get_default_config(self) -> Dict[str, Any]: ...
     def _migrate_config(self, config: Dict[str, Any], /) -> bool: ...
 
 
 class Authority(NamedTuple):
-    """Which configuration a snapshot shows: the file's process-local revision or the stored generation."""
+    """Which configuration a snapshot shows: "managed" and the file's process-local revision, or
+    "database" and the stored generation."""
 
     mode: str
     value: int
@@ -91,8 +91,8 @@ class Snapshot(dict[str, Any]):
 
     Every caller reads it as the plain dictionary it always was. `authority` and
     `unavailable_roles` (role name -> stable code and safe reason) live beside the content, so
-    nothing stored or sent back can supply them, and so does `stored`, which is None while
-    `config.json` is the authority. A plain `dict(snapshot)` has none of them.
+    nothing stored or sent back can supply them, and so does `stored`, which is None for a
+    managed file. A plain `dict(snapshot)` has none of them.
     """
 
     def __init__(
@@ -126,133 +126,157 @@ class Snapshot(dict[str, Any]):
 def load(source: ConfigurationFile, force_reload: bool = False) -> Dict[str, Any]:
     """The effective configuration from the current authority."""
     stored = source._database_configuration
-    return load_file(source, force_reload) if stored is None else stored.load(force_reload)
+    return load_managed(source, force_reload) if stored is None else stored.load(force_reload)
 
 
 def current(source: ConfigurationFile) -> Snapshot:
     """The configuration as it is now, for the checks before S3 requests.
 
     It shares its content with the cache, so it is only for reading: no copy is made. The stored
-    generation, or the whole content of the file, is compared on every call; only a difference
-    costs a reload.
+    generation, or the whole content of the managed file, is compared on every call; only a
+    difference costs a reload.
     """
     stored = source._database_configuration
     if stored is not None:
         return stored.current()
-    authority = Authority("file", source._config_revision)
-    parsed = source._config_parsed
+    authority = Authority("managed", source._config_revision)
+    managed = source._managed
     try:
-        content = source.CONFIG_FILE.read_bytes()
+        with open(source.CONFIG_FILE, "rb") as stream:
+            content = stream.read(document.MAX_INTERCHANGE_BYTES + 1)
     except OSError:
         content = None
-    if parsed is None or parsed[0] is not source._config_cache or parsed[1] != content:
-        return load_file(source, force_reload=True)
-    return _file_snapshot(source, parsed[0], authority)
+    if managed is None or managed.content != content:
+        return load_managed(source, force_reload=True)
+    return _managed_snapshot(source, managed, authority)
 
 
 def in_use(source: ConfigurationFile, authority: Authority) -> bool:
     """Whether `authority` is what this process loaded last. Reads memory only and takes no lock."""
     stored = source._database_configuration
-    return authority == (Authority("file", source._config_revision) if stored is None else stored.installed)
+    return authority == (Authority("managed", source._config_revision) if stored is None else stored.installed)
 
 
-# --- config.json -----------------------------------------------------------------------------
+def own_roles(source: ConfigurationFile) -> list[dict]:
+    """The roles of the current authority itself, without the environment roles. Only for reading."""
+    stored = source._database_configuration
+    if stored is not None:
+        return stored.own_roles()
+    load_managed(source, force_reload=True)
+    managed = source._managed
+    return [] if managed is None else managed.config["roles"]
 
-_migrating: bool = False  # Flag to prevent recursive migration
+
+# --- The managed file ------------------------------------------------------------------------
 
 
-def load_file(source: ConfigurationFile, force_reload: bool = False) -> Dict[str, Any]:
+@dataclass(frozen=True, eq=False)
+class ManagedFile:
+    """One loaded version of the managed file."""
+
+    # Complete schema-2 settings with resolved references, so they hold secrets.
+    config: dict = field(repr=False)
+    content: bytes = field(repr=False)
+    identity: tuple
+
+
+def _managed_identity(path: Path) -> tuple:
+    """What tells one version of the file from the next, also when a ConfigMap moves its symlink."""
+    try:
+        return os.path.realpath(path), *file_identity(os.stat(path))
+    except OSError as error:
+        raise document.ConfigUnavailable(f"the configuration file can't be read ({os_problem(error)})") from None
+
+
+def load_managed(source: ConfigurationFile, force_reload: bool = False) -> Dict[str, Any]:
+    """The settings of the managed file, read again when the file was replaced. Never writes to it.
+
+    The file is authoritative as a whole: an omitted setting takes its default, in memory only. A
+    missing or invalid file raises on every read, so no older permission outlives it; a corrected
+    one is accepted without a restart.
+
+    Concurrency: reloads are serialized by the configuration lock. The loaded version is swapped
+    with one attribute assignment, after the settings are complete, so a reader without the lock
+    sees the old settings or the new ones, never a half of each.
     """
-    Load configuration from file with caching.
-
-    Concurrency: the reload branch (file read + migrate + persist) is
-    serialized by `_config_lock` so two threads never race each other's
-    reads/writes of config.json. The published cache itself is swapped with a
-    single `_config_cache = new_config` assignment — atomic under the GIL —
-    only AFTER the freshly-loaded dict has been fully migrated. A concurrent
-    reader hitting the `with_env_roles(source._config_cache)` fast path therefore only
-    ever observes the OLD fully-migrated dict or the NEW fully-migrated dict, never
-    a dict rebound to the raw JSON before migration filled in missing keys.
-    """
-    if not source.CONFIG_FILE.exists():
-        if source._config_cache and source._config_mtime:
-            raise ValueError("Configuration file is unavailable")
-        # Default config if file doesn't exist
-        default_config = source._get_default_config()
-        access.oidc_settings(default_config)
-        access.mcp_oauth_settings(default_config)
-        document.check_env_role_conflicts(default_config, source.env_bootstrap())
-        if not source._config_cache:
-            _publish_file_content(source, default_config)
-        return _effective(source)
-
-    current_mtime = source.CONFIG_FILE.stat().st_mtime_ns
-    if not (
-        force_reload
-        or (current_mtime != source._config_mtime or source.CONFIG_FILE.stat().st_size != source._config_size)
-        or not source._config_cache
-    ):
-        return _effective(source)
-
-    with access.role_grants_lock, source._config_lock:
-        # Double-checked locking: another thread may have completed the
-        # reload (and the migration + persist that comes with it) while this
-        # thread was waiting for the lock — re-check before doing it again.
-        current_mtime = source.CONFIG_FILE.stat().st_mtime_ns if source.CONFIG_FILE.exists() else current_mtime
-        if not (
-            force_reload
-            or (current_mtime != source._config_mtime or source.CONFIG_FILE.stat().st_size != source._config_size)
-            or not source._config_cache
-        ):
-            return _effective(source)
-
-        # Load main config file into a LOCAL variable — NOT the published cache —
-        # so migration completes before anything becomes visible to readers.
-        # The file is authoritative on reload: no omission-preserving merge, so a key
-        # deleted from the file (rules, the auth block, mode) takes effect exactly as
-        # on restart. Invalid content raises ConfigInvalid and is never published to the cache.
+    if not force_reload and (managed := source._managed) is not None:
         try:
-            content = source.CONFIG_FILE.read_bytes()
-            new_config = json.loads(content.decode("utf-8"))
-            if not isinstance(new_config, dict):
-                raise ValueError("Configuration must be an object")
-        except ValueError as error:
-            raise document.ConfigInvalid(str(error)) from None
-        _validate_file_settings(source, new_config)
-        for role in new_config.get("roles", []):
+            unchanged = managed.identity == _managed_identity(source.CONFIG_FILE)
+        except document.ConfigUnavailable:
+            unchanged = False
+        if unchanged:
+            return _effective(source)
+    with access.role_grants_lock, source._config_lock:
+        old = source._managed
+        try:
+            # Taken before the content: a replacement in between only costs one more reload.
+            identity = _managed_identity(source.CONFIG_FILE)
+            if not force_reload and old is not None and old.identity == identity:
+                return _effective(source)  # another thread was faster
+            content = _read_managed_content(source.CONFIG_FILE)
+            config, _ = managed_settings(source, _parse_managed(content))
+        except document.ConfigInvalid as error:
+            if old is not None:
+                # No decision made with the older settings may commit any more.
+                source._managed = None
+                source._config_revision += 1
+                logger.error("The managed configuration can't be used, so nothing that needs it works: %s", error)
+            raise
+        for role in config["roles"]:
             if "allow_delete" in role and type(role["allow_delete"]) is not bool:
                 logger.warning("Non-boolean allow_delete for role '%s'; deletion denied", role.get("name"))
-
-        # Migrate config: add missing fields if they don't exist.
-        # Prevent recursive migration calls.
-        global _migrating
-        if not _migrating:
-            _migrating = True
-            try:
-                if source._migrate_config(new_config):
-                    # Try to save migrated config, but skip if file is read-only.
-                    try:
-                        save_file(source, new_config, authoritative=True)
-                        # save_file already performs the atomic rebind of
-                        # _config_cache/_config_mtime — nothing left to do here.
-                        return _effective(source)
-                    except PermissionError:
-                        # Config file is read-only, migration applied in memory only.
-                        pass
-            finally:
-                _migrating = False
-
-        # Atomic publish: a bare attribute rebind is a single bytecode op
-        # under the GIL, so this is the moment concurrent readers flip from
-        # seeing the old complete dict to the new complete (already-migrated)
-        # one — there is no half-built state for them to observe.
-        _publish_file_content(source, new_config, content)
-        source._config_mtime = current_mtime
-        source._config_size = source.CONFIG_FILE.stat().st_size
+        source._migrate_config(config)
+        # `_effective` reads them in the opposite order, without a lock: a race can pair new content
+        # with the old revision, which only costs a retry, never old content with the new revision.
+        source._managed = ManagedFile(config, content, identity)
+        if old is None or not document.same_json(config, old.config):
+            source._config_revision += 1
+            logger.info(
+                "Managed configuration loaded revision=%d roles=%d", source._config_revision, len(config["roles"])
+            )
         return _effective(source)
 
 
-def _validate_file_settings(source: ConfigurationFile, config: Dict[str, Any]) -> None:
+def _read_managed_content(path: Path) -> bytes:
+    try:
+        return read_operator_file(path)
+    except OSError as error:
+        raise document.ConfigUnavailable(f"the configuration file can't be read ({os_problem(error)})") from None
+    except document.OperatorRefusal as error:
+        raise document.ConfigUnavailable(error.reason) from None
+
+
+def _parse_managed(content: bytes) -> document.Interchange:
+    try:
+        return document.parse_interchange(content)
+    except document.DocumentError as error:
+        raise document.ConfigInvalid(error.reason) from None
+
+
+def managed_settings(
+    source: ConfigurationFile, parsed: document.Interchange
+) -> tuple[dict, tuple[tuple[str, str], ...]]:
+    """The checked settings of a managed file, and the (role, field) of every resolved reference."""
+    try:
+        refuse_redacted(parsed)
+        config, resolved = document.resolve_references(parsed.config, os.environ)
+    except document.DocumentError as error:
+        raise document.ConfigInvalid(error.reason) from None
+    validate_file_settings(source, config)
+    return config, resolved
+
+
+def check_managed_roles_encryption(source: ConfigurationFile) -> None:
+    """ValueError for unsafe encryption in the managed file; any other problem is not reported here."""
+    try:
+        parsed = _parse_managed(_read_managed_content(source.CONFIG_FILE))
+        config, _ = document.resolve_references(parsed.config, os.environ)
+    except (document.ConfigInvalid, document.DocumentError):
+        return
+    source.check_roles_encryption(config["roles"])
+
+
+def validate_file_settings(source: ConfigurationFile, config: Dict[str, Any]) -> None:
     """What makes the content of a configuration file usable as a whole; normalizes its bucket lists."""
     try:
         access.oidc_settings(config)
@@ -268,100 +292,33 @@ def _validate_file_settings(source: ConfigurationFile, config: Dict[str, Any]) -
         raise document.ConfigInvalid(str(error)) from None
 
 
-def _publish_file_content(source: ConfigurationFile, config: Dict[str, Any], content: bytes | None = None) -> None:
-    """Rebind the cache, then advance the revision if the content differs.
-
-    `_effective` reads them in the opposite order, without a lock: a race can pair new content
-    with the old revision, which only costs a retry, never old content with the new revision.
-    """
-    changed = not document.same_json(config, source._config_cache)
-    source._config_cache = config
-    source._config_parsed = None if content is None else (config, content)
-    if changed:
-        source._config_revision += 1
-
-
 def _effective(source: ConfigurationFile) -> Snapshot:
-    """A private copy of the published file configuration."""
-    authority = Authority("file", source._config_revision)  # before the cache, see _publish_file_content
-    return deepcopy(_file_snapshot(source, source._config_cache, authority))
+    """A private copy of the loaded managed settings."""
+    authority = Authority("managed", source._config_revision)  # before the settings, see `load_managed`
+    managed = source._managed
+    if managed is None:
+        raise document.ConfigUnavailable("the configuration file became unusable")
+    return deepcopy(_managed_snapshot(source, managed, authority))
 
 
-def _file_snapshot(source: ConfigurationFile, config: Dict[str, Any], authority: Authority) -> Snapshot:
-    """`config` with the environment roles overlaid, not copied.
-
-    The file keeps its 1.x form, where an empty bucket list means every bucket; callers get the
-    one meaning Access knows.
-    """
+def _managed_snapshot(source: ConfigurationFile, managed: ManagedFile, authority: Authority) -> Snapshot:
+    """The settings with the environment roles overlaid, not copied."""
 
     def check(seen: Authority, _session: Session) -> None:
         # In memory only: reading the file here would take the configuration lock under the writer.
         if source._config_revision != seen.value:
             raise access.ConfigurationChanged
 
-    config = document.with_env_roles(config, source.env_bootstrap())
-    if roles := config.get("roles"):
-        config = {**config, "roles": document.read_legacy_bucket_lists(roles)}
-    return Snapshot(config, authority, check)
-
-
-def save_file(source: ConfigurationFile, config: Dict[str, Any], *, authoritative: bool = False) -> None:
-    """
-    Replace config.json atomically and publish the saved content to the cache.
-
-    `authoritative` is set only when persisting a migrated file reload: that content
-    came from the file itself, so omitted security keys must not be merged back.
-    Raises PermissionError if the file is read-only.
-    """
-    with access.role_grants_lock, source._config_lock:
-        if not authoritative:
-            config = document.preserve_auth_fields(config, source._config_cache)
-        access.oidc_settings(config)
-        access.mcp_oauth_settings(config)
-        config = deepcopy(config)
-        # Defensive: an environment role (and its secret) never reaches the file, even
-        # through a load -> save round trip. Names only in the log.
-        env_names = source.env_role_names()
-        if env_names and isinstance(config.get("roles"), list):
-            stored_roles = (source._config_cache or {}).get("roles", []) or []
-            config["roles"] = document.without_env_roles(config["roles"], env_names, stored_roles)
-        document.normalize_allowed_buckets(config.get("roles", []))
-        # Check if config is writable before attempting to save
-        if not source.is_config_writable():
-            raise PermissionError("Configuration file is read-only. Cannot save changes.")
-
-        path = source.CONFIG_FILE
-        temporary = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w", encoding="utf-8", dir=path.parent, prefix=".config-", suffix=".tmp", delete=False
-            ) as f:
-                temporary = Path(f.name)
-                json.dump(config, f, indent=2, ensure_ascii=False)
-                f.flush()
-                os.fsync(f.fileno())
-            content = temporary.read_bytes()
-            os.replace(temporary, path)
-        finally:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
-        _publish_file_content(source, config, content)
-        if path.exists():
-            source._config_mtime = path.stat().st_mtime_ns
-            source._config_size = path.stat().st_size
-
-
-def file_document(source: ConfigurationFile) -> Dict[str, Any]:
-    """The file-only config (no environment roles), freshly reloaded."""
-    source.load_config(force_reload=True)
-    return deepcopy(source._config_cache)
+    return Snapshot(document.with_env_roles(managed.config, source.env_bootstrap()), authority, check)
 
 
 def redacted_export(source: ConfigurationFile) -> str:
     """The settings as a schema-2 document without environment roles, secrets or protection data."""
     if (stored := source._database_configuration) is not None:
         return stored.redacted_export()
-    return _redacted_text(source, document.config_json_settings(file_document(source)))
+    load_managed(source, force_reload=True)  # refuses an unusable file
+    # As written: a reference to the environment is shown, not what it stands for.
+    return _redacted_text(source, _parse_managed(_read_managed_content(source.CONFIG_FILE)).config)
 
 
 def _redacted_text(source: ConfigurationFile, config: dict) -> str:
@@ -388,43 +345,6 @@ def security_snapshot(source: ConfigurationFile):
         yield deepcopy(source.load_config(force_reload=True))
 
 
-def publish_update(
-    new: dict,
-    source: document.UpdateEnvironment,
-    *,
-    load: Callable[..., dict],
-    save: Callable[[dict], None],
-    prune: Callable[[set[str]], object],
-    clear_clients: Callable[[], None],
-    log: logging.Logger,
-) -> tuple[int, ...]:
-    """Serialize snapshot, validation, grant changes, publication and client invalidation.
-
-    The file keeps the 1.x form. A versioned save could mean "no buckets" by an empty list, which
-    the file would read as every bucket, so it is refused.
-    """
-    if "schema_version" in new:
-        raise document.DocumentError("CONFIG_VERSION_UNSUPPORTED", "config.json has no schema version")
-    with access.role_grants_lock:
-        document.require_roles(new)
-        candidate = document.prepare_update(new, load(force_reload=True), source)
-        if candidate.added_roles:
-            try:
-                prune(candidate.added_roles)
-            except Exception as exc:
-                log.exception("Failed to prune grants before role creation")
-                raise GrantPruningError from exc
-        save(candidate)
-        if candidate.removed_roles:
-            try:
-                prune(candidate.removed_roles)
-            except Exception:
-                log.exception("Failed to prune grants after role removal")
-        clear_clients()
-        log.info("S3 client cache cleared after config save")
-        return candidate.removed_mapping_rules
-
-
 # --- One snapshot per operation --------------------------------------------------------------
 
 
@@ -445,8 +365,8 @@ def operation():
 
     Later `load_config()` calls inside get copies of that snapshot; `force_reload` reads again
     and moves the operation to what it found. Outside any operation every load is a boundary of
-    its own, which is what move jobs want. `config.json` is never pinned: each load notices an
-    edited file, as it always did, so no revocation arrives later than before.
+    its own, which is what move jobs want. A managed file is never pinned: each load notices an
+    edited file, so no revocation arrives late.
 
     A nested call starts an operation of its own, and a closed one is ignored: an MCP session
     task keeps a copy of the context of the request that created it.
@@ -586,8 +506,7 @@ class _Writer:
 class DatabaseConfiguration:
     """The configuration stored in `app_config`: read, cached and published here only.
 
-    Create it after the database is ready: finding the default database file reads the
-    configuration itself. `clear_clients` runs whenever another generation takes over.
+    `clear_clients` runs whenever another generation takes over.
     """
 
     def __init__(
@@ -628,6 +547,14 @@ class DatabaseConfiguration:
 
     def redacted_export(self) -> str:
         return _redacted_text(self._source, self._load(force_reload=True).document.config)
+
+    def own_roles(self) -> list[dict]:
+        return _named_roles(self._load(force_reload=True).document)
+
+    def keeps_private_endpoints(self) -> bool:
+        """Whether the stored exception for private storage endpoints is present and valid."""
+        # From memory while there is something: every S3 client asks, and another generation replaces them all.
+        return (self._current or self._load(force_reload=False)).state.endpoint_exception
 
     def _load(self, force_reload: bool) -> _Loaded:
         current = _current_operation()
@@ -677,7 +604,7 @@ class DatabaseConfiguration:
             return None
 
     def _open(self, stored: _Stored) -> _Loaded:
-        opened = protection.open_document(stored.document, self._key_ring())
+        opened = _with_customer_keys(self._source, protection.open_document(stored.document, self._key_ring()))
         roles: dict[str, dict] = {}
         unavailable, definitions = {}, {}
         for stored_role, role in zip(stored.document.config["roles"], opened.roles, strict=True):
@@ -745,6 +672,7 @@ class DatabaseConfiguration:
                 self._source,
                 unavailable={role.name for role in opened.roles if role.unavailable and role.name is not None},
                 locked=protection.web_locked_roles(stored, opened),
+                compatible=opened.endpoint_exception == "valid",
             )
             if protection.needs_key(candidate, stored):
                 ring = self._ring_for_new_values(stored, ring)
@@ -813,6 +741,56 @@ class DatabaseConfiguration:
         )
         return Publication(generation, True, deepcopy(self._snapshot(loaded)), change.removed_mapping_rules)
 
+    # Startup (`bootstrap`): the first configuration of this database, and its retired source.
+
+    def read_state(self) -> _State:
+        """Both rows, or ConfigUnavailable when they don't fit together or can't be read."""
+        try:
+            with database.session_scope() as session:
+                return _read_state(session)
+        except (SQLAlchemyError, database.DatabaseError):
+            raise document.ConfigUnavailable("the database can't be read") from None
+
+    def initialize(self, stored: document.StoredDocument | None, imported: dict | None = None) -> bool:
+        """Record the first authority: `stored` as generation 1, or managed mode without a document.
+
+        Grants stay as they are: every name keeps the users it already has. False, with nothing
+        changed, when another process was faster.
+        """
+        with self._writing() as writer:
+            session = writer.session
+            state = _read_state(session)
+            if state.control.mode != "uninitialized":
+                return False
+            generation = _next_generation(state.generation)
+            stamp = {"generation": generation, "updated_at": datetime.now(UTC), "updated_by": _BOOTSTRAP}
+            if stored is not None:
+                self._open(_Stored(generation, stored))  # what can't be loaded again is never committed
+            writer.written = True
+            if stored is not None:
+                text = document.dump_stored(stored)
+                session.execute(
+                    insert(AppConfig).values(id=1, document=text, schema_version=document.SCHEMA_VERSION, **stamp)
+                )
+            control = replace(state.control, mode="managed" if stored is None else "database", source=imported)
+            session.execute(update(AppConfig).where(AppConfig.id == 0).values(control=control.dump(), **stamp))
+        logger.info(
+            "Configuration initialized mode=%s generation=%d origin=%s", control.mode, generation, control.origin
+        )
+        return True
+
+    def record_retirement(self, imported: dict, retirement: str) -> None:
+        """Remember what happened to the imported file. Not a change of the configuration."""
+        if imported["retirement"] == retirement:
+            return
+        with self._writing() as writer:
+            state = _read_state(writer.session)
+            if state.control.source != imported:
+                return
+            writer.written = True
+            control = replace(state.control, source={**imported, "retirement": retirement})
+            writer.session.execute(update(AppConfig).where(AppConfig.id == 0).values(control=control.dump()))
+
     @contextmanager
     def _writing(self) -> Iterator[_Writer]:
         """The writer transaction of every change here, under the publication locks."""
@@ -866,6 +844,17 @@ class DatabaseConfiguration:
             raise document.DocumentError("CONFIG_KEY_UNAVAILABLE", str(error)) from None
 
 
+def _with_customer_keys(source: ConfigurationFile, opened: protection.OpenedDocument) -> protection.OpenedDocument:
+    """An SSE-C role works only while its key is there. Without it, only that role is unavailable."""
+
+    def check(role: protection.OpenedRole) -> protection.OpenedRole:
+        if role.role is None or (problem := source.customer_key_problem(role.role)) is None:
+            return role
+        return replace(role, role=None, unavailable="ROLE_CONFIGURATION_INVALID", reason=problem)
+
+    return replace(opened, roles=tuple(check(role) for role in opened.roles))
+
+
 def _named_roles(stored: document.StoredDocument) -> list[dict]:
     return [role for role in stored.config["roles"] if isinstance(role, dict) and isinstance(role.get("name"), str)]
 
@@ -913,9 +902,9 @@ def _write(session: Session, previous: int, generation: int, stored: document.St
 
 # --- The operator's console ------------------------------------------------------------------
 
-_READ_ATTEMPTS = 3
 _CONSOLE = "console"
-_MANAGED_SOURCE_REQUIRED = "Managed mode requires a readable configuration file."
+_BOOTSTRAP = "bootstrap"
+MANAGED_SOURCE_REQUIRED = "Managed mode requires a readable configuration file."
 
 
 def settable_paths() -> tuple[str, ...]:
@@ -924,39 +913,12 @@ def settable_paths() -> tuple[str, ...]:
     return ("/mcp_oauth", *(f"/mcp_oauth/{name}" for name in names), "/auth/oidc/email_linking")
 
 
-def _file_identity(status: os.stat_result) -> tuple[int, int, int, int]:
-    return status.st_dev, status.st_ino, status.st_mtime_ns, status.st_size
-
-
-def read_operator_file(path: Path, *, max_bytes: int = document.MAX_INTERCHANGE_BYTES) -> bytes:
-    """One stable version of a file that may be replaced meanwhile (an editor, a mounted ConfigMap).
-
-    Reads one byte past the limit, so that `document.parse_json` refuses a larger file. Raises
-    OSError when the file can't be read.
-    """
-    for _ in range(_READ_ATTEMPTS):
-        with open(path, "rb") as stream:
-            before = os.fstat(stream.fileno())
-            content = stream.read(max_bytes + 1)
-            after = os.fstat(stream.fileno())
-        if _file_identity(before) == _file_identity(after) == _file_identity(os.stat(path)):
-            return content
-    raise document.OperatorRefusal(
-        "CONFIG_UNAVAILABLE",
-        "The configuration source changed while it was being read. Try again after the update completes.",
-    )
-
-
-def _os_problem(error: OSError) -> str:
-    return error.strerror or type(error).__name__
-
-
 def _read_named_file(path: Path, *, max_bytes: int = document.MAX_INTERCHANGE_BYTES, label: str | None = None) -> bytes:
     try:
         return read_operator_file(path, max_bytes=max_bytes)
     except OSError as error:
         raise document.OperatorRefusal(
-            "CONFIG_UNAVAILABLE", f"Cannot read {label or path} ({_os_problem(error)})."
+            "CONFIG_UNAVAILABLE", f"Cannot read {label or path} ({os_problem(error)})."
         ) from None
 
 
@@ -971,7 +933,7 @@ def write_output(path: Path, text: str) -> None:
     try:
         created = create_secret_file(path, text)
     except OSError as error:
-        raise document.OperatorRefusal("CONFIG_SAVE_FAILED", f"Cannot write {path} ({_os_problem(error)}).") from None
+        raise document.OperatorRefusal("CONFIG_SAVE_FAILED", f"Cannot write {path} ({os_problem(error)}).") from None
     if not created:
         refuse_existing_output(path)
 
@@ -1048,6 +1010,12 @@ _NewRing = Callable[[document.StoredDocument, protection.KeyRing | None], protec
 _Prepare = Callable[[document.StoredDocument, protection.KeyRing | None, _NewRing], Change]
 
 
+_NOT_STARTED = (
+    "No configuration is recorded yet: ASM records one when it starts. Start ASM once, then run the command again. "
+    "Nothing was changed."
+)
+
+
 class Console:
     """What `asm config` does. The command line parses, asks and prints; every rule is here.
 
@@ -1080,11 +1048,7 @@ class Console:
                     "CONFIG_MANAGED",
                     "Configuration is managed by the operator's file. Change that file to update settings.",
                 )
-            raise document.OperatorRefusal(
-                "CONFIG_UNINITIALIZED",
-                "ASM reads its configuration from config.json; the database holds none yet. Edit that file instead. "
-                "Nothing was changed.",
-            )
+            raise document.OperatorRefusal("CONFIG_UNINITIALIZED", _NOT_STARTED)
         _require_generation(state, expected_generation)
         return state, state.document
 
@@ -1098,24 +1062,19 @@ class Console:
             ) from None
 
     def _configured_file(self, mode: str = "managed") -> document.Interchange:
-        """The file the deployment selects: the authority of managed mode, and of 1.x before the import."""
+        """The file the deployment selects: the authority of managed mode, or what the first start will import."""
         try:
             content = read_operator_file(self._source.CONFIG_FILE)
         except OSError:
             raise document.OperatorRefusal(
                 "CONFIG_UNAVAILABLE",
-                _MANAGED_SOURCE_REQUIRED if mode == "managed" else "The configuration file cannot be read.",
+                MANAGED_SOURCE_REQUIRED if mode == "managed" else "The configuration file cannot be read.",
             ) from None
-        if mode == "managed":
-            return document.parse_interchange(content)
-        settings = document.parse_json(content, max_bytes=document.MAX_INTERCHANGE_BYTES)
-        return document.Interchange(document.config_json_settings(settings), legacy=True)
+        return document.parse_interchange(content)
 
     def _managed_settings(self, parsed: document.Interchange) -> tuple[dict, tuple[tuple[str, str], ...]]:
         """A managed file's settings with resolved references, refused unless every role could be used."""
-        _refuse_redacted(parsed)
-        config, resolved = document.resolve_references(parsed.config, os.environ)
-        _validate_file_settings(self._source, deepcopy(config))
+        config, resolved = managed_settings(self._source, parsed)
         for role, problem in zip(config["roles"], document.stored_role_problems(config["roles"])):
             if problem := problem or document.role_settings_problem(role):
                 raise document.ConfigInvalid(f"role '{role.get('name')}': {problem}")
@@ -1176,6 +1135,10 @@ class Console:
             )
         elif mode == "database" and self._source.CONFIG_FILE.exists():
             result["warnings"].append(f"{self._source.CONFIG_FILE} is ignored: the database holds the configuration.")
+        if mode == "database":
+            result["warnings"] += [
+                f"{PLAINTEXT_LEFT} File: {path}" for path in plaintext_leftovers(self._source.CONFIG_FILE)
+            ]
         return result
 
     def _add_roles(self, stored: document.StoredDocument, result: dict) -> protection.OpenedDocument:
@@ -1186,7 +1149,8 @@ class Console:
             result["warnings"].append(f"The configuration key can't be used. {error}.")
         opened = protection.open_document(stored, ring)
         result["key"] = {"state": opened.key_state, "source": self._key_source.name}
-        result["warnings"] += self._key_warnings(stored, opened.key_state)
+        result["warnings"] += key_warnings(stored, opened.key_state, self._key_source)
+        opened = _with_customer_keys(self._source, opened)
         for role, checked in zip(stored.config["roles"], opened.roles, strict=True):
             if checked.unavailable is not None:
                 result["unavailable_roles"].append(
@@ -1195,14 +1159,6 @@ class Console:
             if checked.name is not None and role.get("sse_type") == "SSE-C":
                 result["sse_roles"].append(_sse_role(role, approved=checked.approved))
         return opened
-
-    def _key_warnings(self, stored: document.StoredDocument, state: str) -> tuple[str, ...]:
-        if state not in ("missing", "mismatch") or not protection.default_key_matches(stored, self._key_source):
-            return ()
-        return (
-            f"{self._key_source.name} is set, but the key that fits is {protection.DEFAULT_KEY_FILE_NAME} in the "
-            "data directory. Unset the variable, or point it at that key.",
-        )
 
     def _endpoint_policy(
         self, control: control_record.ControlRecord, opened: protection.OpenedDocument | None
@@ -1218,8 +1174,6 @@ class Console:
             except ValueError as error:
                 raise document.OperatorRefusal("CONFIG_INVALID", str(error)) from None
             effective, source, allowed = "strict", "ASM_ALLOWED_STORAGE_ORIGINS", sorted(map(str, origins))
-        elif control.mode == "uninitialized":
-            effective, source, allowed = "compatible", "default", []
         elif retained == "valid":
             effective, source, allowed = "compatible", "upgrade", []
         else:
@@ -1280,8 +1234,7 @@ class Console:
         else:
             raise document.OperatorRefusal(
                 "CONFIG_UNINITIALIZED",
-                "ASM reads its configuration from config.json, and ASM 1.8 reads the same file. There is nothing "
-                "to prepare.",
+                "No configuration is recorded yet, and ASM 1.8 reads the same config.json. There is nothing to prepare.",
             )
         try:
             # 1.8 stops at startup on what this refuses.
@@ -1343,9 +1296,12 @@ class Console:
         state = self._state() if compare else None
         stored = state is not None and state.document is not None
         if not stored:
-            fresh = control_record.ControlRecord("database", control_record.FRESH)
-            state = _State(fresh, 0, document.StoredDocument({"roles": []}))
-        prepare = self._replacement(parsed)
+            # What the first start would do with the file.
+            origin = control_record.FRESH if state is None else state.control.origin
+            state = _State(control_record.ControlRecord("database", origin), 0, document.StoredDocument({"roles": []}))
+            prepare = self._replacement(parsed, compatible=origin != control_record.FRESH)
+        else:
+            prepare = self._replacement(parsed)
         return self._propose(state, prepare, None, hidden_kms=parsed.hidden_kms_roles, count_access=stored).review
 
     def propose_apply(
@@ -1418,9 +1374,17 @@ class Console:
             raise _console_conflict(error.current_generation) from None
 
     def _replacement(
-        self, parsed: document.Interchange, *, strict_endpoints: bool = False, carry_unavailable: bool = True
+        self,
+        parsed: document.Interchange,
+        *,
+        strict_endpoints: bool = False,
+        carry_unavailable: bool = True,
+        compatible: bool | None = None,
     ) -> _Prepare:
-        """Prepare a whole replacement. A stored role lends its secrets to the role of the same name."""
+        """Prepare a whole replacement. A stored role lends its secrets to the role of the same name.
+
+        `compatible`: whether private endpoints need no explicit list; None asks the stored document.
+        """
         # A 1.x file may hold settings under their older names.
         config = self._with_defaults(parsed.config) if parsed.legacy else parsed.config
 
@@ -1433,6 +1397,8 @@ class Console:
                 self._source,
                 unavailable=unavailable if carry_unavailable else (),
                 defaults=self._source._get_default_config(),
+                compatible=not strict_endpoints
+                and (opened.endpoint_exception == "valid" if compatible is None else compatible),
             )
             _check_operator_settings(candidate)
             if protection.needs_key(candidate, stored):
@@ -1560,7 +1526,7 @@ class Console:
         return self._maintain(work, action)
 
     def _key_work(self, state: _State, stored: document.StoredDocument, done: protection.KeyMaintenance) -> KeyWork:
-        warnings = self._key_warnings(stored, protection.key_state(stored, self._ring()))
+        warnings = key_warnings(stored, protection.key_state(stored, self._ring()), self._key_source)
         return KeyWork(state.generation, done.unreadable, done.approvals, done.endpoint_exception, warnings)
 
     def _maintain(
@@ -1595,10 +1561,7 @@ class Console:
         """Check the file that becomes the configuration. None when the mode is already the recorded one."""
         state = self._state()
         if state.control.mode == "uninitialized":
-            raise document.OperatorRefusal(
-                "CONFIG_UNINITIALIZED",
-                "ASM reads its configuration from config.json and no mode is recorded yet. Nothing was changed.",
-            )
+            raise document.OperatorRefusal("CONFIG_UNINITIALIZED", _NOT_STARTED)
         if state.control.mode == mode:
             return None
         return self._plan_managed(state, path) if mode == "managed" else self._plan_database(state, path)
@@ -1643,7 +1606,7 @@ class Console:
         """
         parsed = self.read(path)
         document.refuse_references(parsed.config)
-        _refuse_redacted(parsed)
+        refuse_redacted(parsed)
         managed = self._configured_file()
         current = document.StoredDocument(self._with_defaults(managed.config))
         # Names only: nothing of the managed file is taken over, so every secret must be in the new one.
@@ -1709,6 +1672,15 @@ class Console:
         return generation
 
 
+def key_warnings(stored: document.StoredDocument, state: str, source: protection.KeySource) -> tuple[str, ...]:
+    if state not in ("missing", "mismatch") or not protection.default_key_matches(stored, source):
+        return ()
+    return (
+        f"{source.name} is set, but the key that fits is {protection.DEFAULT_KEY_FILE_NAME} in the "
+        "data directory. Unset the variable, or point it at that key.",
+    )
+
+
 def check_copyable(query: Callable[[str], Iterable], key_source: protection.KeySource) -> tuple[str, ...]:
     """Refuse to copy a stored configuration that would not work in the copy; returns warnings.
 
@@ -1751,7 +1723,7 @@ def _role_assignments(names: set[str]) -> dict[str, tuple[int, int]]:
         raise document.ConfigUnavailable("the database can't be read") from None
 
 
-def _refuse_redacted(parsed: document.Interchange) -> None:
+def refuse_redacted(parsed: document.Interchange) -> None:
     if parsed.redacted:
         raise document.OperatorRefusal(
             "CONFIG_INVALID",

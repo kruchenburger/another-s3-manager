@@ -1,4 +1,4 @@
-"""Add app_config: the future home of configuration, with its upgrade origin (2.0.0).
+"""Add app_config: the configuration and which one is the authority, with its upgrade origin (2.0.0).
 
 Additive only: one new table without foreign keys. Earlier releases (1.8.x at
 c180a001) never read it, but they refuse to start on an unknown revision, so

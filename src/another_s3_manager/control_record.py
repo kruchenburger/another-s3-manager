@@ -6,6 +6,7 @@ while the schema is upgraded, and never recomputed.
 """
 
 import json
+import re
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 
@@ -16,6 +17,8 @@ LEGACY_SQLITE_FILES = "legacy-sqlite-files"
 ORIGINS = frozenset({FRESH, LEGACY_DATABASE, LEGACY_SQLITE_FILES})
 # The revisions a stopped-server downgrade of app_config may aim at, newest first.
 DOWNGRADE_TARGETS = ("c180a001", "c131a001")
+# What happened to the imported file: still to be renamed, renamed, or left where it is.
+RETIREMENTS = frozenset({"pending", "retired", "retained"})
 _FORMAT = 1
 _MAX_BYTES = 16 * 1024
 _MAX_DEPTH = 32
@@ -44,8 +47,8 @@ class AppConfigState:
     document: bool
 
     @property
-    def dormant(self) -> bool:
-        """Only the schema's own bookkeeping: no mode was chosen and no configuration is stored."""
+    def uninitialized(self) -> bool:
+        """Only the schema's own bookkeeping: no mode is recorded and no configuration is stored."""
         return self.control is not None and self.control.mode == "uninitialized" and not self.document
 
     @property
@@ -96,9 +99,22 @@ def parse(text: object) -> ControlRecord:
         raise ControlInvalid("unknown mode or origin")
     if target not in (None, *DOWNGRADE_TARGETS):
         raise ControlInvalid("unknown downgrade target")
-    if source is not None and (mode == "uninitialized" or not isinstance(source, dict)):
+    if source is not None and (mode != "database" or not _is_import_record(source)):
         raise ControlInvalid("unexpected source")
     return ControlRecord(**value)
+
+
+def _is_import_record(source: object) -> bool:
+    """The file the first configuration was imported from: its digest only, never its path."""
+    return (
+        isinstance(source, dict)
+        and source.keys() == {"kind", "sha256", "retirement"}
+        and source["kind"] == "legacy-file"
+        and isinstance(source["sha256"], str)
+        and re.fullmatch("[0-9a-f]{64}", source["sha256"]) is not None
+        and isinstance(source["retirement"], str)
+        and source["retirement"] in RETIREMENTS
+    )
 
 
 def read_state(query: Callable[[str], list]) -> AppConfigState:

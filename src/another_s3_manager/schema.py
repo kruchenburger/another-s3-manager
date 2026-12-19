@@ -40,10 +40,6 @@ _NEEDS_MIGRATION = (
     "The database schema is not up to date and ASM_DB_MIGRATE_ON_START is false. Stop ASM and run: asm db migrate"
 )
 _NO_CONTROL = "The table app_config has no control record. Restore a complete ASM backup."
-_STORED_CONFIGURATION = (
-    "The database holds configuration that this ASM version would ignore. Run the ASM version that wrote it, "
-    "or restore a backup from before it."
-)
 _CONFIGURATION_NOT_EXPORTED = (
     "The database holds configuration, which the older release cannot read. Export it with asm config "
     "prepare-rollback, then run the downgrade again with --config-file."
@@ -104,7 +100,7 @@ def _unfinished_downgrade(target: str) -> str:
 
 def _unfinished(state: control_record.AppConfigState) -> str:
     """How to finish the marked downgrade; stored configuration needs its exported file again."""
-    return _unfinished_downgrade(state.control.downgrade_target) if state.dormant else _UNFINISHED_CONFIGURATION
+    return _unfinished_downgrade(state.control.downgrade_target) if state.uninitialized else _UNFINISHED_CONFIGURATION
 
 
 def _migrate_on_start() -> bool:
@@ -283,27 +279,23 @@ def require_control(state: control_record.AppConfigState) -> None:
 
 def stored_configuration(query, state: control_record.AppConfigState) -> StoredConfiguration | None:
     """What a confirmation names before it deletes the configuration; None when there is none."""
-    if state.control is None or state.dormant:
+    if state.control is None or state.uninitialized:
         return None
     return StoredConfiguration(state.control.mode, query("SELECT generation FROM app_config WHERE id = 0")[0][0])
 
 
-def _check_app_config(query, revision: str, *, serving: bool = False) -> control_record.AppConfigState:
+def _check_app_config(query, revision: str) -> control_record.AppConfigState:
     """Refuse to serve or migrate a database whose app_config is unfinished, damaged or foreign.
 
     Below its own revision the table is the leftover of an interrupted step: an upgrade
-    (no control record yet, or a recorded one to keep) or a downgrade (marked). A server
-    still takes its settings from config.json, so it must not start beside stored ones;
-    inspecting the database and replacing its data stay possible.
+    (no control record yet, or a recorded one to keep) or a downgrade (marked).
     """
     state = app_config_state(query)
     if state.downgrading:
         raise DatabaseStartupError(_unfinished(state))
     if revision == database.SCHEMA_HEAD:
         require_control(state)
-        if serving and not state.dormant:
-            raise DatabaseStartupError(_STORED_CONFIGURATION)
-    elif state.control is not None and not state.dormant:
+    elif state.control is not None and not state.uninitialized:
         raise DatabaseStartupError(_FOREIGN_APP_CONFIG)
     return state
 
@@ -360,7 +352,6 @@ def _read_status(
     *,
     count: bool = True,
     allow_unfinished: bool = False,
-    serving: bool = False,
 ) -> DatabaseStatus:
     def query(sql):
         cursor.execute(sql)
@@ -371,7 +362,7 @@ def _read_status(
     names = {row[0] for row in query(_TABLE_QUERIES[backend])}
     revision = _classify(backend, names, query)
     if revision is not None and _APP_CONFIG.name in names and not allow_unfinished:
-        _check_app_config(query, revision, serving=serving)
+        _check_app_config(query, revision)
     counts, configuration = (), None
     if count and revision == database.SCHEMA_HEAD:
         counts = tuple((table, query(f"SELECT COUNT(*) FROM {table}")[0][0]) for table in _COUNT_ORDER)
@@ -532,15 +523,13 @@ def _leftover_state(connection: Connection) -> control_record.AppConfigState:
     return app_config_state(_query(connection))
 
 
-def _recorded_state(
-    connection: Connection, revision: str | None, *, serving: bool
-) -> control_record.AppConfigState | None:
+def _recorded_state(connection: Connection, revision: str | None) -> control_record.AppConfigState | None:
     """Check app_config before serving or migrating; None when the database has none yet."""
     if revision is None or not _has_app_config(connection):
         return None
     if revision != database.SCHEMA_HEAD:
         _leftover_state(connection)
-    return _check_app_config(_query(connection), revision, serving=serving)
+    return _check_app_config(_query(connection), revision)
 
 
 def _upgrade_origin(connection: Connection) -> str:
@@ -573,11 +562,11 @@ def _pass_origin(connection: Connection, cfg: Config, state: control_record.AppC
     cfg.attributes["app_config_origin"] = recorded.origin if recorded else _upgrade_origin(connection)
 
 
-def _ensure_server(connection: Connection, cfg: Config, lock_timeout: int, migrate: bool, serving: bool) -> str | None:
+def _ensure_server(connection: Connection, cfg: Config, lock_timeout: int, migrate: bool) -> str | None:
     _migration_lock(connection, lock_timeout)
     with connection.begin():
         previous = schema_state(connection)
-        state = _recorded_state(connection, previous, serving=serving)
+        state = _recorded_state(connection, previous)
         if previous is None:
             if not migrate:
                 raise DatabaseStartupError(_NEEDS_MIGRATION)
@@ -657,16 +646,15 @@ def _alembic_config() -> Config:
 def ensure_schema(*, lock_timeout: int = 60, explicit: bool = False, url: URL | None = None) -> str | None:
     """Check or migrate the schema and return its previous revision (None for a new database).
 
-    A start (not `explicit`) also refuses a database whose stored configuration this version would ignore.
+    `explicit`: an operator's command, which ASM_DB_MIGRATE_ON_START doesn't restrain.
     """
     migrate = explicit or _migrate_on_start()
-    serving = not explicit
     # Copy pins its destination and must never display a driver exception's text.
     pinned_target = url is not None
     try:
         url = url or database.startup_url(read_only=not migrate)
         if not migrate and url.get_backend_name() == "sqlite":
-            status = _sqlite_status(url.database, count=False, serving=serving)
+            status = _sqlite_status(url.database, count=False)
             if status.revision != database.SCHEMA_HEAD:
                 raise DatabaseStartupError(_NEEDS_MIGRATION)
             logger.info("database: %s", status.target)
@@ -684,7 +672,7 @@ def ensure_schema(*, lock_timeout: int = 60, explicit: bool = False, url: URL | 
         try:
             if connection.dialect.name == "sqlite":
                 previous = schema_state(connection)
-                state = _recorded_state(connection, previous, serving=serving)
+                state = _recorded_state(connection, previous)
                 # env.py takes the writer lock: never enter it when there is nothing to migrate.
                 if previous != database.SCHEMA_HEAD:
                     _pass_origin(connection, cfg, state)
@@ -693,7 +681,7 @@ def ensure_schema(*, lock_timeout: int = 60, explicit: bool = False, url: URL | 
                     command.upgrade(cfg, "head")
                 logger.info("database: sqlite at %s", connection.engine.url.database)
                 return previous
-            previous = _ensure_server(connection, cfg, lock_timeout, migrate, serving)
+            previous = _ensure_server(connection, cfg, lock_timeout, migrate)
             if previous is None and not explicit:
                 path = constants.peek_db_path()
                 if path.is_file():
@@ -830,7 +818,7 @@ def _mark_downgrade(connection: Connection, control: control_record.ControlRecor
 def _require_export(connection: Connection, state: control_record.AppConfigState, check_export) -> None:
     """Nothing is marked or dropped, on the first run or a later one, before the export is proved current."""
     require_control(state)
-    if state.dormant:
+    if state.uninitialized:
         if check_export is not None:
             raise DatabaseStartupError(
                 "The database holds no configuration, so there is no export to compare. Run the downgrade without "

@@ -523,7 +523,10 @@ def _arguments() -> _Parser:
 def main(argv: list[str] | None = None) -> int:
     args = _arguments().parse_args(argv)
     try:
+        constants.resolve_data_dir()
         return args.run(args, args.parser)
+    except constants.LocationError as error:
+        print(error, file=sys.stderr)
     except schema.DatabaseStartupError as error:
         print(error.cli_message, file=sys.stderr)
     except _CONFIG_ERRORS as error:
