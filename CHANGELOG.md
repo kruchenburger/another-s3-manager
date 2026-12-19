@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Database schema `c200a001`.** The upgrade adds one internal table on SQLite,
+  PostgreSQL and MySQL. Settings stay in `config.json` and nothing else changes.
+  To go back to 1.8.x, stop ASM and run `asm db downgrade --to c180a001` with the
+  new image first; accounts, tokens and connected MCP apps stay. See
+  [Going back](docs/database.md#going-back).
+- ASM no longer starts when `users.json` or `bans.json` of a pre-1.0 installation
+  is waiting to be imported and cannot be read. It used to log a warning and start
+  with a new default admin instead of your accounts.
+
+### Fixed
+
+- Importing the old `users.json` and `bans.json` could lose bans: if ASM stopped
+  after the users were saved, the next start skipped the bans file and the banned
+  users could sign in again. Both files are now checked first and imported
+  together, or not at all.
+
 ## [1.8.0] - 2026-12-18
 
 ### Added
