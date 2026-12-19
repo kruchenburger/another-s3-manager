@@ -4,7 +4,7 @@ import json
 import logging
 import sqlite3
 from contextlib import closing, contextmanager
-from threading import Thread
+from threading import Event, Thread, current_thread
 
 import pytest
 from alembic import command
@@ -878,38 +878,68 @@ def test_downgrade_needs_the_current_export(empty_database, tmp_path, capsys):
     )
 
 
-def test_a_publication_cannot_slip_between_the_check_and_the_mark(empty_database, tmp_path, capsys):
+def writer_lock_is_taken(engine):
+    """Try the common writer lock on a connection of its own, without waiting."""
+    if engine.dialect.name == "sqlite":
+        with closing(sqlite3.connect(engine.url.database, timeout=0)) as db:
+            try:
+                db.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError:
+                return True
+            return False
+    with engine.connect() as conn:
+        try:
+            conn.exec_driver_sql("SELECT version_num FROM alembic_version FOR UPDATE NOWAIT")
+        except DBAPIError:
+            return True
+        return False
+
+
+def test_a_publication_cannot_slip_between_the_check_and_the_mark(empty_database, tmp_path, capsys, monkeypatch):
     """Another console publishes right after the export was proved current: it must not be lost silently."""
+    engine = empty_database
     path = tmp_path / "config-1.8.json"
-    configured_release(empty_database, path, capsys)
+    configured_release(engine, path, capsys)
     value = tmp_path / "value.json"
     value.write_text("14", encoding="utf-8")
     console = config.console()
     proposal = console.propose_set("/mcp_oauth/grant_days", value)
-    outcome = []
+    at_the_lock = Event()
+    seen = {}
 
     def publish():
         try:
-            outcome.append(console.commit(proposal))
-        except (configuration.DocumentError, configuration.ConfigUnavailable) as error:
-            outcome.append(error)
+            seen["outcome"] = console.commit(proposal)
+        except Exception as error:
+            seen["outcome"] = error
 
     publisher = Thread(target=publish)
+    begin_write, move_revision = database.begin_write, schema._move_revision
+
+    def announced(session):
+        if current_thread() is publisher:
+            at_the_lock.set()
+        begin_write(session)
 
     def check(query):
         console.require_rollback_export(query, path)
+        # Before the publisher starts, so only the downgrade can hold it.
+        seen["locked"] = writer_lock_is_taken(engine)
         publisher.start()
-        # Without a common lock the publication commits here; with it, it waits for the mark.
-        publisher.join(1)
-        assert not outcome
+        seen["competed"] = at_the_lock.wait(10)
 
-    try:
-        schema.downgrade_schema(BEFORE_CONFIG, check_export=check)
-    finally:
+    def after_the_mark(*args):
         publisher.join(30)
-    (refused,) = outcome
-    assert isinstance(refused, Exception)
-    assert revision_of(empty_database) == BEFORE_CONFIG
+        move_revision(*args)
+
+    monkeypatch.setattr(database, "begin_write", announced)
+    monkeypatch.setattr(schema, "_move_revision", after_the_mark)
+    assert not writer_lock_is_taken(engine)
+    schema.downgrade_schema(BEFORE_CONFIG, check_export=check)
+    assert seen["locked"] and seen["competed"]
+    assert isinstance(seen["outcome"], configuration.ConfigUnavailable)
+    assert str(seen["outcome"]) == "a schema downgrade did not finish"
+    assert revision_of(engine) == BEFORE_CONFIG
 
 
 def test_downgrade_from_managed_mode(empty_database, tmp_path, capsys, monkeypatch):
