@@ -41,10 +41,12 @@ from the workspace root when shared tooling is required.
   Disabled callbacks and callbacks after console local recovery mutate nothing.
 - All config publishers and callback commits use lock order role_grants_lock →
   config lock → database writer lock. No external API or password hashing work under publication locks.
-  Every Access write decided on the configuration calls `users.confirm_configuration(session, config)`
-  first in its writer transaction and runs inside `access.retry_on_configuration_change` (three
-  attempts, then `ConfigurationChanged`: 503 / MCP `CONFIG_UNAVAILABLE`, nothing written). The check
-  takes no lock. Token exchange, code redemption and hashing stay outside the repeated part.
+  Every Access write decided on the configuration opens `users.write_scope(config)` with that
+  snapshot and runs inside `access.retry_on_configuration_change` (three
+  attempts, then `ConfigurationChanged`: 503 / MCP `CONFIG_UNAVAILABLE`, nothing written). The scope
+  compares a managed file with the snapshot before its transaction starts and holds the config lock
+  through the commit; the stored generation is compared inside the transaction.
+  Token exchange, code redemption and hashing stay outside the repeated part.
   An invalid managed file is never applied, and every operation that reads config,
   including sign-in, is refused until it is fixed. Every web route and every `/mcp`
   request answers 503 with the reason; an MCP tool that reads it fails with
@@ -253,7 +255,7 @@ call it and translate its error.
   and that role alone refuses its S3 requests. In a stored configuration a key of the wrong length costs only
   its role too. In a managed file unsafe or malformed setups (HTTP, certificate
   checks off, wrong key length, collisions, invalid values) stop startup
-  (`refuse_invalid_role_encryption`, CRITICAL + exit 1). `config.require_role_presign_allowed` is the one presign entry point
+  (`configuration.check_managed_roles`, CRITICAL + exit 1, before the schema changes). `config.require_role_presign_allowed` is the one presign entry point
   (web `/api/me`, the presign route, MCP). `s3_client` applies the parameters with one
   botocore `provide-client-params` handler per client and scrubs KMS key IDs from error
   responses in an `after-call` handler; `verify=None` when checks are on, so `AWS_CA_BUNDLE`
@@ -305,9 +307,15 @@ call it and translate its error.
   `app_config`: `database` (the document row; the web and `asm config` change it) or `managed` (the operator's
   file, followed while ASM runs and never written). Nothing falls back from one to the other.
   `bootstrap.py` decides at startup: `choose_mode` is the whole state table over `ASM_CONFIG_MODE`, the
-  recorded mode and the state of the file; `check` refuses before the schema changes, so the previous release
-  can still start; `activate` records the first authority and imports a 1.x file in one transaction;
-  `retire_source` renames the file after the accounts are adopted too. Every step may run again after an
+  recorded mode and the state of the file. `check` runs before the schema changes, against the control record
+  that is there or that the upgrade will write (`schema.startup_control`): it reads the file, the key source and the
+  roles of a managed file, and creates a key the import will need, so that what it refuses leaves 1.8 startable. A
+  refusal after the schema step goes through `main._refuse_start`, which names the downgrade command.
+  `activate` records the first authority and imports a 1.x file in one transaction;
+  `retire_source` renames the file after the accounts are adopted too (a read-only one is recorded as `kept` and
+  never touched). The file inside the package is only the source of a first adoption, which the control record
+  remembers (`package-file`); `config.follow_source` then switches to the configured path, except for a managed
+  installation that has no other file. Every step may run again after an
   interruption, and an initialized configuration is never imported over. An import keeps every grant.
   `source_file.py` reads and classifies the file (missing, unreadable, read-only, writable are four different
   states) and retires exactly the imported content to `*.migrated.bak`, 0600, never over an older backup.
@@ -321,8 +329,9 @@ call it and translate its error.
   `configuration/` as the injected dependency: a name that `ConfigurationFile` or
   `UpdateEnvironment` lists takes effect there when replaced on `config`, other names do not; never import `config` from `configuration/`. `document.py`
   gets the Access rules the same way, because importing Access would reach the database.
-- `load_config()` returns a `Snapshot`: a private dict that knows its authority (`file` plus a
-  process-local revision, or `database` plus the stored generation) and its `recheck(session)`.
+- `load_config()` returns a `Snapshot`: a private dict that knows its authority (`managed` plus a
+  process-local revision, or `database` plus the stored generation), its `hold()` (a managed file is compared
+  again before the transaction) and its `recheck(session)`; `users.write_scope(config)` uses both.
   Pass it on as it is to the Access write that depends on it; a rebuilt plain dict confirms nothing.
   `config.operation()` is one operation boundary: an HTTP request (`_ConfigurationOperation`, outside
   every other middleware but the base path), an MCP tool call (`_tool_call`), a console recovery
@@ -791,7 +800,8 @@ a release's docs, run the Docs workflow manually with its tag.
 The [storage endpoint policy](docs/endpoint-policy.md) covers configured roles with
 `endpoint_url` in both modes. Environment roles are exempt. Without an explicit list a new
 installation is strict. An upgrade keeps private addresses through a signed exception in the
-stored document (managed mode: by the recorded origin), until `asm config apply --endpoint-default strict`.
+stored document, until an `asm config apply` with `--endpoint-default strict`. In managed mode the recorded origin
+keeps them, and only `ASM_ALLOWED_STORAGE_ORIGINS` ends it.
 Accounts owns the rules. Config validates changes without DNS. The S3 client
 checks direct peers before TLS or request bytes and checks presigned hosts
 before returning links. Proxy and browser DNS decisions are outside ASM.
