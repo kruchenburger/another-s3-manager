@@ -75,6 +75,7 @@ def store(monkeypatch):
         "region": "us-east-1",
     }
     monkeypatch.setattr(config, "load_config", lambda **kwargs: {"roles": [state.role]})
+    monkeypatch.setattr(config, "current_config", lambda: {"roles": [state.role]})
     original_connect = socket.socket.connect
     original_peer = socket.socket.getpeername
     peers = {}

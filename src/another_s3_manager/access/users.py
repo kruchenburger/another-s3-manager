@@ -13,7 +13,7 @@ from collections.abc import Callable, Collection
 from contextlib import contextmanager, nullcontext
 from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import Row, bindparam, delete, func, select, update
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from another_s3_manager import database
@@ -160,7 +160,7 @@ def startup_roles() -> list[dict]:
     return roles
 
 
-def _user_to_dict(user: User) -> Dict[str, Any]:
+def _user_to_dict(user: User | Row, grants: list[str] | None = None) -> Dict[str, Any]:
     """Render a User row to the dict shape that the rest of the app expects."""
     return {
         "id": user.id,
@@ -173,7 +173,7 @@ def _user_to_dict(user: User) -> Dict[str, Any]:
         "session_epoch": user.session_epoch,
         "sso_authz_valid_until": user.sso_authz_valid_until,
         "mapping_mode_applied": user.mapping_mode_applied,
-        "allowed_roles": _grant_names(user),
+        "allowed_roles": _grant_names(user) if grants is None else grants,
         "theme": user.theme,
         "default_role": user.default_role,
         "must_change_password": user.must_change_password,
@@ -733,19 +733,28 @@ def get_user_by_username(username: str) -> Optional[Dict[str, Any]]:
         return _user_to_dict(materialize_generation(session, user)) if user else None
 
 
+# Every account column with one grant per row (None without any), built once: it runs before every S3 request.
+_ACCOUNT_BY_ID = (
+    select(*User.__table__.columns, UserRole.role_name)
+    .outerjoin(UserRole, UserRole.user_id == User.id)
+    .where(User.id == bindparam("account_id"))
+)
+
+
 def get_user_by_id(user_id: int) -> Optional[Dict[str, Any]]:
     """Look up the account behind a running operation by immutable database identity.
 
-    Runs before every S3 request, so it takes the writer lock only to give a legacy row its
-    generation.
+    Runs before every S3 request: one statement reads the account with its grants, and only a
+    legacy row takes the writer lock, to get its generation.
     """
-    by_id = select(User).options(selectinload(User.roles)).where(User.id == user_id)
     with session_scope() as session:
-        user = session.execute(by_id).scalar_one_or_none()
-        if user is None or user.auth_generation is not None:
-            return _user_to_dict(user) if user else None
+        rows = session.execute(_ACCOUNT_BY_ID, {"account_id": user_id}).all()
+    if not rows:
+        return None
+    if rows[0].auth_generation is not None:
+        return _user_to_dict(rows[0], sorted(row.role_name for row in rows if row.role_name is not None))
     with write_scope() as session:
-        user = session.execute(by_id).scalar_one_or_none()
+        user = session.get(User, user_id)
         return _user_to_dict(materialize_generation(session, user)) if user else None
 
 

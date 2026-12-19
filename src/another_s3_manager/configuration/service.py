@@ -50,6 +50,8 @@ class ConfigurationFile(document.UpdateEnvironment, Protocol):
     _config_cache: Dict[str, Any]
     _config_mtime: int
     _config_size: int
+    # A published configuration and the exact file content it came from.
+    _config_parsed: tuple[Dict[str, Any], bytes] | None
     # Advances when a load or save publishes changed content; never stored.
     _config_revision: int
     # The database authority, or None while config.json is the authority.
@@ -125,6 +127,27 @@ def load(source: ConfigurationFile, force_reload: bool = False) -> Dict[str, Any
     return load_file(source, force_reload) if stored is None else stored.load(force_reload)
 
 
+def current(source: ConfigurationFile) -> Snapshot:
+    """The configuration as it is now, for the checks before S3 requests.
+
+    It shares its content with the cache, so it is only for reading: no copy is made. The stored
+    generation, or the whole content of the file, is compared on every call; only a difference
+    costs a reload.
+    """
+    stored = source._database_configuration
+    if stored is not None:
+        return stored.current()
+    authority = Authority("file", source._config_revision)
+    parsed = source._config_parsed
+    try:
+        content = source.CONFIG_FILE.read_bytes()
+    except OSError:
+        content = None
+    if parsed is None or parsed[0] is not source._config_cache or parsed[1] != content:
+        return load_file(source, force_reload=True)
+    return _file_snapshot(source, parsed[0], authority)
+
+
 def in_use(source: ConfigurationFile, authority: Authority) -> bool:
     """Whether `authority` is what this process loaded last. Reads memory only and takes no lock."""
     stored = source._database_configuration
@@ -187,8 +210,8 @@ def load_file(source: ConfigurationFile, force_reload: bool = False) -> Dict[str
         # deleted from the file (rules, the auth block, mode) takes effect exactly as
         # on restart. Invalid content raises ConfigInvalid and is never published to the cache.
         try:
-            with open(source.CONFIG_FILE, "r", encoding="utf-8") as f:
-                new_config = json.load(f)
+            content = source.CONFIG_FILE.read_bytes()
+            new_config = json.loads(content.decode("utf-8"))
             if not isinstance(new_config, dict):
                 raise ValueError("Configuration must be an object")
             access.oidc_settings(new_config)
@@ -229,13 +252,13 @@ def load_file(source: ConfigurationFile, force_reload: bool = False) -> Dict[str
         # under the GIL, so this is the moment concurrent readers flip from
         # seeing the old complete dict to the new complete (already-migrated)
         # one — there is no half-built state for them to observe.
-        _publish_file_content(source, new_config)
+        _publish_file_content(source, new_config, content)
         source._config_mtime = current_mtime
         source._config_size = source.CONFIG_FILE.stat().st_size
         return _effective(source)
 
 
-def _publish_file_content(source: ConfigurationFile, config: Dict[str, Any]) -> None:
+def _publish_file_content(source: ConfigurationFile, config: Dict[str, Any], content: bytes | None = None) -> None:
     """Rebind the cache, then advance the revision if the content differs.
 
     `_effective` reads them in the opposite order, without a lock: a race can pair new content
@@ -243,25 +266,32 @@ def _publish_file_content(source: ConfigurationFile, config: Dict[str, Any]) -> 
     """
     changed = not document.same_json(config, source._config_cache)
     source._config_cache = config
+    source._config_parsed = None if content is None else (config, content)
     if changed:
         source._config_revision += 1
 
 
 def _effective(source: ConfigurationFile) -> Snapshot:
-    """The published file configuration with the environment roles overlaid.
+    """A private copy of the published file configuration."""
+    authority = Authority("file", source._config_revision)  # before the cache, see _publish_file_content
+    return deepcopy(_file_snapshot(source, source._config_cache, authority))
+
+
+def _file_snapshot(source: ConfigurationFile, config: Dict[str, Any], authority: Authority) -> Snapshot:
+    """`config` with the environment roles overlaid, not copied.
 
     The file keeps its 1.x form, where an empty bucket list means every bucket; callers get the
     one meaning Access knows.
     """
-    authority = Authority("file", source._config_revision)
-    config = document.with_env_roles(source._config_cache, source.env_bootstrap())
-    document.read_legacy_bucket_lists(config.get("roles") or [])
 
     def check(seen: Authority, _session: Session) -> None:
         # In memory only: reading the file here would take the configuration lock under the writer.
         if source._config_revision != seen.value:
             raise access.ConfigurationChanged
 
+    config = document.with_env_roles(config, source.env_bootstrap())
+    if roles := config.get("roles"):
+        config = {**config, "roles": document.read_legacy_bucket_lists(roles)}
     return Snapshot(config, authority, check)
 
 
@@ -300,11 +330,12 @@ def save_file(source: ConfigurationFile, config: Dict[str, Any], *, authoritativ
                 json.dump(config, f, indent=2, ensure_ascii=False)
                 f.flush()
                 os.fsync(f.fileno())
+            content = temporary.read_bytes()
             os.replace(temporary, path)
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
-        _publish_file_content(source, config)
+        _publish_file_content(source, config, content)
         if path.exists():
             source._config_mtime = path.stat().st_mtime_ns
             source._config_size = path.stat().st_size
@@ -452,8 +483,12 @@ class Publication:
     removed_mapping_rules: tuple[int, ...] = ()
 
 
+# Built once: it runs before every S3 request.
+_STORED_GENERATION = select(AppConfig.generation).where(AppConfig.id == 0)
+
+
 def _read_generation(session: Session) -> int | None:
-    return session.scalar(select(AppConfig.generation).where(AppConfig.id == 0))
+    return session.scalar(_STORED_GENERATION)
 
 
 def _read_stored(session: Session) -> _Stored:
@@ -506,11 +541,16 @@ class DatabaseConfiguration:
     # two racing loads cost at most one more reload.
 
     def load(self, force_reload: bool = False) -> Snapshot:
-        return self._snapshot(self._load(force_reload))
+        return deepcopy(self._snapshot(self._load(force_reload)))
+
+    def current(self) -> Snapshot:
+        """The stored generation as it is now. It shares its content with the cache: only for reading."""
+        return self._snapshot(self._load(force_reload=True))
 
     def _snapshot(self, loaded: _Loaded) -> Snapshot:
+        """It shares its content with the cache: copy it before it leaves this module."""
         return Snapshot(
-            deepcopy(loaded.config),
+            loaded.config,
             Authority("database", loaded.generation),
             self._recheck,
             loaded.unavailable_roles,
@@ -686,7 +726,7 @@ class DatabaseConfiguration:
                     added, removed = self._role_name_changes(change.document, stored.document)
                     change = _without_role_references(change, removed)
                     if _same_document(change.document, stored.document):
-                        return Publication(stored.generation, False, self._snapshot(self._open(stored)))
+                        return Publication(stored.generation, False, deepcopy(self._snapshot(self._open(stored))))
                     if stored.generation >= _MAX_GENERATION:
                         raise document.DocumentError("CONFIG_SAVE_FAILED", "the configuration generation is exhausted")
                     generation = stored.generation + 1
@@ -716,7 +756,7 @@ class DatabaseConfiguration:
             len(added),
             len(removed),
         )
-        return Publication(generation, True, self._snapshot(loaded), change.removed_mapping_rules)
+        return Publication(generation, True, deepcopy(self._snapshot(loaded)), change.removed_mapping_rules)
 
     def _role_name_changes(
         self, new: document.StoredDocument, old: document.StoredDocument
