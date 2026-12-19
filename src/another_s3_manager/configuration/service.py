@@ -14,7 +14,7 @@ import logging
 import os
 import threading
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -105,12 +105,24 @@ class Snapshot(dict[str, Any]):
     ):
         super().__init__(config)
         self.authority = authority
+        hold: Callable[[Authority], AbstractContextManager] | None = None,
         self.unavailable_roles = unavailable_roles or {}
         self.stored = stored
         self._check = check
 
     def recheck(self, session: Session) -> None:
         """Raise `access.ConfigurationChanged` when this is no longer the published configuration.
+        self._hold = hold
+
+    def hold(self) -> AbstractContextManager:
+        """Around a write decided on this configuration, entered before its transaction starts.
+
+        A managed file is compared here, because an edit tells nobody: `access.ConfigurationChanged`
+        when it was edited or can't be used any more. Inside the block this process follows no newer
+        one. The stored configuration needs nothing here: `recheck` reads its generation. The
+        caller holds `access.role_grants_lock`.
+        """
+        return nullcontext() if self._hold is None else self._hold(self.authority)
 
         For a transaction that already holds the writer lock. A database publication needs that
         lock too, so what passes here stays true until the commit. A file publication needs
@@ -120,7 +132,8 @@ class Snapshot(dict[str, Any]):
         self._check(self.authority, session)
 
     def __deepcopy__(self, memo: dict) -> "Snapshot":
-        return Snapshot(deepcopy(dict(self), memo), self.authority, self._check, self.unavailable_roles, self.stored)
+        config = deepcopy(dict(self), memo)
+        return Snapshot(config, self.authority, self._check, self.unavailable_roles, self.stored, self._hold)
 
 
 def load(source: ConfigurationFile, force_reload: bool = False) -> Dict[str, Any]:
@@ -137,8 +150,10 @@ def current(source: ConfigurationFile) -> Snapshot:
     difference costs a reload.
     """
     stored = source._database_configuration
-    if stored is not None:
-        return stored.current()
+    return _current_managed(source) if stored is None else stored.current()
+
+
+def _current_managed(source: ConfigurationFile) -> Snapshot:
     authority = Authority("managed", source._config_revision)
     managed = source._managed
     try:
@@ -266,8 +281,14 @@ def managed_settings(
     return config, resolved
 
 
-def check_managed_roles_encryption(source: ConfigurationFile) -> None:
-    """ValueError for unsafe encryption in the managed file; any other problem is not reported here."""
+def check_managed_roles(source: ConfigurationFile) -> None:
+    """What a managed file may not hold when ASM starts.
+
+    StoredNameInvalid for a role name this database can't store. ValueError for unsafe or malformed
+    encryption: an HTTP endpoint, certificate checks off, a wrong key length, two roles with one
+    variable, an invalid value. A missing customer key is none of these: that role refuses its
+    requests. Any other invalid content isn't reported here: it answers with its reason until it is fixed.
+    """
     try:
         parsed = _parse_managed(_read_managed_content(source.CONFIG_FILE))
         config, _ = document.resolve_references(parsed.config, os.environ)
@@ -309,7 +330,19 @@ def _managed_snapshot(source: ConfigurationFile, managed: ManagedFile, authority
         if source._config_revision != seen.value:
             raise access.ConfigurationChanged
 
-    return Snapshot(document.with_env_roles(managed.config, source.env_bootstrap()), authority, check)
+    @contextmanager
+    def hold(seen: Authority) -> Iterator[None]:
+        with source._config_lock:
+            try:
+                now = _current_managed(source).authority
+            except document.ConfigInvalid:
+                now = None  # the next attempt reads the file again and says what is wrong with it
+            if now != seen:
+                raise access.ConfigurationChanged
+            yield
+
+    config = document.with_env_roles(managed.config, source.env_bootstrap())
+    return Snapshot(config, authority, check, hold=hold)
 
 
 def redacted_export(source: ConfigurationFile) -> str:

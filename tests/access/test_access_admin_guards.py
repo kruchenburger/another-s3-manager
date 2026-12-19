@@ -91,11 +91,11 @@ def test_revoked_actor_session_cannot_finish_mutation(monkeypatch, action):
     original_scope = service.users.write_scope
 
     @contextmanager
-    def delayed_scope():
+    def delayed_scope(config=None):
         if current_thread() is not main_thread():
             ready.wait(timeout=10)
             changed.wait(timeout=10)
-        with original_scope() as session:
+        with original_scope(config) as session:
             yield session
 
     monkeypatch.setattr(service.users, "write_scope", delayed_scope)

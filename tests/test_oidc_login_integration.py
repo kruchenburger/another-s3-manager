@@ -156,8 +156,8 @@ def test_commit_failure_does_not_publish_session_or_renewal(oidc, monkeypatch):
     original = users.write_scope
 
     @contextmanager
-    def failing_scope():
-        with original() as session:
+    def failing_scope(config=None):
+        with original(config) as session:
             yield session
             raise SQLAlchemyError("commit fixture failure")
 

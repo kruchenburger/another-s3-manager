@@ -37,23 +37,21 @@ role_grants_lock = threading.RLock()
 
 
 @contextmanager
-def write_scope():
-    """Lock grants before serializing SQLite writers, including other processes."""
-    with role_grants_lock, session_scope() as session:
-        begin_write(session)
-        yield session
+def write_scope(config: Mapping | None = None):
+    """Lock grants before serializing SQLite writers, including other processes.
 
-
-def confirm_configuration(session: Session, config: Mapping | None) -> None:
-    """First step of every write decided on `config`: raise ConfigurationChanged if it is outdated.
-
-    Runs inside the writer transaction, through the check the loaded configuration carries
-    (`config.load_config()`), so Access never reads the configuration here nor takes its lock
-    under the database writer. None and a plain dictionary carry no check: nothing to confirm.
+    `config` is what the write was decided on, as `config.load_config()` returned it. An outdated
+    one raises ConfigurationChanged before the block runs, and the one that passed stays the
+    current one until the commit. The order is grants lock, configuration lock, database writer:
+    a managed file is read again before the transaction, never inside it. None and a plain
+    dictionary carry no check: nothing to confirm.
     """
-    recheck = getattr(config, "recheck", None)
-    if recheck is not None:
-        recheck(session)
+    hold, recheck = getattr(config, "hold", nullcontext), getattr(config, "recheck", None)
+    with role_grants_lock, hold(), session_scope() as session:
+        begin_write(session)
+        if recheck is not None:
+            recheck(session)
+        yield session
 
 
 _CONFIGURATION_ATTEMPTS = 3
@@ -468,8 +466,7 @@ def reset_admin_password(new_password_hash: str, *, config: Mapping | None = Non
 
     Returns "updated" or "created".
     """
-    with write_scope() as session:
-        confirm_configuration(session, config)
+    with write_scope(config) as session:
         admin = session.execute(select(User).where(User.username == "admin")).scalar_one_or_none()
         if admin is None:
             _refuse_before_legacy_adoption(session)
@@ -828,8 +825,7 @@ def create_user(
     `config` is the configuration the grants and the password were checked against.
     """
     validate_new_username(username)
-    with write_scope() as session:
-        confirm_configuration(session, config)
+    with write_scope(config) as session:
         existing = session.execute(select(User).where(User.username == username)).scalar_one_or_none()
         if existing:
             raise ValueError(f"User {username} already exists")
@@ -865,8 +861,7 @@ def update_user(username: str, **kwargs: Any) -> Dict[str, Any]:
     `config` is the configuration the changes were checked against, if any.
     """
     config = kwargs.pop("config", None)
-    with nullcontext(kwargs.pop("_session")) if "_session" in kwargs else write_scope() as session:
-        confirm_configuration(session, config)
+    with nullcontext(kwargs.pop("_session")) if "_session" in kwargs else write_scope(config) as session:
         user = session.execute(select(User).where(User.username == username)).scalar_one_or_none()
         if not user:
             raise ValueError(f"User {username} not found")

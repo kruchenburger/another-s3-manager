@@ -34,8 +34,8 @@ def size(**options):
 
 
 def confirm(snapshot):
-    with users.write_scope() as session:
-        users.confirm_configuration(session, snapshot)
+    with users.write_scope(snapshot):
+        pass
 
 
 # --- The stored configuration ---
@@ -173,6 +173,15 @@ def test_only_changed_file_content_is_another_configuration(filed):
     confirm(current)
     with pytest.raises(access.ConfigurationChanged):
         confirm(seen)
+
+
+def test_the_log_names_a_file_that_stopped_being_usable(filed, caplog):
+    config.load_config()
+    config.CONFIG_FILE.write_text("{broken", encoding="utf-8")
+    with pytest.raises(configuration.ConfigInvalid) as error:
+        config.load_config()
+    assert f"The managed configuration file {config.CONFIG_FILE} can't be used" in caplog.text
+    assert str(config.CONFIG_FILE) not in error.value.public_message()
 
 
 def test_a_save_is_another_configuration(filed):

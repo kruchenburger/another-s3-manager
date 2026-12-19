@@ -217,8 +217,7 @@ class NewGrant:
 
 def insert(new: NewGrant, settings: OAuthSettings, config: dict, now: datetime) -> int:
     """Re-check the account in the writer transaction, enforce the limit, purge, insert. Returns the id."""
-    with users.write_scope() as session:
-        users.confirm_configuration(session, config)
+    with users.write_scope(config) as session:
         user = _user_snapshot(session, new.facts.user_id)
         reason = check(new.facts, user, settings, config, now)
         if reason is None:
@@ -256,8 +255,7 @@ def revoke(grant_id: int, reason: str, now: datetime, *, config: dict | None = N
     With `config` the reason was decided on that configuration, which must still be current:
     a policy the operator has just relaxed must not end a grant for good.
     """
-    with users.write_scope() as session:
-        users.confirm_configuration(session, config)
+    with users.write_scope(config) as session:
         row = session.get(OAuthGrant, grant_id)
         if row is None or row.revoked_at is not None:
             return False
@@ -347,8 +345,7 @@ def _record_use(grant_id: int, seen_rotated_at, touch: bool, now: datetime) -> N
 def _use_locked(grant_id: int, issued_at_us: int, settings: OAuthSettings, config: dict, now: datetime) -> Use:
     """The serialized path for an account row that still needs its generation materialized."""
     refusal = None
-    with users.write_scope() as session:
-        users.confirm_configuration(session, config)
+    with users.write_scope(config) as session:
         row = session.get(OAuthGrant, grant_id)
         if row is None:
             refusal = "unknown_grant"
@@ -405,8 +402,7 @@ def rotate(
     if find_by_refresh(presented_hash) is None:
         raise GrantRefused("unknown_refresh_token")
     refusal = None
-    with users.write_scope() as session:
-        users.confirm_configuration(session, config)
+    with users.write_scope(config) as session:
         row = session.execute(select(OAuthGrant).where(OAuthGrant.refresh_hash == presented_hash)).scalar_one_or_none()
         if row is None:
             previous = session.execute(
