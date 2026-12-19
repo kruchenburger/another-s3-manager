@@ -81,10 +81,10 @@ To end it, choose one:
   default. Use the number that `export` prints as `Source generation`:
 
 ```bash
-docker compose exec app asm config export --output /tmp/settings.json
+docker compose exec app asm config export --output /tmp/settings.json &&
 docker compose exec app asm config apply --from /tmp/settings.json \
   --if-generation 12 --endpoint-default strict
-docker compose exec app rm /tmp/settings.json
+docker compose exec app rm -f /tmp/settings.json
 ```
 
 Without the variable, compatible mode returns when you switch the installation to

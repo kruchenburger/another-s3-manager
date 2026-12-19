@@ -54,9 +54,9 @@ Check these cases before you upgrade:
   [managed mode](#managed-file). Nothing is imported or renamed. To move such an
   installation into the database, see
   [the Kubernetes runbook](#move-a-configmap-installation-into-the-database).
-- **`config.json` contains `data_dir` and `DATA_DIR` is not set.** If the two
-  directories (that one and the directory of `config.json`) differ, ASM stops and prints the `DATA_DIR=…` line to set. You can set
-  it before the upgrade.
+- **`config.json` contains `data_dir` and `DATA_DIR` is not set.** If `data_dir` is not
+  the directory of `config.json`, ASM stops and prints the `DATA_DIR=…` line to set.
+  You can set it before the upgrade.
 - **`ASM_DB_MIGRATE_ON_START=false`.** Stop ASM, run `asm db migrate` with the new
   image, then start it.
 - **SSE-C roles.** The import approves a role when its `ASM_SSE_KEY_…` variable is
@@ -99,16 +99,27 @@ printf 'true' | docker compose exec -T app \
 The path is `/mcp_oauth`, `/mcp_oauth/<key>` or `/auth/oidc/email_linking`.
 `/mcp_oauth` replaces the whole block.
 
-**Everything at once.** Export, edit, check, apply:
+**Everything at once.** Export and copy the file out:
 
 ```bash
-docker compose exec app asm config export --output /tmp/settings.json
+docker compose exec app asm config export --output /tmp/settings.json &&
 docker compose exec -T app cat /tmp/settings.json > settings.json
-# edit settings.json, then send it back under a new name
-docker compose exec -T app sh -c 'umask 077; cat > /tmp/new.json' < settings.json
-docker compose exec app asm config validate --from /tmp/new.json
+```
+
+Edit `settings.json`, then check and apply it:
+
+```bash
+docker compose exec -T app sh -c 'umask 077; cat > /tmp/new.json' < settings.json &&
+docker compose exec app asm config validate --from /tmp/new.json &&
 docker compose exec app asm config apply --from /tmp/new.json --if-generation 12
-docker compose exec app rm /tmp/settings.json /tmp/new.json
+```
+
+Clean up, **also when a command failed**. If you added credentials, they are in your
+own copy too:
+
+```bash
+docker compose exec app rm -f /tmp/settings.json /tmp/new.json
+rm -f settings.json
 ```
 
 - `12` stands for the number that `export` printed as `Source generation`. It
@@ -127,10 +138,13 @@ docker compose exec app rm /tmp/settings.json /tmp/new.json
 **A complete copy with credentials**, for example to move to another installation:
 
 ```bash
-docker compose exec app asm config export --include-secrets --output /app/data/full.json
+docker compose exec app asm config export --include-secrets --output /tmp/full.json &&
+(umask 077; docker compose exec -T app cat /tmp/full.json > full.json)
+docker compose exec app rm -f /tmp/full.json
 ```
 
-The file is plain text. Store it like a password and delete it from the volume.
+`full.json` is plain text. Store it like a password, and delete it when you no longer
+need it.
 
 ### Commands that need ASM stopped
 
@@ -138,10 +152,13 @@ The file is plain text. Store it like a password and delete it from the volume.
 container with the same volume and environment:
 
 ```bash
-docker compose stop app
-docker compose run --rm --no-deps app asm config rekey
-docker compose up -d
+docker compose stop app &&
+docker compose run --rm --no-deps app asm config <command>
 ```
+
+Start ASM again with `docker compose up -d` when you have read the result. If a command
+in a block on this page fails, stop there and read its message. The `&&` at the end of a
+line does that for you.
 
 A command that asks for confirmation needs a terminal. In a script, add `--yes`;
 without either it ends with exit code 2. Exit code 1 is a refusal.
@@ -179,19 +196,55 @@ docker compose run --rm --no-deps app python -c \
 ### Replace the key
 
 The key source may hold several keys, newest first, separated by spaces or lines.
-For `config.key`:
+These are the steps for `config.key`. ASM stays stopped until the last one.
+
+**1. Stop ASM and [back up](database.md#backups)** the database and `config.key`
+together. This backup is the way back if a later step goes wrong.
 
 ```bash
-docker compose stop app
+docker compose stop app &&
+docker compose run --rm --no-deps app asm config status
+```
+
+Go on only if it shows `key: available (config.key)`.
+
+**2. Put a new key in front of the old one**, and encrypt the credentials with it:
+
+```bash
 docker compose run --rm --no-deps app sh -c 'cd /app/data && umask 077 &&
   python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())" > config.key.new &&
-  cat config.key >> config.key.new && mv config.key.new config.key'
+  cat config.key >> config.key.new && mv config.key.new config.key' &&
 docker compose run --rm --no-deps app asm config rekey
+```
+
+It worked if the command listed `Unreadable credentials: none`, you confirmed, and it
+ended with `Stored configuration generation N.` **In any other case keep both keys**: the
+old one is still in use. Correct the problem and run only `asm config rekey` again. ASM
+also works with both keys in the file, so you can start it and finish later.
+
+**3. Remove the old key, only after step 2 worked**, and check with the new key alone:
+
+```bash
+docker compose run --rm --no-deps app sh -c 'cd /app/data && umask 077 &&
+  head -n 1 config.key > config.key.new && mv config.key.new config.key' &&
+docker compose run --rm --no-deps app asm config status
+```
+
+It worked if it shows `key: available (config.key)` and no `unavailable role` that was not
+there in step 1. If it shows `key: mismatch`, add the old key from the backup as the
+second line again and repeat `asm config rekey`.
+
+**4. Start ASM** and open a bucket of a role with stored credentials:
+
+```bash
 docker compose up -d
 ```
 
-When ASM works, remove the old key (the second line) from the file and restart.
-Keep the old key with the backups that were made with it.
+Back up the database with the new key. Keep the old key with the older backups: they can
+only be read with it.
+
+With `ASM_CONFIG_KEY_FILE` or `ASM_CONFIG_KEY` the steps are the same, but you edit the
+keys in your secret or environment.
 
 ### If the key is lost
 
@@ -207,15 +260,16 @@ the variable, and restart. Nothing else is needed.
 
 If the key is gone for good, start over with a new one. With `ASM_CONFIG_KEY_FILE`
 or `ASM_CONFIG_KEY`, put a new key there first; otherwise the command creates
-`config.key`. It lists what can't be read and asks before it changes anything:
+`config.key`. [Back up the database](database.md#backups) before, in case the old key
+turns up. The command lists what can't be read and asks before it changes anything:
 
 ```bash
-docker compose stop app
-docker compose run --rm --no-deps app asm config recover
+docker compose stop app &&
+docker compose run --rm --no-deps app asm config recover &&
 docker compose up -d
 ```
 
-Then repair the roles:
+It worked if it ended with `Stored configuration generation N.` Then repair the roles:
 
 1. Enter the credentials again in **Admin Console → Roles** for every role marked
    **Credentials unavailable**.
@@ -246,9 +300,18 @@ correct again; then ASM continues without a restart. `GET /health` stays `ok`, s
 check the file before you deploy it:
 
 ```bash
-docker compose exec -T app sh -c 'umask 077; cat > /tmp/new.json' < config.json
-docker compose exec app asm config validate --managed --from /tmp/new.json
+docker compose exec -T app sh -c '
+  umask 077
+  file=$(mktemp) || exit 1
+  cat > "$file" && asm config validate --managed --from "$file"
+  result=$?
+  rm -f "$file"
+  exit $result' < config.json
 ```
+
+It prints `The configuration file is valid.`, or the reason, and the copy in the container
+is deleted in both cases. On Kubernetes, begin the command with
+`kubectl exec -i deploy/asm -- sh -c` instead.
 
 ## Choose or switch the mode
 
@@ -264,31 +327,40 @@ To switch an installation that already runs 2.0, stop ASM, run the command, set
 `${NAME}`, the first command writes the real values:
 
 ```bash
-docker compose stop app
+docker compose stop app &&
 docker compose run --rm --no-deps app asm config export \
-  --include-secrets --resolve-references --output /app/data/import.json
+  --include-secrets --resolve-references --output /app/data/import.json &&
 docker compose run --rm --no-deps app asm config switch-mode database --from /app/data/import.json
-docker compose run --rm --no-deps app rm /app/data/import.json
-# set ASM_CONFIG_MODE=database, and ASM_ALLOWED_STORAGE_ORIGINS if roles use private addresses
-docker compose up -d
 ```
 
-SSE-C roles need [an approval](encryption.md#approve-an-sse-c-role) afterwards, and
-private storage addresses are refused unless
-[`ASM_ALLOWED_STORAGE_ORIGINS`](endpoint-policy.md#choose-a-mode) lists them.
+Delete the file with the credentials, **also when the switch failed**:
+
+```bash
+docker compose run --rm --no-deps app rm -f /app/data/import.json
+```
+
+If the command said `Switched to database mode`, set `ASM_CONFIG_MODE=database`, and
+[`ASM_ALLOWED_STORAGE_ORIGINS`](endpoint-policy.md#choose-a-mode) if roles use private
+addresses: they are refused otherwise. If not, change no settings. Then run
+`docker compose up -d`. SSE-C roles need
+[an approval](encryption.md#approve-an-sse-c-role). Remove the old file once everything
+works, if it holds credentials.
 
 **From the database to a file.** `--from` must be the file that
 `S3_FILE_MANAGER_CONFIG` names. This uses the standard path:
 
 ```bash
-docker compose stop app
-docker compose run --rm --no-deps app asm config export --include-secrets --output /app/data/config.json
+docker compose stop app &&
+docker compose run --rm --no-deps app asm config export --include-secrets --output /app/data/config.json &&
 docker compose run --rm --no-deps app asm config switch-mode managed --from /app/data/config.json
-# set ASM_CONFIG_MODE=managed
-docker compose up -d
 ```
 
-The settings are deleted from the database, grants stay. On an installation that
+If the command said `Switched to managed mode`, set `ASM_CONFIG_MODE=managed` and run
+`docker compose up -d`. The file is now your configuration, with credentials in plain
+text. If the export worked but the switch did not, delete the file before you start ASM
+again: `docker compose run --rm --no-deps app rm -f /app/data/config.json`.
+
+After the switch the settings are deleted from the database, grants stay. On an installation that
 was upgraded from 1.x this also
 [allows private storage addresses again](endpoint-policy.md#upgraded-installations).
 
@@ -380,21 +452,30 @@ and switch:
 
 ```bash
 kubectl exec -it deploy/asm -- asm config export \
-  --include-secrets --resolve-references --output /app/data/import.json
+  --include-secrets --resolve-references --output /app/data/import.json &&
 kubectl exec -it deploy/asm -- asm config switch-mode database --from /app/data/import.json
-kubectl exec deploy/asm -- rm /app/data/import.json
 ```
 
-Then:
+Delete the file with the credentials, **also when the switch failed**:
+
+```bash
+kubectl exec deploy/asm -- rm -f /app/data/import.json
+```
+
+If it did not say `Switched to database mode`, restore the manifest and stay in managed
+mode. Otherwise:
 
 1. In the Deployment set `ASM_CONFIG_MODE` to `database`. If roles use private
    addresses, also set
    [`ASM_ALLOWED_STORAGE_ORIGINS`](endpoint-policy.md#choose-a-mode).
-2. Remove `S3_FILE_MANAGER_CONFIG`, the ConfigMap and the storage Secret. Keep
-   `DATA_DIR` and the `ASM_SSE_KEY_…` variables. Restore command and probes.
-3. Check `kubectl exec deploy/asm -- asm config status`, and
-   [approve](encryption.md#approve-an-sse-c-role) SSE-C roles.
+2. Take `S3_FILE_MANAGER_CONFIG`, the ConfigMap and the storage Secret out of the
+   Deployment. Keep `DATA_DIR` and the `ASM_SSE_KEY_…` variables. Restore command and
+   probes.
+3. Check `kubectl exec deploy/asm -- asm config status`,
+   [approve](encryption.md#approve-an-sse-c-role) SSE-C roles, and open a bucket of
+   every role.
 4. Back up `/app/data/config.key` with the database.
+5. Delete the ConfigMap and the Secret.
 
 Still on 1.x? Set `ASM_CONFIG_MODE=database` in the same rollout as the new image:
 the first start imports the ConfigMap once and leaves it untouched. This needs
@@ -419,8 +500,8 @@ Start with `asm config status` and the log. Each refusal to start is one
 | `The configuration key can't be used. ASM_CONFIG_KEY_FILE: …`                           | The variable is set, but the file is missing, empty or not a key. Correct it. [More](#the-configuration-key)                                                                                                             |
 | `The configuration key could not be created in the data directory (…)` …                | Make `DATA_DIR` writable for user ID 1001, or set `ASM_CONFIG_KEY_FILE` to a key you created.                                                                                                                            |
 
-If a message tells you to run `asm db downgrade`, the database was already upgraded
-when the start failed. Run that command before you return to 1.8.
+To return to 1.8 instead, see
+[After a failed first start](database.md#after-a-failed-first-start).
 
 ### ASM runs, but something doesn't work
 
