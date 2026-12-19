@@ -472,28 +472,28 @@ def _confirm_local_sign_in(user, config):
 
     When it moved, the admission is decided again; the password was already checked.
     """
+
+    def confirm(current):
+        return _confirm_password_snapshot(user, config=current, sign_in_policy=_require_local_login(current))
+
     try:
-        return _confirm_password_snapshot(user, config=config)
+        return confirm(config)
     except ConfigurationChanged:
         from another_s3_manager.config import load_config
 
-        def attempt():
-            current = load_config()
-            if not local_login_allowed(user, _require_local_login(current)):
-                raise AuthenticationError("invalid_password", INCORRECT_CREDENTIALS)
-            return _confirm_password_snapshot(user, config=current)
-
-        return users.retry_on_configuration_change(attempt)
+        return users.retry_on_configuration_change(lambda: confirm(load_config()))
 
 
 def _password_snapshot(user):
     return (*account_identity(user), user["session_epoch"], user["password_hash"])
 
 
-def _confirm_password_snapshot(snapshot, *, new_hash=None, config=None):
+def _confirm_password_snapshot(snapshot, *, new_hash=None, config=None, sign_in_policy=None):
     """A proof of one hash never acquires a later generation or epoch.
 
     `config` is the configuration that admitted the sign-in or accepted the new password.
+    `sign_in_policy` is its local sign-in policy, applied to the account as it is now: a demotion
+    leaves the session epoch alone.
     """
     from sqlalchemy import select
 
@@ -508,6 +508,8 @@ def _confirm_password_snapshot(snapshot, *, new_hash=None, config=None):
         principal = principal_for(row.id, expected_identity=account_identity(snapshot), _snapshot=current)
         if current["auth_source"] != "local" or _password_snapshot(current) != _password_snapshot(snapshot):
             raise AuthenticationError("SESSION_EPOCH_MISMATCH", "Invalid authentication credentials")
+        if sign_in_policy is not None and not local_login_allowed(current, sign_in_policy):
+            raise AuthenticationError("invalid_password", INCORRECT_CREDENTIALS)
         if new_hash is not None:
             users.write_password(row, new_hash, "ui")
             row.must_change_password = False

@@ -221,6 +221,26 @@ def test_local_sign_in_checks_the_policy_again(local_sign_in, monkeypatch, polic
     assert len(checks) == 1
 
 
+@pytest.mark.parametrize("policy_before", ["admins", "all"], ids=["confirmation", "configuration-retry"])
+def test_local_sign_in_judges_the_account_as_it_is_now(local_sign_in, monkeypatch, policy_before):
+    """An administrator demoted while the password is checked, with or without a policy change."""
+    store, checks = local_sign_in
+    users.update_user("member", is_admin=True)
+    admins_only = {**sso(), "local_login": "admins"}
+    store.change(auth={**sso(), "local_login": policy_before})
+    assert access.authenticate_local("member", PASSWORD, config.load_config()).username == "member"
+    checks.clear()
+
+    def demote():
+        users.update_user("member", is_admin=False)
+        if policy_before != "admins":
+            store.change(auth=admins_only)
+
+    before_write(monkeypatch, demote)
+    refused("invalid_password", access.authenticate_local, "member", PASSWORD, config.load_config())
+    assert len(checks) == 1
+
+
 def test_local_sign_in_survives_an_unrelated_publication(local_sign_in, monkeypatch):
     store, checks = local_sign_in
     started = before_write(monkeypatch, unrelated(store))
