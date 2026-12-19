@@ -1644,10 +1644,6 @@ def test_startup_endpoint_inventory(monkeypatch, mocker, setting, with_file_role
     monkeypatch.setenv("S3_1_ACCESS_KEY_ID", "id")
     monkeypatch.setenv("S3_1_SECRET_ACCESS_KEY", "fixture")
     mocker.patch.object(main, "_run_alembic_upgrade")
-    # The test schema is created without Alembic, so there is no version to inspect either.
-    control = main.control_record.new(main.control_record.LEGACY_DATABASE)
-    found = main.schema.StartupControl(control, upgraded=True)
-    mocker.patch.object(main.schema, "startup_control", return_value=found)
     warning = mocker.spy(main.logger, "warning")
     main.run_startup_tasks()
     messages = [call.args[0] % call.args[1:] for call in warning.call_args_list]
