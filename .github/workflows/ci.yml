@@ -512,12 +512,14 @@ jobs:
           export ADMIN_PASSWORD
           password="Member-$(openssl rand -hex 18)-1"
           base=http://127.0.0.1:8080
-          run_image() {
+          run_image() { # run_image <image> [docker option...]
+            local image=$1
+            shift
             docker run -d --name asm-rollback -p 127.0.0.1:8080:8080 \
-              -v "$volume:/app/data" -e ADMIN_PASSWORD -e COOKIE_SECURE=false "$1" >/dev/null
+              -v "$volume:/app/data" -e ADMIN_PASSWORD -e COOKIE_SECURE=false "$@" "$image" >/dev/null
           }
           start_image() {
-            run_image "$1"
+            run_image "$@"
             curl -fsS --retry 30 --retry-delay 1 --retry-all-errors --max-time 5 "$base/health" |
               jq -e '.status == "ok"' >/dev/null
           }
@@ -548,11 +550,53 @@ jobs:
           docker stop asm-rollback >/dev/null
           docker rm asm-rollback >/dev/null
 
+          # Configuration stored in the database (2.0.0): a setting, a credential and a
+          # role are changed there with the real commands, so config.json is out of date.
+          # The base must get all of it from the file that prepare-rollback writes.
+          asm() {
+            docker run --rm -i -v "$volume:/app/data" --entrypoint asm asm:pr-check "$@"
+          }
+          stored_config() {
+            docker run --rm -i -v "$volume:/app/data" -e ROLLBACK_SECRET --entrypoint python asm:pr-check \
+              - "$@" < scripts/ci/rollback-stored-config.py
+          }
+          expect_refusal() { # expect_refusal <expected text> <asm argument...>
+            local expected=$1 output
+            shift
+            if output=$(asm "$@" 2>&1 </dev/null); then
+              echo "::error::asm $1 $2 was not refused"
+              exit 1
+            fi
+            if ! grep -Fq "$expected" <<< "$output"; then
+              echo "::error::asm $1 $2 was refused for another reason: $output"
+              exit 1
+            fi
+          }
+          rollback_config=/app/data/config-1.8.json
+          prepare=(config prepare-rollback --to 1.8 --output "$rollback_config" --yes)
+          stored_config store
+          asm config set /mcp_oauth/grant_days --value-json - --if-generation 1 --yes <<< 5
+          asm config export --output /app/data/full.json --include-secrets --yes
+          ROLLBACK_SECRET=$(openssl rand -hex 20)
+          export ROLLBACK_SECRET
+          stored_config edit /app/data/full.json /app/data/first.json closed
+          asm config apply --from /app/data/first.json --if-generation 2 --yes </dev/null
+          expect_refusal 'ASM 1.8 cannot represent No buckets.' "${prepare[@]}"
+          ROLLBACK_SECRET=$(openssl rand -hex 20)
+          echo "::add-mask::$ROLLBACK_SECRET"
+          stored_config edit /app/data/full.json /app/data/second.json
+          asm config apply --from /app/data/second.json --if-generation 3 --yes </dev/null
+          downgrade=(db downgrade --to "$ROLLBACK_DB_REVISION" --yes)
+          expect_refusal 'Export it with asm config prepare-rollback' "${downgrade[@]}"
+          expect_refusal 'does not match the current ASM 1.8 configuration export' \
+            "${downgrade[@]}" --config-file /app/data/config.json
+          asm "${prepare[@]}" </dev/null
+
           # The documented rollback (docs/database.md): with ASM stopped, the current
           # image downgrades the schema to the previous release's head first. Older
           # images refuse an unknown revision, so this precedes every start of the base.
-          docker run --rm -v "$volume:/app/data" --entrypoint asm asm:pr-check \
-            db downgrade --to "$ROLLBACK_DB_REVISION" --yes | tee "$lists/downgrade"
+          asm "${downgrade[@]}" --config-file "$rollback_config" --if-generation 4 </dev/null |
+            tee "$lists/downgrade"
           grep -Fxq 'Dropped: app_config.' "$lists/downgrade"
           # The fixture's OAuth grant must survive the downgrade and the start of the base.
           check_grant() { # check_grant <moment>
@@ -574,7 +618,7 @@ jobs:
             # it either stops at startup or answers config reads with 503. Either
             # way only the config reason counts, not an unrelated crash or 503.
             reason='Unsupported authentication setting|Invalid mapping rule'
-            run_image "$image"
+            run_image "$image" -e S3_FILE_MANAGER_CONFIG="$rollback_config"
             refused=
             for _ in $(seq 1 30); do
               if [ "$(docker inspect -f '{{.State.Running}}' asm-rollback)" != true ]; then
@@ -607,14 +651,26 @@ jobs:
 
             # The documented downgrade transform (docs/sso.md, "Rolling back to 1.6").
             docker run --rm -i -v "$volume:/app/data" --entrypoint python asm:pr-check \
-              - /app/data/config.json < scripts/ci/rollback_config_transform.py
+              - "$rollback_config" < scripts/ci/rollback_config_transform.py
           else
             echo "$image accepts the 1.7 config unchanged; no downgrade transform"
           fi
 
-          start_image "$image"
+          start_image "$image" -e S3_FILE_MANAGER_CONFIG="$rollback_config"
           check_grant "after $image started"
           login admin "$ADMIN_PASSWORD" >/dev/null
+          # The base runs on what was changed in the database, not on the old config.json.
+          curl -fsS -b "$jar" "$base/api/config" | jq -e '
+            .max_file_size == 12345678 and
+            any(.roles[]; .name == "rollback-s3" and .allowed_buckets == ["rollback-files"]) and
+            all(.roles[]; .name != "rollback-closed")' >/dev/null
+          docker exec -i -e ROLLBACK_SECRET asm-rollback python - <<'PYTHON'
+          import os
+          from another_s3_manager import config
+          roles = {role["name"]: role for role in config.load_config()["roles"]}
+          assert roles["rollback-s3"]["secret_access_key"] == os.environ["ROLLBACK_SECRET"], "credential differs"
+          assert config.load_config()["mcp_oauth"]["grant_days"] == 5, "setting differs"
+          PYTHON
           login pending "$password" >/dev/null
           # The merged account's PAT still authenticates by bearer. MCP checks the
           # token inside each tool, not on initialize, so call a tool (list_roles)

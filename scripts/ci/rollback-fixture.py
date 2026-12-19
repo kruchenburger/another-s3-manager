@@ -32,8 +32,9 @@ HTTP first; this script adds only what needs the Access API.
   1.8.0 and later enforce it, so "admins" would refuse the member's PAT that the
   job uses to prove that tokens survive the rollback.
 
-2.0.0 (app_config, revision c200a001) needs no row here: the current image writes
-its control row when it creates the schema, and the downgrade drops the table.
+2.0.0 (app_config, revision c200a001): the job stores this script's config.json in the
+database and changes it there (rollback-stored-config.py, then `asm config`). The base
+starts on the file that `asm config prepare-rollback` writes.
 
 Prints nothing secret; progress goes to stderr.
 """
