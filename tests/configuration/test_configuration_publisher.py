@@ -14,7 +14,7 @@ from tests.configuration.test_configuration_protection import APPROVAL_TAG, KEY_
 
 from another_s3_manager import access, config, configuration, control_record, database
 from another_s3_manager.access import users
-from another_s3_manager.configuration import document
+from another_s3_manager.configuration import document, service
 from another_s3_manager.configuration.service import Change
 from another_s3_manager.database import session_scope
 from another_s3_manager.models import User
@@ -461,6 +461,22 @@ def test_a_stored_generation_that_did_not_activate_is_loaded_on_the_next_use(ope
         assert save(store, boss, roles=[DEFAULT]).generation == 2
         # Neither the old roles nor the new ones are served over clients that were not cleared.
         refused(configuration.ConfigUnavailable, config.load_config)
+    assert role_names() == ["Default"]
+
+
+def test_a_failed_activation_read_leaves_no_snapshot(open_store, boss, monkeypatch):
+    store = open_store()
+    config.load_config()
+    assert store.authority._current.generation == 1
+
+    def unreadable(_session):
+        raise database_error()
+
+    with monkeypatch.context() as patch:
+        # While publishing, only the activation reads the generation alone.
+        patch.setattr(service, "_read_generation", unreadable)
+        assert save(store, boss, generation=1, roles=[DEFAULT]).generation == 2
+    assert store.authority._current is None
     assert role_names() == ["Default"]
 
 

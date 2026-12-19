@@ -534,9 +534,14 @@ class DatabaseConfiguration:
             current = self._current
             if current is not None and current.generation == loaded.generation:
                 return
-            with database.session_scope() as session:
-                if _read_generation(session) != loaded.generation:
-                    return
+            try:
+                with database.session_scope() as session:
+                    overtaken = _read_generation(session) != loaded.generation
+            except Exception:
+                self._current = None
+                raise
+            if overtaken:
+                return
             self._current = None
             self._clear_clients()
             self._current = loaded
