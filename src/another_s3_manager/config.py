@@ -11,7 +11,7 @@ import logging
 import os
 import sys
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import replace
 from pathlib import Path
@@ -53,6 +53,7 @@ def reraise_config_invalid(error: BaseException) -> None:
 _config_cache: Dict[str, Any] = {}
 _config_mtime: int = 0
 _config_size: int = -1
+_config_parsed: tuple[Dict[str, Any], bytes] | None = None
 # Process-local: advances when changed file content is published (`Snapshot.authority`).
 _config_revision: int = 0
 # The database authority. Nothing sets it at runtime yet: config.json is the only authority.
@@ -79,6 +80,21 @@ def load_config(force_reload: bool = False) -> Dict[str, Any]:
     write that depends on it, a rebuilt plain dictionary can't be rechecked.
     """
     return configuration.load(_source, force_reload)
+
+
+def current_config() -> Dict[str, Any]:
+    """The configuration as it is now, also inside an operation: for the check before each S3 request.
+
+    Only for reading: it shares its content with the cache. An unchanged configuration costs one
+    read of the file, or one read of the stored generation, and neither a validation nor a copy.
+    """
+    return configuration.current(_source)
+
+
+def is_in_use(config: Mapping[str, Any]) -> bool:
+    """Whether this process still works with the configuration `config` was read from. In memory only."""
+    authority = getattr(config, "authority", None)
+    return authority is None or configuration.in_use(_source, authority)
 
 
 # One per HTTP request, MCP tool call and console command; see configuration/service.py.

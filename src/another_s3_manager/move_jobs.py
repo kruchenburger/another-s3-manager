@@ -92,15 +92,20 @@ def require_access(user: dict, role: str | None, bucket: str, *, deleting=False,
         access_service.require_role(role, user, cfg)
         access_service.require_bucket(role, bucket, user, cfg)
     except AccessDenied as error:
-        mapped = MoveError(_ACCESS_ERROR_CODES[error.code], 403)
-        if error.code == "DELETION_DISABLED_FOR_ROLE":
-            mapped.args = ("Deleting is turned off for this role. Partial copies stay at the destination.",)
-        raise mapped from None
+        raise _move_denial(error) from None
     except PermissionError:
         raise MoveError("ACCESS_DENIED", 403) from None
 
 
+def _move_denial(error: AccessDenied) -> MoveError:
+    mapped = MoveError(_ACCESS_ERROR_CODES[error.code], 403)
+    if error.code == "DELETION_DISABLED_FOR_ROLE":
+        mapped.args = ("Deleting is turned off for this role. Partial copies stay at the destination.",)
+    return mapped
+
+
 def s3_unit(role, operation, callback):
+    """One storage step of a job, or of the plan or folder that its caller admitted."""
     token = safe_storage_logging.set(True)
     try:
         job = _active_job.get()
@@ -110,9 +115,27 @@ def s3_unit(role, operation, callback):
                 recheck(job, client)
             return callback(client)
 
-        return s3_client.execute_with_s3_retry(role, operation, checked)
+        if job is None:
+            return _unit(role, operation, checked)
+        attempt = job.attempt()
+        with s3_client.admitted(attempt):
+            try:
+                return _unit(role, operation, checked)
+            except Exception as error:
+                if attempt.abandoned_upload and not isinstance(error, (MoveError, config.ConfigInvalid)):
+                    # Reduced to its safe form here: later the note about the upload would be lost.
+                    raise safe_move_error(error, job.phase) from None
+                raise
     finally:
         safe_storage_logging.reset(token)
+
+
+def _unit(role, operation, callback):
+    try:
+        return s3_client.execute_with_s3_retry(role, operation, callback)
+    except AccessDenied as error:
+        # Refused by the check before one of the requests.
+        raise _move_denial(error) from None
 
 
 def head(client, bucket, key):
@@ -255,7 +278,9 @@ def build_plan(user, role, bucket, request):
     cfg = require_access(user, role, bucket, deleting=True)
     storage_fingerprint = s3_client.role_storage_fingerprint(role, cfg)
     roots = roots_for(request)
-    entries = enumerate_sources(role, bucket, roots)
+    attempt = s3_client.Attempt(role, user, (bucket,), storage_fingerprint)
+    with s3_client.admitted(attempt):
+        entries = enumerate_sources(role, bucket, roots)
     sources = {e.source for e in entries}
     destinations = set()
     for entry in entries:
@@ -267,9 +292,10 @@ def build_plan(user, role, bucket, request):
         for index in range(1, len(parts)):
             if "/".join(parts[:index]) in destinations:
                 raise MoveError("PLAN_CONFLICT", 409)
-    for _, target, _ in roots:
-        if s3_unit(role, "head", lambda client: name_exists(client, bucket, target)):
-            raise MoveError("CONFLICT", 409)
+    with s3_client.admitted(attempt):
+        for _, target, _ in roots:
+            if s3_unit(role, "head", lambda client: name_exists(client, bucket, target)):
+                raise MoveError("CONFLICT", 409)
     parents = tuple(sorted({item.path.rpartition("/")[0] for item in request.items if "/" in item.path}))
     for parent in parents:
         storage.exact_key(parent + "/")
@@ -303,8 +329,8 @@ def copy_entry(role, bucket, entry):
                 extra["StorageClass"] = metadata["StorageClass"]
         job = _active_job.get()
         # Inside a job every signed copy attempt (CopyObject and the multipart stages,
-        # SDK retries included) re-checks access and the storage target. The
-        # verification HEAD below stays unguarded so an existing copy is always recorded.
+        # SDK retries included) re-checks access, the deletion gate and the storage target. The
+        # verification HEAD below skips the deletion gate, so an existing copy is recorded.
         guard = (
             s3_client.destructive_delete_guard(client, lambda: recheck(job, client))
             if job is not None
@@ -321,7 +347,14 @@ def copy_entry(role, bucket, entry):
                     multipart_threshold=MULTIPART_THRESHOLD + (entry.size == MULTIPART_THRESHOLD), use_threads=False
                 ),
             )
-        result = client.head_object(Bucket=bucket, Key=entry.destination)
+        try:
+            result = client.head_object(Bucket=bucket, Key=entry.destination)
+        except s3_client.REFUSALS:
+            if job is not None:
+                # Copied, but its ETag may no longer be read: cleanup reports it and leaves it alone.
+                with job.lock:
+                    job.copied[entry.destination] = None
+            raise
         return result["ETag"]
 
     etag = s3_unit(role, "put", copy_one)
@@ -348,7 +381,8 @@ class Job:
     done: int = 0
     bytes_done: int = 0
     removed: int = 0
-    copied: dict[str, str] = field(default_factory=dict)
+    # Destination -> ETag of the copy; None when access was lost before it could be read.
+    copied: dict[str, str | None] = field(default_factory=dict)
     failures: list[dict] = field(default_factory=list)
     failures_total: int = 0
     finished_at: float | None = None
@@ -364,6 +398,12 @@ class Job:
             self.storage_fingerprint = s3_client.role_storage_fingerprint(
                 self.role, config.load_config(force_reload=True)
             )
+
+    def attempt(self):
+        """What each S3 request of this job is checked against: its owner, bucket and pinned target."""
+        user_id, generation = self.owner[:2]
+        owner = {"id": user_id, "auth_generation": generation}
+        return s3_client.Attempt(self.role, owner, (self.bucket,), self.storage_fingerprint)
 
     def fail(self, error, phase, key=None):
         failure = safe_move_error(error, phase, key).detail()
@@ -395,7 +435,7 @@ class Job:
 
 
 def recheck(job, client=None):
-    user, cfg = s3_client.load_destructive_state(job.owner[0])
+    user, cfg = s3_client.current_state(job.owner[0])
     if user is None or owner_identity(user) != job.owner:
         raise MoveError("ACCESS_DENIED", 403)
     require_access(user, job.role, job.bucket, deleting=True, snapshot=(user, cfg))

@@ -906,12 +906,15 @@ def test_recheck_loads_one_snapshot(storage, monkeypatch):
     _, user = storage
     job = moves.Job("snapshot", moves.owner_identity(user), "Default", "move-bucket", "op", "hash")
     get_user = Mock(wraps=users.get_user_by_id)
-    get_config = Mock(wraps=config.load_config)
+    get_config = Mock(wraps=config.current_config)
+    load_config = Mock(wraps=config.load_config)
     monkeypatch.setattr(users, "get_user_by_id", get_user)
-    monkeypatch.setattr(config, "load_config", get_config)
+    monkeypatch.setattr(config, "current_config", get_config)
+    monkeypatch.setattr(config, "load_config", load_config)
     moves.recheck(job)
     get_user.assert_called_once_with(user["id"])
-    get_config.assert_called_once_with(force_reload=True)
+    get_config.assert_called_once_with()
+    load_config.assert_not_called()
 
 
 @pytest.mark.parametrize(

@@ -9,7 +9,10 @@ import logging
 import os
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from contextvars import ContextVar, copy_context
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, BinaryIO, Callable, Dict, Iterator, Optional, Tuple, TypeVar
 from typing import Any as AnyType
@@ -17,21 +20,25 @@ from urllib.parse import urlsplit
 
 import boto3
 import botocore.utils
+from boto3.s3.transfer import TransferConfig
 from botocore.awsrequest import AWSHTTPConnection, AWSHTTPConnectionPool, AWSHTTPSConnection, AWSHTTPSConnectionPool
+from botocore.client import BaseClient
 from botocore.config import Config
 from botocore.credentials import RefreshableCredentials
-from botocore.exceptions import ClientError, CredentialRetrievalError, MetadataRetrievalError
+from botocore.exceptions import BotoCoreError, ClientError, CredentialRetrievalError, MetadataRetrievalError
 from botocore.session import Session as BotocoreSession
+from s3transfer.manager import TransferManager
 
 from another_s3_manager import access as access_service
 from another_s3_manager import accounts, net, storage
-from another_s3_manager.access import AccessDenied
-from another_s3_manager.config import load_config
+from another_s3_manager.access import AccessDenied, ConfigurationChanged
+from another_s3_manager.config import ConfigInvalid, load_config
 from another_s3_manager.constants import S3_USE_SSL, S3_VERIFY_SSL
 from another_s3_manager.errors import (
     MoveError,
     PartialDeleteError,
     RoleNotFoundError,
+    RoleUnavailableError,
     S3AccessDeniedError,
     S3ConfigError,
     S3EndpointNotAllowedError,
@@ -56,6 +63,14 @@ def load_destructive_state(user_id: int | None) -> tuple[dict | None, dict]:
     cfg = load_config(force_reload=True)
     current = users.get_user_by_id(user_id) if user_id is not None else None
     return current, cfg
+
+
+def current_state(user_id: int | None) -> tuple[dict | None, dict]:
+    """The account with its grants and the configuration, both as they are now: for a check, only to read."""
+    from another_s3_manager import config, users
+
+    cfg = config.current_config()
+    return users.get_user_by_id(user_id) if user_id is not None else None, cfg
 
 
 def require_current_destructive(
@@ -108,24 +123,211 @@ def storage_target_fingerprint(role: dict) -> str:
     return hashlib.sha256(json.dumps(target, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def role_storage_fingerprint(role: str, cfg: dict) -> str:
+def _role_definition(role: str, cfg: dict) -> dict:
     role_config = next((r for r in cfg.get("roles", []) if r.get("name") == role), None)
     if role_config is None:
         raise RoleNotFoundError(f"Role '{role}' not found in configuration")
+    return role_config
+
+
+@dataclass(frozen=True)
+class _Binding:
+    """What a role's client is built from: the storage target and the secret that signs.
+
+    It lives only in running operations and on the clients themselves. The secret is compared,
+    never hashed, shown or used as a key; everything else that identifies a client is in the target.
+    """
+
+    target: str
+    secret: str | None = field(repr=False)
+
+
+def _role_binding(role_config: dict) -> _Binding:
+    return _Binding(storage_target_fingerprint(role_config), role_config.get("secret_access_key"))
+
+
+def role_storage_fingerprint(role: str, cfg: dict) -> str:
+    role_config = _role_definition(role, cfg)
     return storage_target_fingerprint(role_config)
 
 
 def require_storage_target(role: str, fingerprint: str | None, cfg: dict, client=None) -> str:
-    """Pin one operation to its first client and reject config/client target drift."""
+    """Pin one operation to its first client and reject config/client drift, secrets included."""
     actual = client.__dict__.get("_asm_storage_fingerprint") if client is not None else None
     expected = fingerprint if fingerprint is not None else actual
     if (
         not isinstance(expected, str)
-        or role_storage_fingerprint(role, cfg) != expected
+        or (current := _role_binding(_role_definition(role, cfg))).target != expected
         or (client is not None and actual != expected)
+        or _client_binding(client) not in (None, current)
     ):
         raise MoveError("ROLE_CHANGED", 409)
     return expected
+
+
+def _client_binding(client) -> _Binding | None:
+    return None if client is None else client.__dict__.get("_asm_binding")
+
+
+# ASM's own answer to a dispatch: final, never an S3 failure to retry or to classify.
+REFUSALS = (AccessDenied, MoveError, RoleUnavailableError, ConfigInvalid, ConfigurationChanged)
+
+_ABANDONED_UPLOAD_NOTE = (
+    "An unfinished multipart upload was left in the bucket, because ASM was no longer allowed to remove it."
+)
+
+
+def _require_role_available(role: str, cfg: dict) -> None:
+    unavailable = getattr(cfg, "unavailable_roles", None)
+    if isinstance(unavailable, dict) and role in unavailable:
+        # The reason names stored fields: it belongs to the administrator, not to this caller.
+        raise RoleUnavailableError(unavailable[role][0])
+
+
+@dataclass(eq=False)
+class Attempt:
+    """What one Storage operation was admitted with; `check` repeats the admission.
+
+    Every request the operation sends runs it first: pages, parts, SDK and credential retries,
+    cleanups, temporary links. Nothing seen at admission is trusted later. Only the role's
+    connection is remembered: the operation must neither follow a role to another destination
+    nor go on with a secret that was replaced.
+    """
+
+    role: str
+    user: dict
+    buckets: tuple[str, ...] = ()
+    fingerprint: str | None = None
+    binding: _Binding | None = field(default=None, repr=False)
+    # A refused abort left the parts of a multipart upload in the bucket.
+    abandoned_upload: bool = False
+
+    def check(self, client=None) -> None:
+        """Refuse unless the account, role, buckets and connection (`client`'s too) still hold now."""
+        user = self.user
+        snapshot = _, cfg = current_state(user.get("id"))
+        # Request paths always pass a stored account. One without an id has nothing to look up.
+        if user.get("id") is not None:
+            user, cfg = require_current_account(user, self.role, snapshot=snapshot)
+        access_service.require_role(self.role, user, cfg)
+        for bucket in self.buckets:
+            access_service.require_bucket(self.role, bucket, user, cfg)
+        _require_role_available(self.role, cfg)
+        self.require_connection(_role_binding(_role_definition(self.role, cfg)))
+        if client is not None:
+            self.require_client(client)
+
+    def require_connection(self, current: _Binding) -> None:
+        """Refuse a connection other than the pinned one; the first one seen is pinned."""
+        if self.fingerprint is None:
+            self.fingerprint = current.target
+        if self.binding is None and current.target == self.fingerprint:
+            self.binding = current
+        if current != self.binding:
+            raise MoveError("ROLE_CHANGED", 409)
+
+    def require_client(self, client) -> None:
+        """In memory only: `client` must be built from the pinned connection."""
+        if client.__dict__.get("_asm_storage_fingerprint") not in (None, self.fingerprint):
+            raise MoveError("ROLE_CHANGED", 409)
+        if (binding := _client_binding(client)) is not None:
+            self.require_connection(binding)
+
+
+_active_attempt: ContextVar[Attempt | None] = ContextVar("asm_storage_attempt", default=None)
+
+
+# Role -> connection, shared by the operations of one action.
+_action_bindings: ContextVar[Dict[str, _Binding] | None] = ContextVar("asm_action_bindings", default=None)
+
+
+@contextmanager
+def one_action():
+    """The `*_for_role` calls inside are steps of one action: all of them keep its first connection.
+
+    Every step is still authorized on its own and checked before each request. An action
+    inside another one belongs to it.
+    """
+    if _action_bindings.get() is not None:
+        yield
+        return
+    token = _action_bindings.set({})
+    try:
+        yield
+    finally:
+        _action_bindings.reset(token)
+
+
+def admit(role: Optional[str], user_dict: Dict[str, Any], *buckets: str, fingerprint: str | None = None) -> Attempt:
+    """Authorize one operation and pin its storage target (`fingerprint`: already pinned by an earlier step)."""
+    from another_s3_manager import config
+
+    for bucket in buckets:
+        _validate_bucket_access(role, bucket, user_dict)
+    validated_role = validate_role_access(role, user_dict)
+    cfg = config.load_config(force_reload=False)
+    _require_role_available(validated_role, cfg)
+    try:
+        binding = _role_binding(_role_definition(validated_role, cfg))
+    except RoleNotFoundError:
+        # get_s3_client refuses it, with the same error.
+        return Attempt(validated_role, user_dict, buckets, fingerprint)
+    if (action := _action_bindings.get()) is not None:
+        binding = action.setdefault(validated_role, binding)
+    if fingerprint is None:
+        fingerprint = binding.target
+    elif fingerprint != binding.target:
+        raise MoveError("ROLE_CHANGED", 409)
+    return Attempt(validated_role, user_dict, buckets, fingerprint, binding)
+
+
+@contextmanager
+def admitted(attempt: Attempt):
+    """Every request that ASM's S3 clients send inside this block is checked against `attempt`."""
+    token = _active_attempt.set(attempt)
+    try:
+        yield
+    except Exception as error:
+        if not attempt.abandoned_upload or isinstance(error, (ConfigInvalid, ConfigurationChanged)):
+            raise
+        raise _with_abandoned_upload(error) from error.__cause__
+    finally:
+        _active_attempt.reset(token)
+
+
+def _with_abandoned_upload(error: Exception) -> Exception:
+    """The same failure, whose message also says what stayed in the bucket."""
+    if isinstance(error, (ClientError, BotoCoreError)):
+        error = classify_boto_error(error)
+    text = str(error)
+    message = f"{text}{'' if text.endswith('.') else '.'} {_ABANDONED_UPLOAD_NOTE}"
+    error.args = (message,)
+    if isinstance(error, AccessDenied):
+        error.message = message
+    return error
+
+
+def run_admitted(attempt: Attempt, operation: str, callback: Callable[[AnyType], "T"]) -> "T":
+    """Run one Storage operation: every request of it, retries included, is checked first."""
+    with admitted(attempt):
+        return execute_with_s3_retry(attempt.role, operation, callback)
+
+
+class _ContextExecutor(ThreadPoolExecutor):
+    """Workers see the submitter's context: the admitted attempt and the configuration operation."""
+
+    def submit(self, fn, /, *args, **kwargs):
+        return super().submit(copy_context().run, fn, *args, **kwargs)
+
+
+def _install_checked_upload(client) -> None:
+    """Replace boto3's `upload_fileobj`, whose worker threads would send parts without an attempt."""
+
+    def upload_fileobj(Fileobj, Bucket, Key, ExtraArgs=None):
+        with TransferManager(client, TransferConfig(), executor_cls=_ContextExecutor) as manager:
+            return manager.upload(fileobj=Fileobj, bucket=Bucket, key=Key, extra_args=ExtraArgs).result()
+
+    client.upload_fileobj = upload_fileobj
 
 
 def _register_encryption_handlers(client, enc: storage.Encryption) -> None:
@@ -173,6 +375,18 @@ def _verify_arg(verify_ssl: bool) -> Optional[bool]:
 
 _delete_guard_state = threading.local()
 
+# Writes of a move (single copy and the multipart copy stages) and its deletes.
+# Reads such as HeadObject are deliberately not guarded: after the last copy a move whose
+# deletion was turned off must still verify, and so record, what it copied.
+_GUARDED_OPERATIONS = (
+    "DeleteObject",
+    "DeleteObjects",
+    "CopyObject",
+    "CreateMultipartUpload",
+    "UploadPartCopy",
+    "CompleteMultipartUpload",
+)
+
 
 def _register_delete_handlers(client):
     """Install immutable handlers before publishing a client to worker threads."""
@@ -182,20 +396,33 @@ def _register_delete_handlers(client):
         if state is not None and state[0] is client:
             state[1]()
 
-    # Writes of a move (single copy and the multipart copy stages) and its deletes.
-    # Reads such as HeadObject are deliberately not guarded: a refused verification
-    # HEAD would lose track of a copy that already exists.
-    for operation in (
-        "DeleteObject",
-        "DeleteObjects",
-        "CopyObject",
-        "CreateMultipartUpload",
-        "UploadPartCopy",
-        "CompleteMultipartUpload",
-    ):
+    def check_attempt(operation_name=None, **kwargs):
+        # botocore signs every HTTP attempt anew, and before it refreshes credentials.
+        attempt = _active_attempt.get()
+        if attempt is None:
+            return
+        state = getattr(_delete_guard_state, "value", None)
+        if state is not None and state[0] is client and operation_name in _GUARDED_OPERATIONS:
+            # before_sign runs the stricter check against the current configuration.
+            attempt.require_client(client)
+            return
+        try:
+            attempt.check(client)
+        except Exception:
+            if operation_name == "AbortMultipartUpload":
+                attempt.abandoned_upload = True
+                logger.warning(
+                    "An unfinished multipart upload stays in the bucket: its removal was refused. role=%s bucket=%s",
+                    attempt.role,
+                    attempt.buckets[-1] if attempt.buckets else None,
+                )
+            raise
+
+    for operation in _GUARDED_OPERATIONS:
         client.meta.events.register(
             f"before-sign.s3.{operation}", before_sign, unique_id=f"asm-destructive-{operation}"
         )
+    client.meta.events.register("before-sign.s3", check_attempt, unique_id="asm-admitted-attempt")
     client.meta.events.register(
         "before-parameter-build.s3.DeleteObject",
         _mark_conditional_delete_context,
@@ -228,14 +455,45 @@ def delete_keys_batch(client, bucket: str, keys: list[str]) -> tuple[set[str], d
     return deleted, {key: failed.get(key, "STORAGE_ERROR") for key in keys if key not in deleted}
 
 
-# Cache for S3 clients per role
-_s3_clients_cache: Dict[tuple[str, str], AnyType] = {}
-# Guards the check-build-store sequence in get_s3_client (double-checked
-# locking, same shape as database.py's get_engine). R001 moved every boto3
-# call onto a worker-thread pool, so concurrent cache misses for the same
-# role are now real — without this lock two threads could both miss, both
-# assume the same role / build a client, and race the dict write.
+# One client per role: (role name, (configuration authority, storage target)). The authority makes a
+# client built from an older configuration unreachable for an operation that reads a newer one.
+_s3_clients_cache: Dict[tuple[str, tuple], AnyType] = {}
+# Guards the names around it, in memory only: no client is built or probed under it.
 _s3_clients_lock = threading.Lock()
+
+
+@dataclass(eq=False)
+class _ClientBuild:
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    # The builder and everyone waiting for it.
+    requests: int = 0
+
+
+# One build at a time per key: concurrent first requests share one STS call and one probe.
+_client_builds: Dict[tuple[str, tuple], _ClientBuild] = {}
+# Advances when clients are dropped: a build that was under way then is not cached.
+_s3_clients_epoch = 0
+
+
+@contextmanager
+def _exclusive_build(cache_key: tuple[str, tuple]):
+    """Hold the build of one client. The entry stays until its last waiter is done.
+
+    Otherwise a later request would make a second lock and build beside the waiters.
+    """
+    with _s3_clients_lock:
+        build = _client_builds.setdefault(cache_key, _ClientBuild())
+        build.requests += 1
+    try:
+        with build.lock:
+            yield
+    finally:
+        with _s3_clients_lock:
+            build.requests -= 1
+            if not build.requests:
+                del _client_builds[cache_key]
+
+
 T = TypeVar("T")
 
 # Set up logging
@@ -309,21 +567,16 @@ def _clear_boto3_cached_credentials() -> None:
 def invalidate_s3_client(role_name: Optional[str] = None) -> None:
     """Remove cached S3 client for the specified role.
 
-    Takes `_s3_clients_lock` so this mutation can never interleave with a
-    concurrent get_s3_client build-and-store: without it, a thread could
-    finish building+caching a fresh client for this exact role right as this
-    pop drops it, silently discarding work that was just done and forcing an
-    immediate, avoidable rebuild on the very next call for the role. The read
-    side (get_s3_client's fast path and in-lock double-check) uses a plain
-    `dict.get()`, which is atomic under the GIL on its own and therefore safe
-    even without this lock; taking it here as well is cheap (no network I/O
-    in this function) and removes that build-vs-invalidate thrash too.
+    A client still being built for it is not cached either: it may hold the credentials that
+    this call is there to drop.
     """
+    global _s3_clients_epoch
     cache_key = role_name or "default"
     with _s3_clients_lock:
         for key in list(_s3_clients_cache):
             if key[0] == cache_key:
                 _s3_clients_cache.pop(key, None)
+        _s3_clients_epoch += 1
 
 
 def _is_expired_credentials_error(error: BaseException) -> bool:
@@ -343,11 +596,11 @@ def _is_expired_credentials_error(error: BaseException) -> bool:
     }
 
     # Domain failures can contain arbitrary key names, codes, and SDK causes.
-    if isinstance(error, (PartialDeleteError, MoveError)):
+    if isinstance(error, (PartialDeleteError, *REFUSALS)):
         return False
 
     for chained_error in _iter_error_chain(error):
-        if isinstance(chained_error, (PartialDeleteError, MoveError)):
+        if isinstance(chained_error, (PartialDeleteError, *REFUSALS)):
             return False
         # Check for MetadataRetrievalError (used by container-role provider)
         if isinstance(chained_error, MetadataRetrievalError):
@@ -927,6 +1180,117 @@ def _create_s3_client_from_role(role: Dict[str, Any]) -> AnyType:
         return _build_s3_client(_new_boto3_session(), role, **client_kwargs)
 
 
+def _new_probed_client(role_name: Optional[str], role: dict, fingerprint: str) -> AnyType:
+    """Create and probe a client for one role definition. Network I/O: hold no shared lock."""
+    from another_s3_manager.errors import S3OperationError
+
+    # Create client
+    try:
+        role_type = role.get("type", "unknown")
+        logger.debug(f"Creating S3 client for role '{role_name or 'default'}' (type: {role_type})")
+        from another_s3_manager.config import resolve_role_encryption
+
+        encryption = resolve_role_encryption(role)
+        client = _create_s3_client_from_role(role)
+        _register_delete_handlers(client)
+        _register_encryption_handlers(client, encryption)
+        if isinstance(client, BaseClient):
+            _install_checked_upload(client)
+        # Before the probe: its requests are checked against the admitted target too.
+        client._asm_storage_fingerprint = fingerprint
+        client._asm_binding = _role_binding(role)
+    except S3EndpointNotAllowedError:
+        logger.warning("Storage endpoint refused: role=%s class=invalid", role.get("name"))
+        raise
+    except Exception:
+        logger.error(
+            f"Failed to create S3 client for role '{role_name or 'default'}'",
+            extra={
+                "role_name": role_name,
+                "role_type": role.get("type"),
+                "role_arn": role.get("role_arn") if role.get("type") == "assume_role" else None,
+            },
+            exc_info=True,
+        )
+        raise
+
+    # Probe the client to surface bad config (invalid region, unreachable
+    # endpoint, expired credentials) BEFORE caching. Roles with
+    # allowed_buckets configured are expected to lack ListAllMyBuckets
+    # permission — fall back to head_bucket. We iterate ALL allowed_buckets
+    # (not just the first) so a single deleted/renamed bucket out-of-band
+    # doesn't brick the entire role for users who only access the others.
+    try:
+        client.list_buckets()
+    except REFUSALS:
+        raise
+    except Exception as probe_error:
+        typed = classify_boto_error(probe_error)
+        if isinstance(typed, S3EndpointNotAllowedError):
+            raise typed from None
+        if isinstance(typed, S3AccessDeniedError):
+            allowed_buckets = role.get("allowed_buckets") or []
+            if isinstance(allowed_buckets, list) and allowed_buckets:
+                # Try each allowed bucket until one succeeds. As long as at
+                # least ONE responds, the credentials are valid — cache the
+                # client. Per-bucket NoSuchBucket / AccessDenied for the rest
+                # will surface on the actual operation, not at probe time.
+                head_failures: list[tuple[str, S3OperationError]] = []
+                for bucket_name in allowed_buckets:
+                    try:
+                        client.head_bucket(Bucket=str(bucket_name))
+                        break  # success — fall through to cache
+                    except REFUSALS:
+                        raise
+                    except Exception as head_error:
+                        failure = classify_boto_error(head_error)
+                        if isinstance(failure, S3EndpointNotAllowedError):
+                            raise failure from None
+                        head_failures.append((str(bucket_name), failure))
+                else:
+                    # Loop exhausted without break — every allowed bucket failed.
+                    # Surface the most-recent typed error with context about which
+                    # buckets were tried, so admins can spot config-vs-runtime issues.
+                    last_typed = head_failures[-1][1]
+                    bucket_summary = ", ".join(f"{name} ({err.code})" for name, err in head_failures)
+                    logger.error(
+                        f"S3 client probe (head_bucket) failed for ALL allowed_buckets on role "
+                        f"'{role_name or 'default'}': {bucket_summary}"
+                    )
+                    raise type(last_typed)(
+                        code=last_typed.code,
+                        message=(
+                            f"All allowed_buckets failed for this role: {bucket_summary}. "
+                            "Check the bucket names + credentials in the role config."
+                        ),
+                    ) from probe_error
+            else:
+                # No allowed_buckets configured AND the role's creds can't
+                # list all buckets. Wrap with the same friendly message that
+                # the legacy /api/buckets handler used (PR #14 contract) so
+                # frontend keeps showing actionable guidance, and add the
+                # fix path for admins.
+                logger.error(
+                    f"S3 client probe denied for role '{role_name or 'default'}' and no allowed_buckets configured"
+                )
+                raise S3AccessDeniedError(
+                    code=typed.code,
+                    message=(
+                        "Your credentials don't have permission to list all buckets. "
+                        "This is normal for scoped tokens (R2, MinIO, AWS IAM with bucket-scoped policies). "
+                        "Edit this role and fill in 'Allowed Buckets' with the bucket names you want to access, "
+                        "or grant ListAllMyBuckets."
+                    ),
+                ) from probe_error
+        else:
+            logger.error(
+                f"S3 client probe failed for role '{role_name or 'default'}': "
+                f"code={typed.code} status={typed.http_status}"
+            )
+            raise typed from probe_error
+    return client
+
+
 # Internal callers may use the default; request paths must validate an explicit role first.
 def get_s3_client(role_name: Optional[str] = None) -> AnyType:
     """
@@ -939,27 +1303,14 @@ def get_s3_client(role_name: Optional[str] = None) -> AnyType:
     S3OperationError so callers see the real error code immediately
     instead of caching a broken client.
 
-    Concurrency: the whole check-build-probe-store sequence on a cache miss
-    is guarded by `_s3_clients_lock` (double-checked locking, same shape as
-    database.py's get_engine). The lock is held ACROSS the network I/O
-    (client build + probe) rather than released and re-acquired — see the
-    module-level design note above `_s3_clients_lock` for why that's the
-    right tradeoff here: misses are rare (first request per role, or after
-    invalidation), so serializing them avoids duplicate STS AssumeRole calls
-    / duplicate probes for concurrent first-requests, at a cost that only
-    ever applies to that rare cold-start window — every cache HIT (the
-    overwhelming majority of calls) returns before the lock is ever touched.
+    Concurrency: building and probing are network I/O and hold only the lock of their own key, so
+    a slow endpoint delays neither another role nor a configuration save (which drops the
+    clients). Afterwards the client is cached only if nothing dropped clients meanwhile and its
+    configuration is still the one in use; otherwise it serves this call alone, and the check
+    before each request decides what it may still send.
 
-    Both the lock-free fast path and the in-lock double-check read the cache
-    with a single `dict.get()` rather than `if key in cache: return
-    cache[key]`. The two-step form is NOT atomic even though
-    `invalidate_s3_client`/`clear_s3_clients_cache` now also take
-    `_s3_clients_lock`: the fast-path read here is deliberately lock-free
-    (see above), so it can still race an invalidate/clear regardless of
-    whether those hold the lock. A bare `dict.get()` is a single atomic
-    operation under the GIL, so it can never observe a key that another
-    thread is mid-way through popping — the read is either the client or
-    `None`, never a `KeyError`.
+    Cache reads are a single `dict.get()`, atomic under the GIL: `if key in cache: return
+    cache[key]` could lose the key in between.
 
     Args:
         role_name: Name of the role to use, or None for default
@@ -968,137 +1319,45 @@ def get_s3_client(role_name: Optional[str] = None) -> AnyType:
         boto3 S3 client
     """
     # Import here to avoid circular dependency
-    from another_s3_manager.config import load_config
-    from another_s3_manager.errors import (
-        RoleNotFoundError,
-        S3OperationError,
-    )
+    from another_s3_manager import config as config_module
 
     # Select and fingerprint the same snapshot used to construct this client.
-    config = load_config(force_reload=False)
+    config = config_module.load_config(force_reload=False)
     roles = config.get("roles", [])
     if role_name:
         role = next((r for r in roles if r.get("name") == role_name), None)
         if role is None:
             raise RoleNotFoundError(f"Role '{role_name}' not found in configuration")
+        _require_role_available(role_name, config)
     else:
         role = roles[0] if roles else {"name": "Default", "type": "default"}
     fingerprint = storage_target_fingerprint(role)
-    cache_key = (role_name or "default", fingerprint)
+    cache_key = (role_name or "default", (getattr(config, "authority", None), fingerprint))
     cached_client = _s3_clients_cache.get(cache_key)
     if cached_client is not None:
         return cached_client
 
-    with _s3_clients_lock:
-        cached_client = _s3_clients_cache.get(cache_key)
+    if (attempt := _active_attempt.get()) is not None:
+        # Building may send an STS request and probes: the admission must hold now.
+        attempt.check()
+        attempt.require_connection(_role_binding(role))
+    with _exclusive_build(cache_key):
+        with _s3_clients_lock:
+            cached_client = _s3_clients_cache.get(cache_key)
+            epoch = _s3_clients_epoch
         if cached_client is not None:
             return cached_client
-
-        # Create client
-        try:
-            role_type = role.get("type", "unknown")
-            logger.debug(f"Creating S3 client for role '{role_name or 'default'}' (type: {role_type})")
-            from another_s3_manager.config import resolve_role_encryption
-
-            encryption = resolve_role_encryption(role)
-            client = _create_s3_client_from_role(role)
-            _register_delete_handlers(client)
-            _register_encryption_handlers(client, encryption)
-        except S3EndpointNotAllowedError:
-            logger.warning("Storage endpoint refused: role=%s class=invalid", role.get("name"))
-            raise
-        except Exception:
-            logger.error(
-                f"Failed to create S3 client for role '{role_name or 'default'}'",
-                extra={
-                    "role_name": role_name,
-                    "role_type": role.get("type"),
-                    "role_arn": role.get("role_arn") if role.get("type") == "assume_role" else None,
-                },
-                exc_info=True,
-            )
-            raise
-
-        # Probe the client to surface bad config (invalid region, unreachable
-        # endpoint, expired credentials) BEFORE caching. Roles with
-        # allowed_buckets configured are expected to lack ListAllMyBuckets
-        # permission — fall back to head_bucket. We iterate ALL allowed_buckets
-        # (not just the first) so a single deleted/renamed bucket out-of-band
-        # doesn't brick the entire role for users who only access the others.
-        try:
-            client.list_buckets()
-        except Exception as probe_error:
-            typed = classify_boto_error(probe_error)
-            if isinstance(typed, S3EndpointNotAllowedError):
-                raise typed from None
-            if isinstance(typed, S3AccessDeniedError):
-                allowed_buckets = role.get("allowed_buckets") or []
-                if isinstance(allowed_buckets, list) and allowed_buckets:
-                    # Try each allowed bucket until one succeeds. As long as at
-                    # least ONE responds, the credentials are valid — cache the
-                    # client. Per-bucket NoSuchBucket / AccessDenied for the rest
-                    # will surface on the actual operation, not at probe time.
-                    head_failures: list[tuple[str, S3OperationError]] = []
-                    for bucket_name in allowed_buckets:
-                        try:
-                            client.head_bucket(Bucket=str(bucket_name))
-                            break  # success — fall through to cache
-                        except Exception as head_error:
-                            failure = classify_boto_error(head_error)
-                            if isinstance(failure, S3EndpointNotAllowedError):
-                                raise failure from None
-                            head_failures.append((str(bucket_name), failure))
-                    else:
-                        # Loop exhausted without break — every allowed bucket failed.
-                        # Surface the most-recent typed error with context about which
-                        # buckets were tried, so admins can spot config-vs-runtime issues.
-                        last_typed = head_failures[-1][1]
-                        bucket_summary = ", ".join(f"{name} ({err.code})" for name, err in head_failures)
-                        logger.error(
-                            f"S3 client probe (head_bucket) failed for ALL allowed_buckets on role "
-                            f"'{role_name or 'default'}': {bucket_summary}"
-                        )
-                        raise type(last_typed)(
-                            code=last_typed.code,
-                            message=(
-                                f"All allowed_buckets failed for this role: {bucket_summary}. "
-                                "Check the bucket names + credentials in the role config."
-                            ),
-                        ) from probe_error
-                else:
-                    # No allowed_buckets configured AND the role's creds can't
-                    # list all buckets. Wrap with the same friendly message that
-                    # the legacy /api/buckets handler used (PR #14 contract) so
-                    # frontend keeps showing actionable guidance, and add the
-                    # fix path for admins.
-                    logger.error(
-                        f"S3 client probe denied for role '{role_name or 'default'}' and no allowed_buckets configured"
-                    )
-                    raise S3AccessDeniedError(
-                        code=typed.code,
-                        message=(
-                            "Your credentials don't have permission to list all buckets. "
-                            "This is normal for scoped tokens (R2, MinIO, AWS IAM with bucket-scoped policies). "
-                            "Edit this role and fill in 'Allowed Buckets' with the bucket names you want to access, "
-                            "or grant ListAllMyBuckets."
-                        ),
-                    ) from probe_error
-            else:
-                logger.error(
-                    f"S3 client probe failed for role '{role_name or 'default'}': "
-                    f"code={typed.code} status={typed.http_status}"
-                )
-                raise typed from probe_error
-
-        client._asm_storage_fingerprint = fingerprint
-        # Retain at most the current target for each role, without closing clients
-        # still in use by another thread.
-        for key in list(_s3_clients_cache):
-            if key[0] == cache_key[0]:
-                _s3_clients_cache.pop(key, None)
-        _s3_clients_cache[cache_key] = client
-        logger.debug(f"Successfully created, probed and cached S3 client for role '{role_name or 'default'}'")
-        return client
+        client = _new_probed_client(role_name, role, fingerprint)
+        with _s3_clients_lock:
+            if epoch == _s3_clients_epoch and config_module.is_in_use(config):
+                # Retain at most the current client of each role, without closing clients
+                # still in use by another thread.
+                for key in list(_s3_clients_cache):
+                    if key[0] == cache_key[0]:
+                        _s3_clients_cache.pop(key, None)
+                _s3_clients_cache[cache_key] = client
+    logger.debug(f"Successfully created and probed S3 client for role '{role_name or 'default'}'")
+    return client
 
 
 def _execute_with_retry_inner(role_name: Optional[str], callback: Callable[[AnyType], T]) -> T:
@@ -1115,8 +1374,8 @@ def _execute_with_retry_inner(role_name: Optional[str], callback: Callable[[AnyT
     while attempts < 2:
         try:
             client = get_s3_client(role_name)
-        except S3EndpointNotAllowedError:
-            raise  # The guard already logged the policy decision.
+        except (S3EndpointNotAllowedError, *REFUSALS):
+            raise  # A policy decision, already logged where it needs to be.
         except Exception as client_error:
             # Check if this is an expired credentials error
             is_expired = _is_expired_credentials_error(client_error)
@@ -1150,8 +1409,8 @@ def _execute_with_retry_inner(role_name: Optional[str], callback: Callable[[AnyT
 
         try:
             return callback(client)
-        except HTTPException:
-            # HTTPException should be propagated directly without retry
+        except (HTTPException, *REFUSALS):
+            # Already an answer, not an S3 failure: neither retried nor logged as one.
             raise
         except Exception as exc:  # noqa: BLE001 - propagate precise error later
             if isinstance(typed_storage_error(exc), S3EndpointNotAllowedError):
@@ -1254,16 +1513,15 @@ def clear_s3_clients_cache() -> None:
     expire (~1h for STS). The credential flush matches what the per-role
     `invalidate_s3_client + _clear_boto3_cached_credentials` retry sites do.
 
-    The dict `.clear()` itself is taken under `_s3_clients_lock`, same
-    reasoning as `invalidate_s3_client`: it prevents a concurrent
-    get_s3_client build-and-store from being silently discarded the instant
-    after it completes. The credential-cache flush runs after the lock is
-    released — it touches boto3/botocore session state, not this dict, and
-    doesn't need to be inside the critical section.
+    Clients still being built are not cached afterwards (see `invalidate_s3_client`). The
+    credential-cache flush runs after the lock is released: it touches boto3/botocore session
+    state, not this dict. This function must not load the configuration: a publication calls it
+    while it installs the new one.
     """
-    global _s3_clients_cache
+    global _s3_clients_epoch
     with _s3_clients_lock:
         _s3_clients_cache.clear()
+        _s3_clients_epoch += 1
     _clear_boto3_cached_credentials()
 
 
@@ -1302,13 +1560,14 @@ def _validate_bucket_access(role: str, bucket: str, user_dict: Dict[str, Any]) -
     Raises PermissionError if the user cannot use `role` OR if `bucket`
     is not in the role's allowed_buckets (when that list is configured).
     """
-    # Role-level check (raises PermissionError if not allowed).
-    validate_role_access(role, user_dict)
-
-    # Bucket-level check.
     from another_s3_manager.config import load_config
 
+    access_service.require_role_name(role)
     config = load_config(force_reload=False)
+    # Role-level check (raises PermissionError if not allowed).
+    access_service.require_role(role, user_dict, config)
+
+    # Bucket-level check.
     roles = config.get("roles", [])
     role_config = next((r for r in roles if r.get("name") == role), None)
     if role_config is None:
@@ -1343,7 +1602,8 @@ def list_buckets_for_role(role: str, user_dict: Dict[str, Any]) -> list:
     If the role has allowed_buckets configured, returns that list directly.
     Otherwise lists all buckets via S3 (requires s3:ListAllMyBuckets).
     """
-    validated_role = validate_role_access(role, user_dict)
+    attempt = admit(role, user_dict)
+    validated_role = attempt.role
 
     from another_s3_manager.config import load_config
 
@@ -1363,7 +1623,7 @@ def list_buckets_for_role(role: str, user_dict: Dict[str, Any]) -> list:
         response = s3_client.list_buckets()
         return [bucket["Name"] for bucket in response["Buckets"]]
 
-    return execute_with_s3_retry(validated_role, "list", fetch_buckets)
+    return run_admitted(attempt, "list", fetch_buckets)
 
 
 def list_objects_for_role(role: str, bucket: str, path: str, user_dict: Dict[str, Any]) -> list:
@@ -1373,8 +1633,7 @@ def list_objects_for_role(role: str, bucket: str, path: str, user_dict: Dict[str
     Returns list of file-object dicts (same shape as /api/buckets/{b}/files).
     Raises PermissionError on role/bucket access violation.
     """
-    _validate_bucket_access(role, bucket, user_dict)
-    validated_role = validate_role_access(role, user_dict)
+    attempt = admit(role, user_dict, bucket)
 
     prefix = storage.folder_prefix(path)
 
@@ -1411,7 +1670,7 @@ def list_objects_for_role(role: str, bucket: str, path: str, user_dict: Dict[str
         files.sort(key=lambda x: (not x["is_directory"], x["name"].lower()))
         return files
 
-    return execute_with_s3_retry(validated_role, "list", fetch_files)
+    return run_admitted(attempt, "list", fetch_files)
 
 
 def list_objects_recursive_for_role(
@@ -1440,8 +1699,7 @@ def list_objects_recursive_for_role(
     Note: `prefix` is used verbatim (no trailing slash injection); pass
     "logs/2026/" to scope to that subtree, "" to scan from bucket root.
     """
-    _validate_bucket_access(role, bucket, user_dict)
-    validated_role = validate_role_access(role, user_dict)
+    attempt = admit(role, user_dict, bucket)
 
     # S3's hard limit per ListObjectsV2 call is 1000; for larger pages, paginate.
     # The safety ceiling on a single call comes from the caller (config-driven
@@ -1498,7 +1756,7 @@ def list_objects_recursive_for_role(
             "key_count": len(files),
         }
 
-    return execute_with_s3_retry(validated_role, "list", fetch)
+    return run_admitted(attempt, "list", fetch)
 
 
 def _human_bytes(size: int) -> str:
@@ -1589,8 +1847,7 @@ def summarize_bucket_for_role(
 
     Raises PermissionError on role/bucket access violation.
     """
-    _validate_bucket_access(role, bucket, user_dict)
-    validated_role = validate_role_access(role, user_dict)
+    attempt = admit(role, user_dict, bucket)
 
     # Server-side floors: a pathological config value (0, negative) cannot
     # disable the walk or the prefix scan entirely.
@@ -1817,7 +2074,7 @@ def summarize_bucket_for_role(
             "newest_modified": newest.isoformat() if newest else None,
         }
 
-    return execute_with_s3_retry(validated_role, "list", fetch)
+    return run_admitted(attempt, "list", fetch)
 
 
 def list_objects_paginated_for_role(
@@ -1857,8 +2114,7 @@ def list_objects_paginated_for_role(
             "has_more":    bool,
         }
     """
-    _validate_bucket_access(role, bucket, user_dict)
-    validated_role = validate_role_access(role, user_dict)
+    attempt = admit(role, user_dict, bucket)
 
     # Defensive clamp — route already validates 1..1000 via FastAPI Query
     # constraints, but the helper is called directly from tests too.
@@ -1930,7 +2186,7 @@ def list_objects_paginated_for_role(
             "has_more": is_truncated,
         }
 
-    return execute_with_s3_retry(validated_role, "list", fetch)
+    return run_admitted(attempt, "list", fetch)
 
 
 def list_objects_client_load_for_role(
@@ -1975,8 +2231,7 @@ def list_objects_client_load_for_role(
             "next_token":  str | None,
         }
     """
-    _validate_bucket_access(role, bucket, user_dict)
-    validated_role = validate_role_access(role, user_dict)
+    attempt = admit(role, user_dict, bucket)
 
     # Defensive clamp. 1..200000 — high enough for the 595k-folder "Load all"
     # case to drain in a handful of chunks, low enough to refuse absurd values.
@@ -2074,7 +2329,7 @@ def list_objects_client_load_for_role(
             "next_token": next_token,
         }
 
-    return execute_with_s3_retry(validated_role, "list", fetch)
+    return run_admitted(attempt, "list", fetch)
 
 
 def head_object_for_role(role: str, bucket: str, path: str, user_dict: Dict[str, Any]) -> int:
@@ -2086,8 +2341,7 @@ def head_object_for_role(role: str, bucket: str, path: str, user_dict: Dict[str,
     """
     from botocore.exceptions import ClientError as _ClientError
 
-    _validate_bucket_access(role, bucket, user_dict)
-    validated_role = validate_role_access(role, user_dict)
+    attempt = admit(role, user_dict, bucket)
 
     def do_head(s3_client):
         try:
@@ -2099,7 +2353,7 @@ def head_object_for_role(role: str, bucket: str, path: str, user_dict: Dict[str,
                 raise FileNotFoundError(f"Object '{path}' not found in bucket '{bucket}'") from e
             raise
 
-    return execute_with_s3_retry(validated_role, "head", do_head)
+    return run_admitted(attempt, "head", do_head)
 
 
 def get_object_metadata_for_role(role: str, bucket: str, path: str, user_dict: Dict[str, Any]) -> Dict[str, Any]:
@@ -2115,8 +2369,7 @@ def get_object_metadata_for_role(role: str, bucket: str, path: str, user_dict: D
     """
     from botocore.exceptions import ClientError as _ClientError
 
-    _validate_bucket_access(role, bucket, user_dict)
-    validated_role = validate_role_access(role, user_dict)
+    attempt = admit(role, user_dict, bucket)
 
     def do_head(s3_client):
         try:
@@ -2134,7 +2387,7 @@ def get_object_metadata_for_role(role: str, bucket: str, path: str, user_dict: D
             "etag": (resp.get("ETag") or "").strip('"') or None,
         }
 
-    return execute_with_s3_retry(validated_role, "head", do_head)
+    return run_admitted(attempt, "head", do_head)
 
 
 def _read_at_most(body: Any, limit: int) -> bytes:
@@ -2181,8 +2434,8 @@ def read_object_for_role(
 
     from another_s3_manager.metrics import s3_bytes_total, safe_role_label
 
-    _validate_bucket_access(role, bucket, user_dict)
-    validated_role = validate_role_access(role, user_dict)
+    attempt = admit(role, user_dict, bucket)
+    validated_role = attempt.role
 
     def do_get(s3_client):
         reported = None
@@ -2209,7 +2462,7 @@ def read_object_for_role(
                 raise FileNotFoundError(f"Object '{path}' not found in bucket '{bucket}'") from e
             raise
 
-    body, reported = execute_with_s3_retry(validated_role, "get", do_get)
+    body, reported = run_admitted(attempt, "get", do_get)
     if max_bytes is not None:
         # The cap is checked on what the GET reported and received, not on an earlier HEAD.
         storage.check_read_size(max(reported or 0, len(body)), max_bytes)
@@ -2242,8 +2495,8 @@ def iter_object_for_role(
 
     from another_s3_manager.metrics import s3_bytes_total, safe_role_label
 
-    _validate_bucket_access(role, bucket, user_dict)
-    validated_role = validate_role_access(role, user_dict)
+    attempt = admit(role, user_dict, bucket)
+    validated_role = attempt.role
 
     def do_fetch(s3_client):
         try:
@@ -2254,7 +2507,7 @@ def iter_object_for_role(
                 raise FileNotFoundError(f"Object '{path}' not found in bucket '{bucket}'") from e
             raise
 
-    response = execute_with_s3_retry(validated_role, "get", do_fetch)
+    response = run_admitted(attempt, "get", do_fetch)
 
     content_length = response.get("ContentLength", 0)
     content_type = response.get("ContentType", "application/octet-stream")
@@ -2298,8 +2551,8 @@ def read_object_range_for_role(
 
     from another_s3_manager.metrics import s3_bytes_total, safe_role_label
 
-    _validate_bucket_access(role, bucket, user_dict)
-    validated_role = validate_role_access(role, user_dict)
+    attempt = admit(role, user_dict, bucket)
+    validated_role = attempt.role
 
     def do_get_range(s3_client):
         try:
@@ -2316,7 +2569,7 @@ def read_object_range_for_role(
                 raise FileNotFoundError(f"Object '{path}' not found in bucket '{bucket}'") from e
             raise
 
-    return execute_with_s3_retry(validated_role, "get", do_get_range)
+    return run_admitted(attempt, "get", do_get_range)
 
 
 # Extensions for which we force `Content-Type: <type>; charset=utf-8` on the
@@ -2395,8 +2648,8 @@ def generate_presigned_url_for_role(
 
     Raises PermissionError on role/bucket access violation.
     """
-    _validate_bucket_access(role, bucket, user_dict)
-    validated_role = validate_role_access(role, user_dict)
+    attempt = admit(role, user_dict, bucket)
+    validated_role = attempt.role
     # A temporary link can't send an SSE-C key: refuse before any client is built.
     # (An unknown role is refused by get_s3_client below, as before.)
     from another_s3_manager.config import require_role_presign_allowed
@@ -2425,7 +2678,7 @@ def generate_presigned_url_for_role(
         safe_role_label,
     )
 
-    url = execute_with_s3_retry(validated_role, "get", do_presign)
+    url = run_admitted(attempt, "get", do_presign)
     presigned_urls_total.labels(role=safe_role_label(validated_role or "unknown"), bucket=bucket).inc()
     presigned_url_ttl_seconds.observe(expires_in)
     return url
@@ -2439,9 +2692,10 @@ def create_folder_for_role(role: str, bucket: str, path: str, user_dict: Dict[st
 
     require_access(user_dict, role, bucket)
     storage.check_folder_path(path)
-    if s3_unit(role, "list", lambda client: name_exists(client, bucket, path)):
-        raise MoveError("ALREADY_EXISTS", 409)
-    s3_unit(role, "put", lambda client: client.put_object(Bucket=bucket, Key=path + "/", Body=b""))
+    with admitted(Attempt(role, user_dict, (bucket,))):
+        if s3_unit(role, "list", lambda client: name_exists(client, bucket, path)):
+            raise MoveError("ALREADY_EXISTS", 409)
+        s3_unit(role, "put", lambda client: client.put_object(Bucket=bucket, Key=path + "/", Body=b""))
     return {"path": path + "/"}
 
 
@@ -2463,8 +2717,8 @@ def put_object_for_role(
     """
     from another_s3_manager.metrics import s3_bytes_total, s3_objects_total, safe_role_label
 
-    _validate_bucket_access(role, bucket, user_dict)
-    validated_role = validate_role_access(role, user_dict)
+    attempt = admit(role, user_dict, bucket)
+    validated_role = attempt.role
 
     def do_put(s3_client):
         put_params: Dict[str, Any] = {
@@ -2483,7 +2737,7 @@ def put_object_for_role(
             role=safe_role_label(validated_role or "unknown"), bucket=bucket, operation="upload"
         ).inc()
 
-    execute_with_s3_retry(validated_role, "put", do_put)
+    run_admitted(attempt, "put", do_put)
 
 
 @guarded_write()
@@ -2516,8 +2770,8 @@ def upload_fileobj_for_role(
     """
     from another_s3_manager.metrics import s3_bytes_total, s3_objects_total, safe_role_label
 
-    _validate_bucket_access(role, bucket, user_dict)
-    validated_role = validate_role_access(role, user_dict)
+    attempt = admit(role, user_dict, bucket)
+    validated_role = attempt.role
 
     def do_put(s3_client):
         # execute_with_s3_retry may invoke this callback a SECOND time after a
@@ -2534,7 +2788,7 @@ def upload_fileobj_for_role(
             role=safe_role_label(validated_role or "unknown"), bucket=bucket, operation="upload"
         ).inc()
 
-    execute_with_s3_retry(validated_role, "put", do_put)
+    run_admitted(attempt, "put", do_put)
 
 
 @guarded_write(copy=True)
@@ -2580,9 +2834,8 @@ def _copy_object(
     """
     from another_s3_manager.metrics import s3_objects_total, safe_role_label
 
-    _validate_bucket_access(role, source_bucket, user_dict)
-    _validate_bucket_access(role, dest_bucket, user_dict)
-    validated_role = validate_role_access(role, user_dict)
+    attempt = admit(role, user_dict, source_bucket, dest_bucket, fingerprint=storage_fingerprint)
+    validated_role = attempt.role
 
     is_move = storage_fingerprint is not None
 
@@ -2633,7 +2886,7 @@ def _copy_object(
                 ) from error
             raise
 
-    return execute_with_s3_retry(validated_role, "put", do_copy)
+    return run_admitted(attempt, "put", do_copy)
 
 
 class _SourceChanged(Exception):
@@ -2710,8 +2963,8 @@ def _delete_exact_key(
     """Delete one exact key under the caller's reservation, rechecking each retry."""
     from another_s3_manager.metrics import s3_objects_total, safe_role_label
 
-    _validate_bucket_access(role, bucket, user_dict)
-    validated_role = validate_role_access(role, user_dict)
+    attempt = admit(role, user_dict, bucket, fingerprint=storage_fingerprint)
+    validated_role = attempt.role
 
     def do_delete(client):
         nonlocal storage_fingerprint
@@ -2759,10 +3012,11 @@ def _delete_exact_key(
         s3_objects_total.labels(role=safe_role_label(validated_role), bucket=bucket, operation="delete").inc()
         return {"message": "Successfully deleted 1 object(s)", "count": 1}
 
-    return execute_with_s3_retry(validated_role, "delete", do_delete)
+    return run_admitted(attempt, "delete", do_delete)
 
 
 @guarded_write(copy=True)
+@one_action()
 def move_object_for_role(
     role: str,
     source_bucket: str,
@@ -2778,9 +3032,7 @@ def move_object_for_role(
     concurrent writes that the marker may hide. Internal writers are reserved.
     """
 
-    _validate_bucket_access(role, source_bucket, user_dict)
-    _validate_bucket_access(role, dest_bucket, user_dict)
-    validated_role = validate_role_access(role, user_dict)
+    attempt = admit(role, user_dict, source_bucket, dest_bucket)
     require_current_destructive(user_dict, role, source_bucket)
 
     storage_fingerprint = None
@@ -2792,7 +3044,7 @@ def move_object_for_role(
         return _head_move_source(client, source_bucket, source_path)
 
     try:
-        source = execute_with_s3_retry(validated_role, "head", head_source)
+        source = run_admitted(attempt, "head", head_source)
     except ClientError as error:
         typed = classify_boto_error(error)
         if isinstance(typed, S3AccessDeniedError) or typed.http_status == 403:
@@ -2877,7 +3129,7 @@ def move_object_for_role(
         if not copied:
             raise
         typed = typed_storage_error(error)
-        if isinstance(typed, S3EndpointNotAllowedError):
+        if isinstance(typed, (S3EndpointNotAllowedError, RoleUnavailableError)):
             reason = typed.code
             denial_message = f"Copied, source kept. {typed}"
         else:
@@ -2925,8 +3177,8 @@ def delete_object_for_role(role: str, bucket: str, path: str, user_dict: Dict[st
     """
     from another_s3_manager.metrics import s3_objects_total, safe_role_label
 
-    _validate_bucket_access(role, bucket, user_dict)
-    validated_role = validate_role_access(role, user_dict)
+    attempt = admit(role, user_dict, bucket)
+    validated_role = attempt.role
     require_current_destructive(user_dict, role, bucket)
 
     is_directory = path.endswith("/")
@@ -2940,15 +3192,8 @@ def delete_object_for_role(role: str, bucket: str, path: str, user_dict: Dict[st
 
     def require_current_delete(client):
         nonlocal storage_fingerprint
-        try:
-            cfg = require_current_destructive(user_dict, role, bucket)
-            storage_fingerprint = require_storage_target(role, storage_fingerprint, cfg, client)
-        except AccessDenied as error:
-            error.details["count"] = len(deleted_keys)
-            raise
-        except MoveError as error:
-            error.objects = len(deleted_keys)
-            raise
+        cfg = require_current_destructive(user_dict, role, bucket)
+        storage_fingerprint = require_storage_target(role, storage_fingerprint, cfg, client)
 
     def do_delete(s3_client):
         nonlocal objects_to_delete
@@ -3017,4 +3262,11 @@ def delete_object_for_role(role: str, bucket: str, path: str, user_dict: Dict[st
             raise PartialDeleteError(len(deleted_keys), failed)
         return {"message": f"Successfully deleted {len(deleted_keys)} object(s)", "count": len(deleted_keys)}
 
-    return execute_with_s3_retry(validated_role, "delete", do_delete)
+    try:
+        return run_admitted(attempt, "delete", do_delete)
+    except AccessDenied as error:
+        error.details["count"] = len(deleted_keys)
+        raise
+    except MoveError as error:
+        error.objects = len(deleted_keys)
+        raise

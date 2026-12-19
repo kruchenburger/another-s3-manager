@@ -27,6 +27,7 @@ the S3 client rather than a module inside ``storage/``. Rules move here, or into
 ``storage/``, in later PRs; this module only draws the boundary.
 """
 
+from contextlib import AbstractContextManager
 from typing import Any
 
 from botocore.exceptions import BotoCoreError, ClientError
@@ -50,6 +51,7 @@ __all__ = [
     "list_objects_paginated_for_role",
     "list_objects_recursive_for_role",
     "move_object_for_role",
+    "one_action",
     "put_object_for_role",
     "read_object_for_role",
     "read_object_range_for_role",
@@ -72,6 +74,11 @@ def _call(name: str, *args: Any, **kwargs: Any) -> Any:
 
 
 # --- Clients and roles ---
+
+
+def one_action() -> AbstractContextManager[None]:
+    """Several operations that answer one request: they must all reach the same storage, else ROLE_CHANGED."""
+    return s3_client.one_action()
 
 
 def clear_s3_clients_cache(*args: Any, **kwargs: Any) -> None:
