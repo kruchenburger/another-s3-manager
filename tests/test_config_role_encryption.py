@@ -9,7 +9,7 @@ from hypothesis import strategies as st
 
 from another_s3_manager import s3_client, storage
 from tests.configuration.stored_config import rows
-from tests.settings_store import import_settings, own_settings
+from tests.settings_store import import_settings, own_settings, sent_back
 from tests.test_main import login
 
 KEY = "0123456789abcdef0123456789abcdef"  # exactly 32 bytes
@@ -550,10 +550,11 @@ def test_env_role_unchanged_accepts_hidden_kms_key_id(app_client, stored_setting
         {**SSE_C_ENV, "S3_1_ENDPOINT": "minio:9000", "S3_1_USE_SSL": "false", "SSE_TYPE": "KMS", "SSE_KEY": KMS_ID},
     )
     _, headers = login(app_client)
-    payload = app_client.get("/api/config", headers=headers).json()
-    env_role = payload["roles"][0]
+    shown = app_client.get("/api/config", headers=headers).json()
+    env_role = shown["roles"][0]
+    payload = {**sent_back(shown), "roles": [env_role, *sent_back(shown)["roles"][1:]]}
     assert env_role["sse_kms_key_id_set"] is True and "sse_kms_key_id" not in env_role
-    assert KMS_ID not in json.dumps(payload)
+    assert KMS_ID not in json.dumps(shown)
     response = app_client.post("/api/config", json=payload, headers=headers)
     assert response.status_code == 200, response.text
     env_role["sse_kms_key_id"] = "alias/a-guess"

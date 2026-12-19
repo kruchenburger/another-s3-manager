@@ -9,7 +9,7 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterable
 from contextlib import contextmanager, nullcontext
 from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence
 
@@ -142,25 +142,24 @@ def stored_name_problem(name: str) -> str | None:
     return None
 
 
-def check_startup_issuer() -> None:
-    """Resolve the dialect outside publication locks, then check the one stored name the environment supplies."""
+def check_startup_names(role_names: Iterable[str] = ()) -> None:
+    """Resolve the dialect outside publication locks, then check the issuer and these role names against it."""
     from another_s3_manager.config import StoredNameInvalid
 
     database.get_engine()
     if problem := stored_name_problem(os.environ.get("OIDC_ISSUER", "")):
         raise StoredNameInvalid(f"OIDC_ISSUER {problem}")
+    for name in role_names:
+        if isinstance(name, str) and (problem := stored_name_problem(name)):
+            raise StoredNameInvalid(f"Role name {problem}")
 
 
 def startup_roles() -> list[dict]:
     """Check the effective startup snapshot against what the database can store."""
-    from another_s3_manager.config import StoredNameInvalid, load_config
+    from another_s3_manager.config import load_config
 
-    check_startup_issuer()
     roles = load_config(force_reload=True).get("roles", [])
-    for role in roles:
-        name = role.get("name")
-        if isinstance(name, str) and (problem := stored_name_problem(name)):
-            raise StoredNameInvalid(f"Role name {problem}")
+    check_startup_names(role.get("name") for role in roles)
     return roles
 
 

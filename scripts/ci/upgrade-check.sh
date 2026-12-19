@@ -73,6 +73,10 @@ expect_storage() { # expect_storage <what>
     fail "$1: the MinIO role does not list its bucket"
   ok "$1"
 }
+logged() { # logged <text>; through a file: with pipefail, grep -q closing the pipe early would read as "absent"
+  docker logs asm-upgrade >"$work/log" 2>&1
+  grep -Fq -- "$1" "$work/log"
+}
 in_volume() { # in_volume <shell command>
   docker run --rm -v "$volume:/app/data" --entrypoint sh "$image" -c "$1"
 }
@@ -107,16 +111,17 @@ expect_config "config.json was imported, private storage still allowed" '
   .configuration.mode == "database" and .configuration.endpoint_policy == "compatible" and
   any(.roles[]; .name == "minio" and .available and .allowed_buckets == ["upgrade"]) and
   any(.roles[]; .name == "everything" and .allowed_buckets == null)'
-docker logs asm-upgrade 2>&1 | grep -Fq 'Access to private and loopback addresses was preserved' ||
+logged 'Access to private and loopback addresses was preserved' ||
   fail "no warning about the preserved access to private addresses"
 login member "$member_password"
 expect_storage "the member keeps the role, and MinIO works without ASM_ALLOWED_STORAGE_ORIGINS"
 in_volume 'test ! -e /app/data/config.json && test "$(stat -c %a /app/data/config.json.migrated.bak)" = 600 &&
   test "$(stat -c %a /app/data/config.key)" = 600' || fail "config.json was not retired"
-if in_volume "cat /app/data/another_s3_manager.db*" | grep -aFq "$secret"; then
+in_volume "cat /app/data/another_s3_manager.db*" >"$work/database"
+if grep -aFq "$secret" "$work/database"; then
   fail "the database holds a plaintext credential"
 fi
-if docker logs asm-upgrade 2>&1 | grep -Fq "$secret"; then fail "the log holds a credential"; fi
+if logged "$secret"; then fail "the log holds a credential"; fi
 ok "the file was retired and the credential is encrypted"
 start "$image"
 login admin "$ADMIN_PASSWORD"
@@ -159,7 +164,7 @@ private=$(jq -c '{schema_version: 2} + . | .roles[0].endpoint_url = "http://10.0
 # A save looks up no host name: the connection is what is refused.
 [ "$(save "$(jq -c '{schema_version: 2} + .' <<<"$settings")")" = 200 ] || fail "the settings were refused: $(cat "$work/answer")"
 status=$(curl -s -o "$work/answer" -w '%{http_code}' -b "$jar" "$base/api/buckets/upgrade/files?role=minio")
-[ "$status" -ge 400 ] && docker logs asm-upgrade 2>&1 | grep -Fq 'Storage endpoint refused' ||
+[ "$status" -ge 400 ] && logged 'Storage endpoint refused' ||
   fail "a new installation connected to private storage"
 ok "private storage is refused"
 start "$image" -e ASM_ALLOWED_STORAGE_ORIGINS=http://minio:9000

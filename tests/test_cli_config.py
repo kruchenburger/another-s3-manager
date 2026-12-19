@@ -210,10 +210,15 @@ def test_nothing_changes_before_a_start_recorded_the_authority(run, write, tmp_p
     assert not (tmp_path / "data" / protection.DEFAULT_KEY_FILE_NAME).exists()
 
 
-def test_looking_works_before_a_start_recorded_the_authority(run, tmp_path):
+@pytest.mark.parametrize(
+    "origin,policy", [(control_record.FRESH, "strict"), (control_record.LEGACY_DATABASE, "compatible")]
+)
+def test_looking_works_before_a_start_recorded_the_authority(run, tmp_path, origin, policy):
+    with database.session_scope() as session:
+        session.get(AppConfig, 0).control = control_record.new(origin).dump()
     status = json.loads(run("config", "status", "--json").out)
     assert (status["mode"], status["generation"]) == ("uninitialized", 0)
-    assert status["endpoint_policy"]["effective"] == "strict"  # this schema was created new
+    assert status["endpoint_policy"]["effective"] == policy
     output = tmp_path / "export.json"
     run("config", "export", "--output", output)
     assert document.parse_interchange(output.read_bytes()).config["roles"][0]["name"] == "Default"

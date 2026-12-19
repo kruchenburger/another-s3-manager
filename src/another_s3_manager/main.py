@@ -295,14 +295,6 @@ def run_startup_tasks() -> None:
     # served; names, booleans and enumerated settings only are logged, never a secret.
     refuse_invalid_s3manager_env()  # already passed at import; repeated for a changed environment
     compat = config_module.env_bootstrap()
-    if compat.active:
-        for line in compat.warnings:
-            logger.warning("s3manager environment: %s", line)
-        logger.info(
-            "s3manager environment: %d role(s) from environment: %s",
-            len(compat.roles),
-            ", ".join(role["name"] for role in compat.roles),
-        )
     try:
         config_module.storage_endpoint_policy(compatible=False)
     except ValueError as error:
@@ -322,7 +314,7 @@ def run_startup_tasks() -> None:
     try:
         resolve_data_dir()
         schema.check_startup_database()
-        access_service.check_startup_issuer()
+        access_service.check_startup_names(role["name"] for role in compat.roles)
         if (recorded := _recorded_mode()) is not None:
             config_module.check_startup(recorded)
     except (LocationError, schema.DatabaseStartupError, config_module.StoredNameInvalid) as error:
@@ -330,6 +322,14 @@ def run_startup_tasks() -> None:
         raise SystemExit(1) from None
     except config_module.DocumentError as error:
         _refuse_configuration(error)
+    if compat.active:
+        for line in compat.warnings:
+            logger.warning("s3manager environment: %s", line)
+        logger.info(
+            "s3manager environment: %d role(s) from environment: %s",
+            len(compat.roles),
+            ", ".join(role["name"] for role in compat.roles),
+        )
     try:
         _run_alembic_upgrade()
     except schema.DatabaseStartupError as error:

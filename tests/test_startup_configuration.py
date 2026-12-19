@@ -70,13 +70,14 @@ def test_a_new_installation_is_strict(engine):
 
 def test_an_upgrade_imports_the_file_and_keeps_access(engine):
     previous_release_schema(engine, BEFORE_CONFIG)
-    users.create_user("member", "hash", allowed_roles=["Team"], must_change_password=False)
+    with engine.begin() as connection:  # the only account of this schema
+        connection.exec_driver_sql("INSERT INTO user_roles (user_id, role_name) VALUES (1, 'Team')")
     write(TEAM, KEYED, default_role="Team")
     start()
     recorded = control_of(engine)
     assert (recorded.mode, recorded.origin) == ("database", control_record.LEGACY_DATABASE)
     assert not config.storage_endpoint_policy().strict and has_key()
-    member = users.get_user_by_username("member")
+    member = users.get_user_by_username("kept")
     # The instance-wide default of 1.x becomes the member's own, from the adopted configuration.
     assert (member["allowed_roles"], member["default_role"]) == (["Team"], "Team")
     assert not config.CONFIG_FILE.exists() and recorded.source["retirement"] == "retired"
@@ -172,10 +173,13 @@ def test_the_file_waits_until_every_account_is_adopted(engine, caplog, monkeypat
 
 @pytest.mark.sqlite_only
 def test_another_data_dir_in_the_file_stops_before_anything_is_created(monkeypatch, tmp_path, caplog):
+    from another_s3_manager import main
+
     monkeypatch.delenv("DATA_DIR")
     named = tmp_path / "elsewhere"
     write(TEAM, data_dir=str(named))
     monkeypatch.setattr(constants, "_resolved_data_dir", None)
+    monkeypatch.setattr(main, "LocationError", constants.LocationError)  # other tests reload `constants`
     before = sorted(tmp_path.rglob("*"))
     with pytest.raises(SystemExit):
         start()

@@ -191,7 +191,7 @@ def test_a_read_only_file_is_followed(monkeypatch, origin, mode):
     assert control() == control_record.ControlRecord("managed", origin)
     assert not has_document() and not key_file().exists()
     loaded = config.load_config()
-    assert loaded.authority.kind == "file" and len(loaded["roles"]) == 2
+    assert loaded.authority.mode == "managed" and len(loaded["roles"]) == 2
     assert config.storage_endpoint_policy().strict is (origin == FRESH)
     assert config.CONFIG_FILE.read_bytes() == content and backups() == []
 
@@ -526,8 +526,9 @@ def killed_before_commit():
         if text.startswith("INSERT INTO app_config"):
             written.append(text)
 
-    def die(_connection):
+    def die(connection):
         if written:
+            connection.invalidate()  # a dead process takes its connection with it
             raise Killed
 
     engine = database.get_engine()

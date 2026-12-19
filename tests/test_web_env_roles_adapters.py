@@ -7,7 +7,7 @@ import pytest
 
 from another_s3_manager import access, config, users
 from tests.configuration.stored_config import rows
-from tests.settings_store import import_settings, own_settings, save_config
+from tests.settings_store import import_settings, own_settings, save_config, sent_back
 from tests.test_admin_password_sync import _fresh_main
 from tests.test_main import login
 from tests.test_role_grants import member
@@ -174,8 +174,9 @@ def test_post_config_env_role_with_other_secret_answers_422(app_client, stored_s
 def test_post_config_env_role_as_get_shows_it_is_accepted(app_client, stored_settings, monkeypatch):
     set_env(monkeypatch, LOCAL)
     _, headers = login(app_client)
-    payload = app_client.get("/api/config", headers=headers).json()
-    payload["roles"][0]["secret_access_key"] = "***REDACTED***"
+    shown = app_client.get("/api/config", headers=headers).json()
+    payload = sent_back(shown)
+    payload["roles"][0] = {**shown["roles"][0], "secret_access_key": "***REDACTED***"}
     response = app_client.post("/api/config", json=payload, headers=headers)
     assert response.status_code == 200, response.text
 
@@ -335,6 +336,8 @@ def test_startup_refuses_unstorable_names_on_server(monkeypatch, tmp_path, main_
     name = "x" * 300
     if source == "env":
         set_env(monkeypatch, {**LOCAL, "S3_1_NAME": name})
+    elif source == "file":
+        config.CONFIG_FILE.write_text(json.dumps({"roles": [{"type": "default", "name": name}]}))
         # SQLite can't run the server's locking statement, so the pretended server begins after it.
         monkeypatch.setattr(database.get_engine().dialect, "name", "sqlite")
         activate = config.activate
@@ -344,8 +347,6 @@ def test_startup_refuses_unstorable_names_on_server(monkeypatch, tmp_path, main_
             monkeypatch.setattr(database.get_engine().dialect, "name", "mysql")
 
         monkeypatch.setattr(config, "activate", activated)
-    elif source == "file":
-        config.CONFIG_FILE.write_text(json.dumps({"roles": [{"type": "default", "name": name}]}))
     else:
         set_env(
             monkeypatch,
