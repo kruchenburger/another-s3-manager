@@ -48,62 +48,104 @@ APP_DESCRIPTION = "Lightweight S3 file management interface"
 APP_VERSION = os.environ.get("APP_VERSION", "dev")
 
 
-def get_data_dir() -> Path:
-    """
-    Get the data directory for users.json and bans.json.
-    Checks environment variable DATA_DIR first, then config.json, then defaults to BASE_DIR.
-    """
-    # Check environment variable first
-    env_data_dir = os.getenv("DATA_DIR")
-    if env_data_dir:
-        data_dir = Path(env_data_dir)
-        data_dir.mkdir(parents=True, exist_ok=True)
-        return data_dir
+class LocationError(RuntimeError):
+    """The data directory is not certain. Nothing was opened or created; the text is for the operator."""
 
-    # Check config.json
+
+def _other_data_dir(named: str) -> LocationError:
+    return LocationError(
+        "The configuration's data_dir differs from the resolved data directory.\n"
+        "Set this environment line and restart:\n"
+        f"DATA_DIR={os.path.abspath(named)}"
+    )
+
+
+# The generated session signing key in the data directory (Access owns its content).
+JWT_SECRET_FILE_NAME = "jwt_secret"
+
+# The directory this process settled on, with the settings it was resolved from.
+_resolved_data_dir: tuple[tuple, Path] | None = None
+
+
+def resolve_data_dir() -> Path:
+    """The one answer to where ASM keeps its database, accounts, keys and secrets. Creates nothing.
+
+    `DATA_DIR` wins; otherwise the directory comes from where the configuration file is placed.
+    The file itself is read only to notice a `data_dir` that ASM 1.x would have followed: using
+    another directory then would start an empty ASM beside the real one, so that raises
+    LocationError. An answer holds for the life of the process.
+    """
+    return _resolve_location()[0]
+
+
+def require_certain_data_dir() -> None:
+    """Raise LocationError rather than start a new database or key in a directory that may be wrong.
+
+    The configuration file can't be read, so it might name another one. Data that is already here
+    settles it.
+    """
+    directory, certain = _resolve_location()
+    if not certain and not any((directory / name).exists() for name in (_DB_FILENAME, JWT_SECRET_FILE_NAME)):
+        raise LocationError(
+            f"The configuration file {CONFIG_FILE} could not be read to find the data directory. "
+            "Fix the file, or set DATA_DIR."
+        )
+
+
+def _resolve_location() -> tuple[Path, bool]:
+    global _resolved_data_dir
+    explicit = os.getenv("DATA_DIR")
+    if explicit:
+        return Path(explicit), True
+    inputs = (os.getenv("S3_FILE_MANAGER_CONFIG"), CONFIG_FILE)
+    if _resolved_data_dir is not None and _resolved_data_dir[0] == inputs:
+        return _resolved_data_dir[1], True
+    directory = _default_data_dir()
     try:
-        from another_s3_manager.config import load_config
-
-        config = load_config(force_reload=False)
-        config_data_dir = config.get("data_dir")
-        if config_data_dir:
-            data_dir = Path(config_data_dir)
-            data_dir.mkdir(parents=True, exist_ok=True)
-            return data_dir
-    except (ImportError, Exception):
-        pass
-
-    return _default_data_dir(create=True)
+        settings = json.loads(CONFIG_FILE.read_bytes())
+    except FileNotFoundError:
+        settings = {}
+    except (OSError, ValueError, RecursionError):
+        return directory, False
+    legacy = settings.get("data_dir") if isinstance(settings, dict) else None
+    if isinstance(legacy, str) and legacy and os.path.realpath(legacy) != os.path.realpath(directory):
+        raise _other_data_dir(legacy)
+    _resolved_data_dir = (inputs, directory)
+    return directory, True
 
 
-def _default_data_dir(*, create: bool) -> Path:
+def get_data_dir() -> Path:
+    """`resolve_data_dir`, created if needed."""
+    directory = resolve_data_dir()
+    if os.getenv("DATA_DIR"):
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory
+    configured = os.getenv("S3_FILE_MANAGER_CONFIG")
+    preferred = Path(configured).parent if configured else directory
+    if not _usable_dir(directory):
+        logger.error("No writable data directory found; set DATA_DIR to a writable, persistent directory.")
+    elif directory != preferred:
+        logger.warning(
+            "Data directory %s (next to S3_FILE_MANAGER_CONFIG) is not writable; using %s. "
+            "Set DATA_DIR to a writable, persistent directory.",
+            preferred,
+            directory,
+        )
+    return directory
+
+
+def _default_data_dir() -> Path:
     # An explicitly placed config file marks the data location: keep the DB next
     # to it. The image sets S3_FILE_MANAGER_CONFIG=/app/data/config.json, so a
-    # plain `docker run -v ...:/app/data` persists everything (ASM-67). DATA_DIR
-    # and config `data_dir` above still win.
+    # plain `docker run -v ...:/app/data` persists everything (ASM-67).
     # The *configured* path is used, not the resolved one: with the legacy
     # fallback active CONFIG_FILE sits in the package dir, which the image keeps
     # root-owned. A read-only config dir (ConfigMap) is skipped the same way.
     configured = os.getenv("S3_FILE_MANAGER_CONFIG")
-    if configured:
-        candidates = [Path(configured).parent, IMAGE_DATA_DIR, BASE_DIR]
-        usable = _usable_dir if create else _can_use_dir
-        for candidate in candidates:
-            if usable(candidate):
-                if create and candidate != candidates[0]:
-                    logger.warning(
-                        "Data directory %s (next to S3_FILE_MANAGER_CONFIG) is not writable; using %s. "
-                        "Set DATA_DIR to a writable, persistent directory.",
-                        candidates[0],
-                        candidate,
-                    )
-                return candidate
-        if create:
-            logger.error("No writable data directory found; set DATA_DIR to a writable, persistent directory.")
-        return candidates[0]
-
-    # Default to BASE_DIR
-    return BASE_DIR
+    if not configured:
+        return BASE_DIR
+    candidates = [Path(configured).parent, IMAGE_DATA_DIR, BASE_DIR]
+    return next((candidate for candidate in candidates if _can_use_dir(candidate)), candidates[0])
 
 
 # The image's writable data dir (Dockerfile: chown app /app/data).
@@ -140,21 +182,13 @@ _DB_FILENAME = "another_s3_manager.db"
 
 
 def peek_db_path() -> Path:
-    """Resolve the default SQLite file without publishing config or creating directories."""
-    if directory := os.getenv("DATA_DIR"):
-        return Path(directory) / _DB_FILENAME
-    try:
-        with CONFIG_FILE.open(encoding="utf-8") as stream:
-            config = json.load(stream)
-    except (OSError, ValueError):
-        config = {}
-    if isinstance(config, dict) and isinstance(directory := config.get("data_dir"), str) and directory:
-        return Path(directory) / _DB_FILENAME
-    return _default_data_dir(create=False) / _DB_FILENAME
+    """The default SQLite file. Creates nothing."""
+    return resolve_data_dir() / _DB_FILENAME
 
 
 def get_db_path() -> Path:
-    """Get the SQLite DB file path. Lives next to users.json/bans.json under DATA_DIR."""
+    """The SQLite DB file path, next to users.json/bans.json; its directory is created if needed."""
+    require_certain_data_dir()
     return get_data_dir() / _DB_FILENAME
 
 
