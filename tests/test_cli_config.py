@@ -13,7 +13,7 @@ import pytest
 from cryptography.fernet import Fernet
 from sqlalchemy import select
 
-from another_s3_manager import cli, config, control_record, database, schema, storage
+from another_s3_manager import cli, config, constants, control_record, database, schema, storage
 from another_s3_manager.access import users
 from another_s3_manager.configuration import document, protection
 from another_s3_manager.database import session_scope
@@ -926,7 +926,11 @@ def test_rollback_export_is_a_complete_1_8_file(run, tmp_path, monkeypatch):
     command = ("config", "prepare-rollback", "--to", "1.8", "--output", output)
     result = run(*command, answer="y")
     assert result.prompts == ["Write a plaintext configuration for ASM 1.8? [y/N] "]
-    assert result.err == "Source generation: 3\n"
+    # The new file alone would make 1.8 look for its database beside it.
+    assert result.err == (
+        "Source generation: 3\nStart ASM 1.8 with these settings:\n"
+        f"S3_FILE_MANAGER_CONFIG={output}\nDATA_DIR={constants.get_data_dir()}\n"
+    )
     exported = json.loads(output.read_text(encoding="utf-8"))
     assert "schema_version" not in exported and exported["max_file_size"] == 2048
     vault, _, plain = exported["roles"]

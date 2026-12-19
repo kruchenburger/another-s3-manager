@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   role grants stay as they are. A file that can't be imported, or a configuration key that
   can't be read or created, stops the start before the database changes, so 1.8 still starts
   on the same data. If the first start stops after the database was upgraded, the message names
-  the commands that go back.
+  the commands that go back to 1.8.
 - **A read-only `config.json` stays in charge** (managed mode), for example a mounted
   ConfigMap. ASM follows its changes without a restart and never writes it; the admin
   pages only show it. A file that becomes invalid or disappears is never replaced by
@@ -60,8 +60,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `asm config switch-mode`, `rekey` and `recover`.
 - **Going back to 1.8** needs a current plaintext export and a schema downgrade, both
   with the new image and ASM stopped: `asm config prepare-rollback --to 1.8 --output FILE`, then
-  `asm db downgrade --to c180a001 --config-file FILE`. Start 1.8 with
-  `S3_FILE_MANAGER_CONFIG` set to that file, and with `ASM_ALLOWED_STORAGE_ORIGINS` as
+  `asm db downgrade --to c180a001 --config-file FILE`. Start 1.8 with the
+  `S3_FILE_MANAGER_CONFIG` and `DATA_DIR` that `prepare-rollback` prints (without `DATA_DIR`, 1.8
+  looks for its data beside the new file), and with `ASM_ALLOWED_STORAGE_ORIGINS` as
   `prepare-rollback` prints it (`none`, or your list) if private addresses were refused: 1.8
   allows them by default. See [Going back](docs/database.md#going-back).
 

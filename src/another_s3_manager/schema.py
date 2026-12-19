@@ -58,6 +58,10 @@ _FOREIGN_APP_CONFIG = (
 )
 
 
+# Receives what the database records, or will record, about the configuration. Raises to keep the schema as it is.
+type Preflight = Callable[[control_record.ControlRecord], None]
+
+
 @dataclass(frozen=True)
 class StoredConfiguration:
     """Which configuration a database holds, for a person to recognize it."""
@@ -596,17 +600,22 @@ def _classify_origin(backend: str, names: set[str], query) -> str:
     return control_record.LEGACY_SQLITE_FILES if accounts.users else control_record.FRESH
 
 
-def _pass_origin(connection: Connection, cfg: Config, state: control_record.AppConfigState | None) -> None:
-    """Hand the revision the recorded origin, or classify when nothing is recorded yet."""
+def _control(connection: Connection, state: control_record.AppConfigState | None) -> control_record.ControlRecord:
+    """The recorded control record, or the one that the upgrade is going to record."""
     recorded = state.control if state is not None else None
-    cfg.attributes["app_config_origin"] = recorded.origin if recorded else _upgrade_origin(connection)
+    return recorded or control_record.new(_upgrade_origin(connection))
 
 
-def _ensure_server(connection: Connection, cfg: Config, lock_timeout: int, migrate: bool) -> str | None:
+def _ensure_server(
+    connection: Connection, cfg: Config, lock_timeout: int, migrate: bool, preflight: Preflight | None
+) -> str | None:
     _migration_lock(connection, lock_timeout)
     with connection.begin():
         previous = schema_state(connection)
         state = _recorded_state(connection, previous)
+        if preflight is not None:
+            # Under the lock: what another process is still creating must not be judged.
+            preflight(_control(connection, state))
         if previous is None:
             if not migrate:
                 raise DatabaseStartupError(_NEEDS_MIGRATION)
@@ -624,7 +633,7 @@ def _ensure_server(connection: Connection, cfg: Config, lock_timeout: int, migra
             # Under the migration lock and in this connection's transaction. On MySQL
             # each DDL statement commits on its own; the lock still excludes other ASM.
             cfg.attributes["server_upgrade"] = True
-            _pass_origin(connection, cfg, state)
+            cfg.attributes["app_config_origin"] = _control(connection, state).origin
             command.upgrade(cfg, "head")
             _verify_schema(connection)
             if schema_state(connection) != database.SCHEMA_HEAD:
@@ -683,16 +692,21 @@ def _alembic_config() -> Config:
     return cfg
 
 
-def ensure_schema(*, lock_timeout: int = 60, explicit: bool = False, url: URL | None = None) -> str | None:
+def ensure_schema(
+    *, lock_timeout: int = 60, explicit: bool = False, url: URL | None = None, preflight: Preflight | None = None
+) -> str | None:
     """Check or migrate the schema and return its previous revision (None for a new database).
 
     `explicit`: an operator's command, which ASM_DB_MIGRATE_ON_START doesn't restrain.
+    `preflight` runs before anything changes: under the migration lock, or before a SQLite file is created.
     """
     migrate = explicit or _migrate_on_start()
     # Copy pins its destination and must never display a driver exception's text.
     pinned_target = url is not None
     try:
         url = url or database.startup_url(read_only=not migrate)
+        if preflight is not None and url.get_backend_name() == "sqlite":
+            preflight(startup_control().control)
         if not migrate and url.get_backend_name() == "sqlite":
             status = _sqlite_status(url.database, count=False)
             if status.revision != database.SCHEMA_HEAD:
@@ -715,13 +729,13 @@ def ensure_schema(*, lock_timeout: int = 60, explicit: bool = False, url: URL | 
                 state = _recorded_state(connection, previous)
                 # env.py takes the writer lock: never enter it when there is nothing to migrate.
                 if previous != database.SCHEMA_HEAD:
-                    _pass_origin(connection, cfg, state)
+                    cfg.attributes["app_config_origin"] = _control(connection, state).origin
                     # End reflection's autobegin before Alembic changes foreign_keys.
                     connection.rollback()
                     command.upgrade(cfg, "head")
                 logger.info("database: sqlite at %s", connection.engine.url.database)
                 return previous
-            previous = _ensure_server(connection, cfg, lock_timeout, migrate)
+            previous = _ensure_server(connection, cfg, lock_timeout, migrate, preflight)
             if previous is None and not explicit:
                 path = constants.peek_db_path()
                 if path.is_file():

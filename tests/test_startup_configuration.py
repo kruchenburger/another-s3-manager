@@ -2,13 +2,14 @@
 
 import json
 import logging
+import os
 
 import pytest
 from sqlalchemy import inspect
 
 from another_s3_manager import cli, config, configuration, constants, control_record, database, schema, users
 from another_s3_manager.configuration import protection, source_file
-from tests.test_schema_upgrade import BEFORE_CONFIG, HEAD, control_of, empty_database, previous_release_schema
+from tests.test_schema_upgrade import BEFORE_CONFIG, HEAD, PREVIOUS, control_of, empty_database, previous_release_schema
 
 assert empty_database  # the fixture, used by name
 
@@ -23,17 +24,22 @@ UNSAFE = {
     "sse_customer_key_env": "ASM_SSE_KEY_KEYED",
 }
 WAY_BACK = (
-    "\nThe database schema is already upgraded, so the previous version does not start on it. To go back instead, stop "
-    "ASM and run: asm db downgrade --to c180a001 --yes"
+    "\nThe database schema is already upgraded, so ASM 1.8 does not start on it. To go back to 1.8, stop ASM and run: "
+    "asm db downgrade --to c180a001 --yes"
 )
-EXPORT_WAY_BACK = (
-    "\nThe database schema is already upgraded, so the previous version does not start on it. To go back instead, stop "
-    "ASM and run the two commands below; FILE is a new file. Then start the previous version with "
-    "S3_FILE_MANAGER_CONFIG set to FILE, and with the ASM_ALLOWED_STORAGE_ORIGINS that the first command names, if it "
-    "names one.\n"
-    "asm config prepare-rollback --to 1.8 --output FILE --yes\n"
-    "asm db downgrade --to c180a001 --config-file FILE --yes"
-)
+
+
+def export_way_back():
+    return (
+        "\nThe database schema is already upgraded, so ASM 1.8 does not start on it. To go back to 1.8, stop ASM, "
+        "choose a new FILE and run:\n"
+        "asm config prepare-rollback --to 1.8 --output FILE --yes\n"
+        "asm db downgrade --to c180a001 --config-file FILE --yes\n"
+        "If the first command refuses, fix its reason first. Then start ASM 1.8 with these settings, and with "
+        "ASM_ALLOWED_STORAGE_ORIGINS if the first command names it:\n"
+        "S3_FILE_MANAGER_CONFIG=FILE\n"
+        f"DATA_DIR={os.path.abspath(constants.get_data_dir())}"
+    )
 
 
 @pytest.fixture
@@ -43,7 +49,6 @@ def engine(empty_database, monkeypatch, caplog, app_client):
     monkeypatch.delenv("ASM_CONFIG_MODE")
     monkeypatch.setattr(main.logger, "handlers", [caplog.handler])
     monkeypatch.setattr(main.logger, "propagate", False)
-    monkeypatch.setattr(main, "_INSPECTION_PAUSE", 0)
     return empty_database
 
 
@@ -174,10 +179,10 @@ def failing_activation(monkeypatch):
     monkeypatch.setattr(config, "activate", fail)
 
 
-@pytest.mark.parametrize("upgrade", [True, False])
+@pytest.mark.parametrize("upgrade", [BEFORE_CONFIG, PREVIOUS, None])
 def test_a_failure_after_the_migration_names_the_way_back(engine, caplog, monkeypatch, upgrade):
     if upgrade:
-        previous_release_schema(engine, BEFORE_CONFIG)
+        previous_release_schema(engine, upgrade)
     write(TEAM)
     failing_activation(monkeypatch)
     assert refused(caplog) == "The database is gone." + (WAY_BACK if upgrade else "")
@@ -209,10 +214,12 @@ def test_the_way_back_after_the_configuration_is_adopted_works(engine, caplog, m
     write(TEAM)
     failing_accounts(monkeypatch)
     message = refused(caplog)
-    assert message.startswith("Importing users.json and bans.json failed") and message.endswith(EXPORT_WAY_BACK)
+    assert message.startswith("Importing users.json and bans.json failed") and message.endswith(export_way_back())
     assert control_of(engine).mode == mode
     output = tmp_path / "back.json"
-    for command in message.splitlines()[-2:]:
+    commands = [line for line in message.splitlines() if line.startswith("asm ")]
+    assert len(commands) == 2
+    for command in commands:
         arguments = [str(output) if word == "FILE" else word for word in command.split()[1:]]
         assert cli.main(arguments) == 0, capsys.readouterr().err
     assert json.loads(output.read_text(encoding="utf-8"))["roles"][0]["name"] == "Team"
@@ -224,10 +231,10 @@ def test_only_an_unfinished_first_start_names_the_way_back(engine, caplog, monke
     write(TEAM)
     with monkeypatch.context() as patch:
         failing_accounts(patch)
-        assert refused(caplog).endswith(EXPORT_WAY_BACK)
+        assert refused(caplog).endswith(export_way_back())
         # The imported file still waits, so the next start is part of the first one.
         assert control_of(engine).source["retirement"] == "pending"
-        assert refused(caplog).endswith(EXPORT_WAY_BACK)
+        assert refused(caplog).endswith(export_way_back())
     start()
     failing_activation(monkeypatch)
     assert refused(caplog) == "The database is gone."
@@ -242,36 +249,27 @@ def test_waiting_accounts_keep_the_first_start_unfinished(engine, caplog, monkey
     write(TEAM)
     with monkeypatch.context() as patch:
         failing_accounts(patch)
-        assert refused(caplog).endswith(EXPORT_WAY_BACK)
+        assert refused(caplog).endswith(export_way_back())
     with monkeypatch.context() as patch:
         failing_activation(patch)
-        assert refused(caplog) == "The database is gone." + EXPORT_WAY_BACK
+        assert refused(caplog) == "The database is gone." + export_way_back()
     start()
     assert users.get_user_by_username("old") is not None
     failing_activation(monkeypatch)
     assert refused(caplog) == "The database is gone."
 
 
-@pytest.mark.parametrize("recovers", [True, False])
-def test_the_schema_never_changes_without_the_check(engine, caplog, monkeypatch, recovers):
-    """The inspection fails while the configuration is invalid too: ASM 1.8 still starts on this data."""
-    inspect_database, calls = schema.startup_control, []
+def test_the_schema_never_changes_without_the_check(engine, caplog, monkeypatch):
+    """The database can't be inspected while the configuration is invalid too."""
 
-    def unstable():
-        calls.append(None)
-        if len(calls) == 1 or not recovers:
-            raise schema.DatabaseStartupError("busy")
-        return inspect_database()
+    def busy(*_args):
+        raise schema.DatabaseStartupError("busy")
 
     previous_release_schema(engine, BEFORE_CONFIG)
     unsafe_managed_role(monkeypatch)
-    monkeypatch.setattr(schema, "startup_control", unstable)
-    message = refused(caplog)
-    if recovers:
-        assert message.startswith(f"The managed configuration file {config.CONFIG_FILE}: role 'Keyed'")
-        assert "asm db downgrade" not in message
-    else:
-        assert message == "busy" and len(calls) == 5
+    with monkeypatch.context() as patch:
+        patch.setattr(schema, "_classify", busy)
+        assert refused(caplog) == "busy"
     assert revision(engine) == BEFORE_CONFIG and "app_config" not in inspect(engine).get_table_names()
 
 
@@ -357,7 +355,7 @@ def test_the_file_waits_until_every_account_is_adopted(engine, caplog, monkeypat
 
     with monkeypatch.context() as patch:
         patch.setattr(migration, "migrate_json_if_needed", fail)
-        assert refused(caplog).endswith(EXPORT_WAY_BACK)
+        assert refused(caplog).endswith(export_way_back())
     recorded = control_of(engine)
     assert (recorded.mode, recorded.origin) == ("database", control_record.LEGACY_SQLITE_FILES)
     assert recorded.source["retirement"] == "pending" and config.CONFIG_FILE.exists()

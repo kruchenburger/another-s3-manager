@@ -724,7 +724,7 @@ def test_move_role_flip_between_delete_batches_reports_both_counts(storage, monk
 
     monkeypatch.setattr(moves, "delete_batch", delete_then_revoke)
     job = start(user, request([{"path": "source", "kind": "folder"}]))
-    job.future.result(timeout=30)
+    job.future.result(timeout=90)  # only guards against a hang: 1001 objects on a slow runner
     assert job.state == "cancelled_access"
     assert job.snapshot()["result"] == {"moved": 1000, "source_kept": 1}
     assert job.failures[0]["code"] == "DELETION_DISABLED_FOR_ROLE"

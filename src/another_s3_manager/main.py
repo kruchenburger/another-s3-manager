@@ -88,6 +88,7 @@ from another_s3_manager.constants import (
     PRESIGNED_STS_WARNING_THRESHOLD,
     STATIC_DIR,
     LocationError,
+    data_dir_line,
     resolve_data_dir,
 )
 from another_s3_manager.errors import (
@@ -316,11 +317,24 @@ def run_startup_tasks() -> None:
     except (LocationError, schema.DatabaseStartupError, config_module.StoredNameInvalid) as error:
         logger.critical("%s", str(error))
         raise SystemExit(1) from None
-    found = _inspect_database()
+    first_start = False
+
+    def check_configuration(control: control_record.ControlRecord) -> None:
+        nonlocal first_start
+        first_start = control.mode == "uninitialized"
+        try:
+            config_module.check_startup(control)
+        except config_module.DocumentError as error:
+            _refuse_start(error.reason)
+
     try:
-        config_module.check_startup(found.control)
-    except config_module.DocumentError as error:
-        _refuse_start(error.reason)
+        _run_alembic_upgrade(preflight=check_configuration)
+    except schema.DatabaseStartupError as error:
+        logger.critical("%s", str(error))
+        raise SystemExit(1) from None
+    except Exception:
+        logger.critical("alembic upgrade failed", exc_info=True)
+        raise
     if config_module.CONFIG_FILE == config_module.LEGACY_CONFIG_FILE:
         _warn_legacy_config_location()
     if compat.active:
@@ -331,15 +345,6 @@ def run_startup_tasks() -> None:
             len(compat.roles),
             ", ".join(role["name"] for role in compat.roles),
         )
-    try:
-        _run_alembic_upgrade()
-    except schema.DatabaseStartupError as error:
-        logger.critical("%s", str(error))
-        raise SystemExit(1) from None
-    except Exception:
-        logger.critical("alembic upgrade failed", exc_info=True)
-        raise
-    first_start = found.control.mode == "uninitialized"
 
     # 2. The configuration authority: follow the recorded one, or record it and import the 1.x file.
     try:
@@ -421,39 +426,24 @@ def run_startup_tasks() -> None:
         )
 
 
-# Long enough for another process that creates the tables on MySQL, where that is not one transaction.
-_INSPECTIONS = 5
-_INSPECTION_PAUSE = 1.0
-
-
-def _inspect_database() -> schema.StartupControl:
-    """What the database records. The schema is never changed without it: the configuration is checked against it."""
-    attempt = 1
-    while True:
-        try:
-            return schema.startup_control()
-        except schema.DatabaseStartupError as error:
-            if attempt == _INSPECTIONS:
-                logger.critical("%s", str(error))
-                raise SystemExit(1) from None
-        attempt += 1
-        time.sleep(_INSPECTION_PAUSE)
-
-
-_SCHEMA_IS_UPGRADED = "The database schema is already upgraded, so the previous version does not start on it. "
+_SCHEMA_IS_UPGRADED = (
+    "The database schema is already upgraded, so ASM 1.8 does not start on it. To go back to 1.8, stop ASM"
+)
 _DOWNGRADE = f"asm db downgrade --to {control_record.DOWNGRADE_TARGETS[0]}"
-_WAY_BACK = f"{_SCHEMA_IS_UPGRADED}To go back instead, stop ASM and run: {_DOWNGRADE} --yes"
+_WAY_BACK = f"{_SCHEMA_IS_UPGRADED} and run: {_DOWNGRADE} --yes"
+# The new file alone would move the data directory to wherever it is.
 _WAY_BACK_WITH_CONFIGURATION = (
-    f"{_SCHEMA_IS_UPGRADED}To go back instead, stop ASM and run the two commands below; FILE is a new file. Then "
-    "start the previous version with S3_FILE_MANAGER_CONFIG set to FILE, and with the "
-    "ASM_ALLOWED_STORAGE_ORIGINS that the first command names, if it names one.\n"
+    f"{_SCHEMA_IS_UPGRADED}, choose a new FILE and run:\n"
     "asm config prepare-rollback --to 1.8 --output FILE --yes\n"
-    f"{_DOWNGRADE} --config-file FILE --yes"
+    f"{_DOWNGRADE} --config-file FILE --yes\n"
+    "If the first command refuses, fix its reason first. Then start ASM 1.8 with these settings, and with "
+    "ASM_ALLOWED_STORAGE_ORIGINS if the first command names it:\n"
+    "S3_FILE_MANAGER_CONFIG=FILE\n"
 )
 
 
 def _way_back(first_start: bool) -> str | None:
-    """How to return to the version before 2.0, as the database is now. None when that is no longer the question."""
+    """How to return to ASM 1.8, as the database is now. None when that is no longer the question."""
     from another_s3_manager import migration
 
     try:
@@ -462,10 +452,11 @@ def _way_back(first_start: bool) -> str | None:
             return None
         if control.mode == "uninitialized":
             return _WAY_BACK
-        unfinished = first_start or control.retirement_pending or migration.legacy_accounts_wait()
+        if first_start or control.retirement_pending or migration.legacy_accounts_wait():
+            return _WAY_BACK_WITH_CONFIGURATION + data_dir_line(resolve_data_dir())
     except Exception:
-        return None  # The reason is what matters, and a guess could name a command that is refused.
-    return _WAY_BACK_WITH_CONFIGURATION if unfinished else None
+        pass  # The reason is what matters, and a guess could name a command that is refused.
+    return None
 
 
 def _refuse_start(message: str, first_start: bool = False) -> NoReturn:

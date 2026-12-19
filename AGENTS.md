@@ -309,17 +309,19 @@ call it and translate its error.
   `bootstrap.py` decides at startup: `choose_mode` is the whole state table over `ASM_CONFIG_MODE`, the
   recorded mode and the state of the file. `check` runs before the schema changes, against the control record
   that is there or that the upgrade will write (`schema.startup_control`): it reads the file, the key source and the
-  roles of a managed file, and creates a key the import will need, so that what it refuses leaves 1.8 startable. A
-  database that can't be inspected after a few attempts stops the start: the schema never changes without that check.
-  A refusal goes through `main._refuse_start`, which names the way back as the database is now: the downgrade, with
-  `prepare-rollback` first once a configuration is adopted, and nothing once the first start has completed (the
+  roles of a managed file, and creates a key the import will need, so that what it refuses leaves 1.8 startable. It is
+  the `preflight` of `schema.ensure_schema`, on a server under the migration lock that the upgrade holds too: a
+  catalog another process is still creating is never judged, and the schema never changes without the check.
+  A refusal goes through `main._refuse_start`, which names the way back to 1.8 as the database is now: the
+  downgrade, with `prepare-rollback` first once a configuration is adopted, and nothing once the first start has completed (the
   imported file retired and the accounts adopted) or on an installation that began with 2.0.
   `activate` records the first authority and imports a 1.x file in one transaction;
   `retire_source` renames the file after the accounts are adopted too (a read-only one is recorded as `kept` and
   never touched). The file inside the package is only the source of a first adoption, which the control record
   remembers (`package-file`); `config.follow_source` then switches to the configured path, except for a managed
   installation that has no other file; `activate` forgets the package file once a usable one is configured.
-  Every step may run again after an interruption, and an initialized configuration is never imported over. An import keeps every grant.
+  Every step may run again after an interruption, and an initialized configuration is never imported over.
+  An import keeps every grant.
   `source_file.py` reads and classifies the file (missing, unreadable, read-only, writable are four different
   states) and retires exactly the imported content to `*.migrated.bak`, 0600, never over an older backup.
   `document.py` holds the pure rules over a document: what a save may omit (`merge_update`, stored secrets and
