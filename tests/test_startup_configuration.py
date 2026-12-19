@@ -23,8 +23,16 @@ UNSAFE = {
     "sse_customer_key_env": "ASM_SSE_KEY_KEYED",
 }
 WAY_BACK = (
-    "\nThe database schema is already upgraded, so ASM 1.8 does not start on it. To go back instead, stop ASM and "
-    "run: asm db downgrade --to c180a001 --yes"
+    "\nThe database schema is already upgraded, so the previous version does not start on it. To go back instead, stop "
+    "ASM and run: asm db downgrade --to c180a001 --yes"
+)
+EXPORT_WAY_BACK = (
+    "\nThe database schema is already upgraded, so the previous version does not start on it. To go back instead, stop "
+    "ASM and run the two commands below; FILE is a new file. Then start the previous version with "
+    "S3_FILE_MANAGER_CONFIG set to FILE, and with the ASM_ALLOWED_STORAGE_ORIGINS that the first command names, if it "
+    "names one.\n"
+    "asm config prepare-rollback --to 1.8 --output FILE --yes\n"
+    "asm db downgrade --to c180a001 --config-file FILE --yes"
 )
 
 
@@ -35,6 +43,7 @@ def engine(empty_database, monkeypatch, caplog, app_client):
     monkeypatch.delenv("ASM_CONFIG_MODE")
     monkeypatch.setattr(main.logger, "handlers", [caplog.handler])
     monkeypatch.setattr(main.logger, "propagate", False)
+    monkeypatch.setattr(main, "_INSPECTION_PAUSE", 0)
     return empty_database
 
 
@@ -184,19 +193,86 @@ def test_the_named_way_back_works(engine, caplog, monkeypatch, capsys):
     assert revision(engine) == BEFORE_CONFIG and "app_config" not in inspect(engine).get_table_names()
 
 
-def test_no_start_skips_the_check(engine, caplog, monkeypatch):
-    """The database could not be inspected before the schema step, so the check follows it."""
-    inspect_database, failures = schema.startup_control, [schema.DatabaseStartupError("busy")]
+def failing_accounts(monkeypatch):
+    from another_s3_manager import migration
+
+    def fail():
+        raise RuntimeError
+
+    monkeypatch.setattr(migration, "migrate_json_if_needed", fail)
+
+
+@pytest.mark.parametrize("mode", ["database", "managed"])
+def test_the_way_back_after_the_configuration_is_adopted_works(engine, caplog, monkeypatch, capsys, tmp_path, mode):
+    monkeypatch.setenv("ASM_CONFIG_MODE", mode)
+    previous_release_schema(engine, BEFORE_CONFIG)
+    write(TEAM)
+    failing_accounts(monkeypatch)
+    message = refused(caplog)
+    assert message.startswith("Importing users.json and bans.json failed") and message.endswith(EXPORT_WAY_BACK)
+    assert control_of(engine).mode == mode
+    output = tmp_path / "back.json"
+    for command in message.splitlines()[-2:]:
+        arguments = [str(output) if word == "FILE" else word for word in command.split()[1:]]
+        assert cli.main(arguments) == 0, capsys.readouterr().err
+    assert json.loads(output.read_text(encoding="utf-8"))["roles"][0]["name"] == "Team"
+    assert revision(engine) == BEFORE_CONFIG and "app_config" not in inspect(engine).get_table_names()
+
+
+def test_only_an_unfinished_first_start_names_the_way_back(engine, caplog, monkeypatch):
+    previous_release_schema(engine, BEFORE_CONFIG)
+    write(TEAM)
+    with monkeypatch.context() as patch:
+        failing_accounts(patch)
+        assert refused(caplog).endswith(EXPORT_WAY_BACK)
+        # The imported file still waits, so the next start is part of the first one.
+        assert control_of(engine).source["retirement"] == "pending"
+        assert refused(caplog).endswith(EXPORT_WAY_BACK)
+    start()
+    failing_activation(monkeypatch)
+    assert refused(caplog) == "The database is gone."
+
+
+@pytest.mark.sqlite_only
+def test_waiting_accounts_keep_the_first_start_unfinished(engine, caplog, monkeypatch):
+    """A managed file is never retired, so only the accounts show it."""
+    monkeypatch.setenv("ASM_CONFIG_MODE", "managed")
+    account = {"username": "old", "password_hash": "h", "is_admin": False, "allowed_roles": ["Team"], "theme": "auto"}
+    (constants.get_data_dir() / "users.json").write_text(json.dumps({"users": [account]}))
+    write(TEAM)
+    with monkeypatch.context() as patch:
+        failing_accounts(patch)
+        assert refused(caplog).endswith(EXPORT_WAY_BACK)
+    with monkeypatch.context() as patch:
+        failing_activation(patch)
+        assert refused(caplog) == "The database is gone." + EXPORT_WAY_BACK
+    start()
+    assert users.get_user_by_username("old") is not None
+    failing_activation(monkeypatch)
+    assert refused(caplog) == "The database is gone."
+
+
+@pytest.mark.parametrize("recovers", [True, False])
+def test_the_schema_never_changes_without_the_check(engine, caplog, monkeypatch, recovers):
+    """The inspection fails while the configuration is invalid too: ASM 1.8 still starts on this data."""
+    inspect_database, calls = schema.startup_control, []
 
     def unstable():
-        if failures:
-            raise failures.pop()
+        calls.append(None)
+        if len(calls) == 1 or not recovers:
+            raise schema.DatabaseStartupError("busy")
         return inspect_database()
 
+    previous_release_schema(engine, BEFORE_CONFIG)
     unsafe_managed_role(monkeypatch)
     monkeypatch.setattr(schema, "startup_control", unstable)
-    assert refused(caplog).startswith(f"The managed configuration file {config.CONFIG_FILE}: role 'Keyed'")
-    assert control_of(engine).mode == "uninitialized"
+    message = refused(caplog)
+    if recovers:
+        assert message.startswith(f"The managed configuration file {config.CONFIG_FILE}: role 'Keyed'")
+        assert "asm db downgrade" not in message
+    else:
+        assert message == "busy" and len(calls) == 5
+    assert revision(engine) == BEFORE_CONFIG and "app_config" not in inspect(engine).get_table_names()
 
 
 @pytest.mark.parametrize("content", [None, "{broken"], ids=["missing", "invalid"])
@@ -281,7 +357,7 @@ def test_the_file_waits_until_every_account_is_adopted(engine, caplog, monkeypat
 
     with monkeypatch.context() as patch:
         patch.setattr(migration, "migrate_json_if_needed", fail)
-        refused(caplog)
+        assert refused(caplog).endswith(EXPORT_WAY_BACK)
     recorded = control_of(engine)
     assert (recorded.mode, recorded.origin) == ("database", control_record.LEGACY_SQLITE_FILES)
     assert recorded.source["retirement"] == "pending" and config.CONFIG_FILE.exists()

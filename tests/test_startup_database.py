@@ -138,8 +138,8 @@ def test_stored_name_limits(startup, monkeypatch, kind, caplog):
         # The database of this test is an upgraded one at head that has recorded no mode yet.
         message = (
             f"The managed configuration file {os.environ['S3_FILE_MANAGER_CONFIG']}: {message}\n"
-            "The database schema is already upgraded, so ASM 1.8 does not start on it. To go back instead, stop "
-            "ASM and run: asm db downgrade --to c180a001 --yes"
+            "The database schema is already upgraded, so the previous version does not start on it. To go back "
+            "instead, stop ASM and run: asm db downgrade --to c180a001 --yes"
         )
     assert [r.message for r in caplog.records if r.levelno == logging.CRITICAL] == [message]
 
@@ -169,6 +169,7 @@ async def test_failed_legacy_import_stops_startup(startup, caplog, monkeypatch, 
         startup._run_alembic_upgrade()
     path = constants.get_users_file()
     path.write_text(content)
+    monkeypatch.setattr(startup, "_INSPECTION_PAUSE", 0)
     monkeypatch.setattr(startup.logger, "handlers", [caplog.handler])
     monkeypatch.setattr(startup.logger, "propagate", False)
     monkeypatch.setattr(startup.logger, "disabled", False)

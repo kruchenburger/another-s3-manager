@@ -306,6 +306,15 @@ def check_managed_roles(source: ConfigurationFile) -> None:
     source.check_roles_encryption(config["roles"])
 
 
+def managed_file_usable(source: ConfigurationFile) -> bool:
+    """Whether ASM can run with the configured file as it is now."""
+    try:
+        managed_settings(source, _parse_managed(_read_managed_content(source.CONFIG_FILE)))
+    except document.ConfigInvalid:
+        return False
+    return True
+
+
 def _check_role_names(roles: list) -> None:
     for role in roles:
         name = role.get("name")

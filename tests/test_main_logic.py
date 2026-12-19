@@ -1082,10 +1082,20 @@ async def test_delete_file_value_error(monkeypatch, reload_main):
     assert exc.value.status_code == 400
 
 
-def test_update_config_legacy_body_preserves_role_delete_permission():
-    current_config = {"roles": [{"name": "r", "type": "default", "allow_delete": False}]}
-    saved = prepare_update({"roles": [{"name": "r", "type": "default"}]}, current_config)
-    assert saved["roles"][0]["allow_delete"] is False
+def test_update_config_legacy_body_preserves_role_delete_permission(app_client, stored_settings):
+    """Through the route and the publication: an older client edits the role and omits the flag."""
+    from another_s3_manager import config, users
+    from tests.settings_store import save_config
+    from tests.test_web_user_lifecycle import authenticate
+
+    actor = users.create_user("local-admin", "hash", is_admin=True, must_change_password=False)
+    headers = authenticate(app_client, actor)
+    save_config({"roles": [{"name": "r", "type": "default", "allow_delete": False}]})
+    body = {"roles": [{"name": "r", "type": "default", "description": "edited"}]}
+    response = app_client.post("/api/config", json=body, headers=headers)
+    assert response.status_code == 200, response.text
+    (role,) = [role for role in config.load_config(force_reload=True)["roles"] if role["name"] == "r"]
+    assert role["description"] == "edited" and role["allow_delete"] is False
 
 
 def test_update_config_rejects_string_role_delete_permission():

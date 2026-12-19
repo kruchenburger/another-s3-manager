@@ -44,6 +44,11 @@ class ControlRecord:
     def from_package(self) -> bool:
         return self.source is not None and self.source["kind"] == PACKAGE_FILE
 
+    @property
+    def retirement_pending(self) -> bool:
+        """The first start was interrupted between the import and the renaming of the file."""
+        return self.mode == "database" and self.source is not None and self.source["retirement"] == "pending"
+
     def dump(self) -> str:
         return json.dumps({"format": _FORMAT, **asdict(self)}, separators=(",", ":"))
 

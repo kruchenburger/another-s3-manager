@@ -14,8 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   file afterwards changes nothing: use the admin pages or `asm config`. Accounts and
   role grants stay as they are. A file that can't be imported, or a configuration key that
   can't be read or created, stops the start before the database changes, so 1.8 still starts
-  on the same data. If the start stops after the database was upgraded, the message names the
-  command that goes back.
+  on the same data. If the first start stops after the database was upgraded, the message names
+  the commands that go back.
 - **A read-only `config.json` stays in charge** (managed mode), for example a mounted
   ConfigMap. ASM follows its changes without a restart and never writes it; the admin
   pages only show it. A file that becomes invalid or disappears is never replaced by
@@ -50,7 +50,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `DATA_DIR`.
 - **A `config.json` inside the application package is used for the first start only.** If
   `S3_FILE_MANAGER_CONFIG` names a file that later disappears, the one in the package no longer
-  replaces it.
+  replaces it. The exception is an installation whose first start took the package file in
+  managed mode: it keeps following that file until there is a usable one at the configured path.
 - **Scripts that call `/api/config`:** the `detail` of a `CONFIG_INVALID` answer is now an object
   with `code` and `message`, not a text. A body that is not valid JSON answers 400
   `CONFIG_INVALID_JSON` instead of 422. A change of a setting that only the operator may change
