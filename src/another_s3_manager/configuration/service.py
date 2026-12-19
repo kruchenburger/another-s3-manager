@@ -12,11 +12,12 @@ import json
 import logging
 import os
 import tempfile
+import threading
 from collections.abc import Callable
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Dict, NamedTuple, Protocol
@@ -389,11 +390,13 @@ class _Loaded:
 
 @dataclass(frozen=True, eq=False)
 class Change:
-    """What a writer wants stored instead of the current document."""
+    """What a writer wants stored instead of the current document.
+
+    `publish` works out the grants and the SSO references of added and removed roles itself;
+    `removed_mapping_rules` only reports rules the preparation has already dropped.
+    """
 
     document: document.StoredDocument
-    added_roles: frozenset[str] = frozenset()
-    removed_roles: frozenset[str] = frozenset()
     removed_mapping_rules: tuple[int, ...] = ()
 
 
@@ -445,6 +448,8 @@ class DatabaseConfiguration:
         self._key_source = key_source
         self._clear_clients = clear_clients
         self._current: _Loaded | None = None
+        # One switch at a time. Always the innermost lock; `clear_clients` must not load the configuration.
+        self._install_lock = threading.Lock()
 
     # Reading takes no configuration lock: the stored generation is compared on every read, so
     # two racing loads cost at most one more reload.
@@ -521,14 +526,20 @@ class DatabaseConfiguration:
     def _install(self, loaded: _Loaded) -> None:
         """Switch to another generation: the old clients go first, the snapshot comes last.
 
-        A failure in between leaves no snapshot, so the next use reads the stored row again.
+        A failure in between leaves no snapshot, so the next use reads the stored row again. A
+        reader that was overtaken by a publication installs nothing. The stored generation
+        decides that, not the higher number: a restored database may hold a lower one.
         """
-        current = self._current
-        if current is not None and current.generation == loaded.generation:
-            return
-        self._current = None
-        self._clear_clients()
-        self._current = loaded
+        with self._install_lock:
+            current = self._current
+            if current is not None and current.generation == loaded.generation:
+                return
+            with database.session_scope() as session:
+                if _read_generation(session) != loaded.generation:
+                    return
+            self._current = None
+            self._clear_clients()
+            self._current = loaded
 
     # Publishing. Web saves, console commands and approvals share `publish`.
 
@@ -547,10 +558,7 @@ class DatabaseConfiguration:
             if protection.needs_key(candidate, stored):
                 ring = self._ring_for_new_values(stored, ring)
             return Change(
-                protection.protect_update(dict(candidate), stored, ring),
-                frozenset(candidate.added_roles),
-                frozenset(candidate.removed_roles),
-                tuple(candidate.removed_mapping_rules),
+                protection.protect_update(dict(candidate), stored, ring), tuple(candidate.removed_mapping_rules)
             )
 
         return self.publish(
@@ -570,11 +578,15 @@ class DatabaseConfiguration:
     ) -> Publication:
         """Store one change with its grants, or nothing.
 
+        Names that the change adds or removes lose their grants and explicit defaults, removed
+        ones also their SSO mapping references, whoever prepared it.
+
         Raises ConfigConflict when another generation is stored, whatever `check_writer` and
         `prepare` raise, and DocumentError `CONFIG_SAVE_FAILED` when the database refuses. A
         change that stores the same document keeps the generation.
         """
         with access.role_grants_lock, self._source._config_lock:
+            written = False
             try:
                 with database.session_scope() as session:
                     database.begin_write(session)
@@ -583,6 +595,8 @@ class DatabaseConfiguration:
                         raise document.ConfigConflict(stored.generation)
                     check_writer(session)
                     change = prepare(stored.document, self._key_ring())
+                    added, removed = self._role_name_changes(change.document, stored.document)
+                    change = _without_role_references(change, removed)
                     if _same_document(change.document, stored.document):
                         return Publication(stored.generation, changed=False)
                     if stored.generation >= _MAX_GENERATION:
@@ -590,12 +604,16 @@ class DatabaseConfiguration:
                     generation = stored.generation + 1
                     # Opened before it is stored: what can't be loaded again is never committed.
                     loaded = self._open(_Stored(generation, change.document))
-                    pruned = access.prune_role_grants_in_transaction(session, change.added_roles | change.removed_roles)
+                    pruned = access.prune_role_grants_in_transaction(session, added | removed)
+                    written = True
                     _write(session, stored.generation, generation, change.document, updated_by)
-            except (SQLAlchemyError, database.DatabaseError) as error:
-                # Driver errors quote the statement and its parameters. The commit itself may have
-                # succeeded, so the stored row decides what is current.
-                self._forget()
+            except BaseException as error:
+                if written:
+                    # The commit may have succeeded with its answer lost: the stored row decides.
+                    self._forget()
+                if not isinstance(error, (SQLAlchemyError, database.DatabaseError)):
+                    raise
+                # Driver errors quote the statement and its parameters.
                 logger.error("The configuration could not be stored (%s)", type(error).__name__)
                 raise document.DocumentError("CONFIG_SAVE_FAILED", "the database refused the change") from None
             self._activate(loaded)
@@ -607,10 +625,16 @@ class DatabaseConfiguration:
             updated_by,
             _changed_fields(change.document.config, stored.document.config),
             len(change.document.config["roles"]),
-            len(change.added_roles),
-            len(change.removed_roles),
+            len(added),
+            len(removed),
         )
         return Publication(generation, changed=True, removed_mapping_rules=change.removed_mapping_rules)
+
+    def _role_name_changes(
+        self, new: document.StoredDocument, old: document.StoredDocument
+    ) -> tuple[set[str], set[str]]:
+        names = [role["name"] for role in _named_roles(new)]
+        return document.role_name_changes(names, {"roles": _named_roles(old)}, self._source.env_role_names())
 
     def _forget(self) -> None:
         self._current = None
@@ -637,6 +661,23 @@ class DatabaseConfiguration:
             return protection.ring_for_new_values(stored, ring, self._key_source)
         except protection.KeySourceError as error:
             raise document.DocumentError("CONFIG_KEY_UNAVAILABLE", str(error)) from None
+
+
+def _named_roles(stored: document.StoredDocument) -> list[dict]:
+    return [role for role in stored.config["roles"] if isinstance(role, dict) and isinstance(role.get("name"), str)]
+
+
+def _without_role_references(change: Change, removed: set[str]) -> Change:
+    """No SSO rule keeps naming a role this change removes, or it would grant a later namesake."""
+    if not removed:
+        return change
+    config = deepcopy(change.document.config)
+    try:
+        access.oidc_settings(config)
+    except ValueError as error:
+        raise document.DocumentError("CONFIG_INVALID", str(error)) from None
+    dropped = document.drop_role_references(config, removed, access.rule_has_effect)
+    return Change(replace(change.document, config=config), change.removed_mapping_rules + dropped)
 
 
 def _same_document(left: document.StoredDocument, right: document.StoredDocument) -> bool:

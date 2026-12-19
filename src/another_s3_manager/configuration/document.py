@@ -15,7 +15,7 @@ import math
 import re
 import uuid
 from collections import Counter
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from copy import deepcopy
 from typing import Any, Dict, Optional, Protocol
 
@@ -418,20 +418,32 @@ def merge_update(new: dict, old: dict, env: UpdateEnvironment) -> ConfigUpdate:
     merge_role_security_fields(result["roles"], old_file_roles)
     env.access.oidc_settings(result)
     removed = {r.get("name") for r in old_file_roles} - {r.get("name") for r in result["roles"]}
-    mapping = result.get("auth", {}).get("oidc", {}).get("role_mapping", {})
-    diagnostics = []
-    if "rules" in mapping and removed:
-        kept = []
-        for index, rule in enumerate(mapping["rules"]):
-            rule["roles"] = [name for name in rule.get("roles", []) if name not in removed]
-            if env.access.rule_has_effect(rule):
-                kept.append(rule)
-            else:
-                diagnostics.append(index)
-        mapping["rules"] = kept
+    diagnostics = drop_role_references(result, removed, env.access.rule_has_effect)
     env.access.oidc_settings(result)
-    result.removed_mapping_rules = tuple(diagnostics)
+    result.removed_mapping_rules = diagnostics
     return result
+
+
+def drop_role_references(
+    config: dict, removed: Collection[str], rule_has_effect: Callable[[dict], bool]
+) -> tuple[int, ...]:
+    """Take removed role names out of the SSO mapping rules of `config`, in place.
+
+    A rule that then does nothing goes too; returns the positions of those rules. The settings
+    have passed `access.oidc_settings`.
+    """
+    mapping = config.get("auth", {}).get("oidc", {}).get("role_mapping", {})
+    if "rules" not in mapping or not removed:
+        return ()
+    kept, dropped = [], []
+    for index, rule in enumerate(mapping["rules"]):
+        rule["roles"] = [name for name in rule.get("roles", []) if name not in removed]
+        if rule_has_effect(rule):
+            kept.append(rule)
+        else:
+            dropped.append(index)
+    mapping["rules"] = kept
+    return tuple(dropped)
 
 
 def _prepare_limits(candidate: dict, old: dict, env: UpdateEnvironment) -> None:
@@ -928,7 +940,8 @@ def prepare_web_publication(
 
     `unavailable` names the stored roles that can't be used now. Sent back unchanged, such a role
     is carried over exactly as stored, without validation: a lost key, a damaged definition or a
-    role without its secret never blocks an unrelated save. `locked` is
+    role without its secret never blocks an unrelated save. Every other role must be usable.
+    The grants to prune are the publisher's own business. `locked` is
     `protection.web_locked_roles`. Raises ConfigUpdateError for invalid input and DocumentError
     for what a web admin may not send.
     """
@@ -977,6 +990,10 @@ def prepare_web_publication(
         approvals=True,
     )
     for role in update["roles"]:
+        # Not carried, so new or changed: it must be usable once its stored secret can be read. The
+        # secret's placeholder still stands in for it here; an SSE-C approval comes later.
+        if problem := role_settings_problem(role):
+            raise ConfigUpdateError(422, f"role '{role['name']}': {problem}")
         for field in ROLE_SECRET_FIELDS:
             if role.get(field) in kept_secrets:
                 role[field] = deepcopy(kept_secrets[role[field]])
@@ -989,7 +1006,6 @@ def prepare_web_publication(
             raise ConfigUpdateError(422, f"role '{update['roles'][index]['name']}': {problem}")
     enforce_web_authority(update, old, locked)
     update["roles"] = without_env_roles(update["roles"], env_names, old["roles"])
-    update.added_roles, update.removed_roles = role_name_changes(names, old, env_names)
     return update
 
 

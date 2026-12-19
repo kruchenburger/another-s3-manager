@@ -3,7 +3,9 @@
 import asyncio
 import contextvars
 import json
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from threading import Event
 
 import pytest
 from tests.configuration.stored_config import DatabaseStore, FileStore, write_rows
@@ -13,6 +15,7 @@ from another_s3_manager import access, config, configuration, mcp_server
 from another_s3_manager.access import users
 
 SETTINGS = {"roles": [{"name": "Default", "type": "default"}], "max_file_size": 1000}
+UNAVAILABLE = "Configuration is temporarily unavailable. Try again after the operator restores it."
 
 
 @pytest.fixture
@@ -99,6 +102,39 @@ def test_clients_are_cleared_once_per_generation(stored):
     config.load_config()
     config.load_config()
     assert len(stored.clears) == cleared + 1
+
+
+@pytest.mark.parametrize("activated", [True, False])
+def test_an_overtaken_reader_never_installs_its_older_generation(stored, monkeypatch, activated):
+    boss = users.create_user("boss", "hash", is_admin=True, must_change_password=False)
+    authority, entered, release = stored.authority, Event(), Event()
+    install, clear = authority._install, authority._clear_clients
+
+    def gated(loaded):
+        if loaded.generation == 1:
+            entered.set()
+            assert release.wait(10)
+        install(loaded)
+
+    def broken():
+        raise RuntimeError
+
+    monkeypatch.setattr(authority, "_install", gated)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        reader = pool.submit(config.load_config)
+        try:
+            assert entered.wait(10)
+            if not activated:
+                monkeypatch.setattr(authority, "_clear_clients", broken)
+            authority.publish_web({**SETTINGS, "max_file_size": 2000}, actor=boss, expected_generation=1)
+            monkeypatch.setattr(authority, "_clear_clients", clear)
+            cleared = len(stored.clears)
+        finally:
+            release.set()
+        assert reader.result(10).authority == ("database", 1)
+    assert len(stored.clears) == cleared
+    assert (authority._current.generation if authority._current else None) == (2 if activated else None)
+    assert config.load_config()["max_file_size"] == 2000
 
 
 def test_a_snapshot_is_private_and_its_copies_are_still_checked(stored):
@@ -188,20 +224,28 @@ def test_an_unusable_stored_configuration_is_a_503(app_client, stored):
     write_rows("{broken", generation=2)
     response = app_client.get("/api/config", headers=headers)
     assert response.status_code == 503
-    assert response.json()["detail"] == configuration.ConfigUnavailable("any").public_detail()
+    assert response.json()["detail"] == {"code": "CONFIG_UNAVAILABLE", "message": UNAVAILABLE}
 
 
 @pytest.mark.sqlite_only
 @pytest.mark.parametrize(
-    "error,code",
+    "error,code,message",
     [
-        (configuration.ConfigInvalid("reason"), "CONFIG_INVALID"),
-        (configuration.ConfigUnavailable("reason"), "CONFIG_UNAVAILABLE"),
-        (access.ConfigurationChanged(), "CONFIG_UNAVAILABLE"),
+        (
+            configuration.ConfigInvalid("reason"),
+            "CONFIG_INVALID",
+            "config.json is invalid and was not applied; fix the file: reason",
+        ),
+        (configuration.ConfigUnavailable("reason"), "CONFIG_UNAVAILABLE", UNAVAILABLE),
+        (
+            access.ConfigurationChanged(),
+            "CONFIG_UNAVAILABLE",
+            "The configuration is being changed. Try again in a moment.",
+        ),
     ],
 )
-def test_tools_answer_with_the_code_of_the_error(error, code):
+def test_tools_answer_with_the_code_of_the_error(error, code, message):
     answer = mcp_server._unexpected_tool_error("list_roles", error)
-    assert (answer.code, answer.message) == (code, error.public_message())
+    assert (answer.code, answer.message) == (code, message)
     with pytest.raises(type(error)):
         config.reraise_config_invalid(error)

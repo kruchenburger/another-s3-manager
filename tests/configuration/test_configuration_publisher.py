@@ -169,11 +169,74 @@ def test_a_database_failure_at_any_step_changes_nothing(open_store, boss, member
     assert save(store, boss, roles=[DEFAULT, NEW]).generation == 2
 
 
-def test_invalid_input_changes_nothing(open_store, boss, member):
+@pytest.mark.parametrize("driver_error", [True, False], ids=["driver-error", "other-error"])
+def test_a_commit_whose_answer_is_lost_is_read_back(open_store, boss, member, monkeypatch, driver_error):
+    """The database has the change, the publisher only sees an error."""
     store = open_store()
+    dialect = database.get_engine().dialect
+    commit = dialect.do_commit
+    lost = dialect.loaded_dbapi.OperationalError(SECRET) if driver_error else ConnectionResetError("lost")
+
+    def answer_lost(connection):
+        commit(connection)
+        raise lost
+
+    with config.operation():
+        config.load_config()
+        with monkeypatch.context() as patch:
+            patch.setattr(dialect, "do_commit", answer_lost)
+            expected = configuration.DocumentError if driver_error else ConnectionResetError
+            refused(expected, save, store, boss, generation=1, roles=[DEFAULT])
+        # Still the same operation: what it does next sees the stored row.
+        loaded = config.load_config()
+        assert loaded.authority == ("database", 2) and loaded["roles"] == [DEFAULT]
+    assert rows()[0][0] == rows()[1][0] == 2 and grants() == (["Default"], None)
+    refused(configuration.ConfigConflict, save, store, boss, generation=1, roles=[DEFAULT, TEAM])
+
+
+PROFILE = {"name": "Profile", "type": "profile", "profile_name": "p"}
+
+
+@pytest.mark.parametrize(
+    "role",
+    [
+        {"name": "New", "type": "profile"},
+        {"name": "New", "type": "profile", "profile_name": ""},
+        {"name": "New", "type": "unknown"},
+        {**PROFILE, "profile_name": ""},
+        {**PROFILE, "type": "assume_role", "role_arn": ""},
+    ],
+    ids=["no-profile", "new-empty-profile", "unknown-type", "emptied-profile", "empty-arn"],
+)
+def test_a_new_or_changed_role_must_be_usable(open_store, boss, member, role):
+    store = open_store(roles=[DEFAULT, TEAM, PROFILE])
     before = rows()
-    refused(configuration.ConfigUpdateError, save, store, boss, roles=[DEFAULT, {"name": "New", "type": "profile"}])
+    kept = [DEFAULT] if role["name"] == "Profile" else [DEFAULT, PROFILE]
+    refused(configuration.ConfigUpdateError, save, store, boss, roles=[*kept, role])
     assert rows() == before and grants() == (["Default", "Team"], "Team")
+
+
+def publish_settings(store, config_document):
+    """An operator command: it hands over a document and nothing else."""
+    return store.authority.publish(
+        lambda stored, _ring: Change(document.StoredDocument(config_document, stored.protection)),
+        expected_generation=rows()[0][0],
+        updated_by="console",
+        check_writer=lambda _session: None,
+    )
+
+
+def test_every_publisher_prunes_removed_and_recreated_names(open_store, member):
+    auth = {"oidc": {"role_mapping": {"rules": RULES}}}
+    store = open_store(auth=auth)
+    published = publish_settings(store, {"roles": [DEFAULT], "auth": auth})
+    assert published.removed_mapping_rules == (1,)
+    assert grants() == (["Default"], None)
+    assert config.load_config()["auth"]["oidc"]["role_mapping"]["rules"] == [{**RULES[0], "roles": ["Default"]}]
+    # Granted behind the publisher's back: the recreated role still starts without grants.
+    users.update_user("member", allowed_roles=["Default", "Team"], default_role="Team")
+    publish_settings(store, {"roles": [DEFAULT, TEAM]})
+    assert grants() == (["Default"], None)
 
 
 def test_a_document_this_version_could_not_open_is_never_stored(open_store, boss, monkeypatch):

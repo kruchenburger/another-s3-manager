@@ -306,14 +306,15 @@ call it and translate its error.
   selects them at runtime yet: `config._database_configuration` is None, `config.json` is the only
   authority and 1.x behaviour is unchanged. `service.DatabaseConfiguration` reads, caches and
   publishes the rows of `app_config`; `publish` is the only writer. Under role_grants_lock → config
-  lock → writer: generation, actor, document, grant pruning, both rows, one commit; the snapshot and the
-  S3 clients switch after it, and a switch that fails leaves no snapshot, so the next use
-  reads the row. Unusable rows raise `ConfigUnavailable`, never a fallback. `document.py` owns the schema-2 formats:
+  lock → writer: generation, actor, document, grant pruning, both rows, one commit. It derives added and
+  removed role names itself and prunes their grants and SSO rule references; a preparation can't skip that.
+  The snapshot and the S3 clients switch after the commit, one switch at a time and only to the stored
+  generation. A failed switch or a commit error leaves no snapshot, so the next use reads the row. Unusable rows raise `ConfigUnavailable`, never a fallback. `document.py` owns the schema-2 formats:
   strict JSON (`parse_json`, the one reader; errors never quote input), the interchange form
   (`parse_interchange`, `dump_interchange`; no `schema_version` means 1.x, where an empty
   `allowed_buckets` becomes `null`), the stored form (`parse_stored`, `dump_stored`), what only the
   operator may change (`enforce_web_authority`), a web save over stored settings
-  (`prepare_web_publication`: an unusable role sent back unchanged is carried byte for byte) and why one stored role can't be used.
+  (`prepare_web_publication`: an unusable role sent back unchanged is carried byte for byte, a new or changed one must pass `role_settings_problem`) and why one stored role can't be used.
   `protection.py` owns the key source (`ASM_CONFIG_KEY_FILE`, `ASM_CONFIG_KEY`, then
   `DATA_DIR/config.key`; a set source is never skipped), the encrypted role secrets, the key check,
   the SSE-C approval and endpoint-exception tags, `rekey` and `recover`. Rules: an envelope is
