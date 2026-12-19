@@ -26,6 +26,7 @@ from another_s3_manager.constants import (
     DEFAULT_PRESIGNED_URL_DEFAULT_TTL,
     DEFAULT_PRESIGNED_URL_MAX_TTL,
     PRESIGNED_URL_HARD_CEILING,
+    peek_db_path,
 )
 from another_s3_manager.utils import normalize_base_path
 
@@ -87,6 +88,16 @@ operation = configuration.operation
 
 # The s3manager variable an environment role's encryption field comes from (error texts).
 _ENV_SSE_VARIABLES = {"sse_type": "SSE_TYPE", "sse_kms_key_id": "SSE_KEY", "sse_customer_key_env": "SSE_KEY"}
+
+
+def console() -> configuration.Console:
+    """The operator's console (`asm config`), with the configuration key of this deployment."""
+    return configuration.Console(_source, configuration_key_source())
+
+
+def configuration_key_source():
+    """Where the configuration key comes from. Creates no directory and loads no configuration."""
+    return configuration.select_key_source(os.environ, peek_db_path().parent)
 
 
 def env_bootstrap() -> accounts.EnvBootstrap:

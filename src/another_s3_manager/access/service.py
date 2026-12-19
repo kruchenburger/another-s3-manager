@@ -1308,6 +1308,13 @@ def mcp_oauth_settings(config: dict):
     return settings(config)
 
 
+def mcp_oauth_setting_names() -> frozenset[str]:
+    """Every key `mcp_oauth` may hold."""
+    from .oauth.settings import SETTING_NAMES
+
+    return SETTING_NAMES
+
+
 def mcp_access_summary(user: dict, config: dict) -> dict:
     """What the web UI tells this account about MCP access (consent and token pages).
 

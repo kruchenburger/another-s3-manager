@@ -13,22 +13,23 @@ import logging
 import os
 import tempfile
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Dict, NamedTuple, Protocol
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, insert, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from another_s3_manager import access, control_record, database
 from another_s3_manager.configuration import document, protection
 from another_s3_manager.models import AppConfig
+from another_s3_manager.secret_files import create_secret_file
 
 # The name operators already see for configuration messages.
 logger = logging.getLogger("another_s3_manager.config")
@@ -59,6 +60,7 @@ class ConfigurationFile(document.UpdateEnvironment, Protocol):
 
     def load_config(self, force_reload: bool = False) -> Dict[str, Any]: ...
     def is_config_writable(self) -> bool: ...
+    def storage_endpoint_policy(self) -> Any: ...  # accounts.EndpointPolicy
     def _get_default_config(self) -> Dict[str, Any]: ...
     def _migrate_config(self, config: Dict[str, Any], /) -> bool: ...
 
@@ -170,17 +172,9 @@ def load_file(source: ConfigurationFile, force_reload: bool = False) -> Dict[str
                 new_config = json.load(f)
             if not isinstance(new_config, dict):
                 raise ValueError("Configuration must be an object")
-            access.oidc_settings(new_config)
-            access.mcp_oauth_settings(new_config)
-            document.check_env_role_conflicts(new_config, source.env_bootstrap())
-            for role in new_config.get("roles", []):
-                name = role.get("name")
-                if isinstance(name, str) and (problem := access.stored_name_problem(name)):
-                    raise document.StoredNameInvalid(f"Role name {problem}")
-            document.normalize_allowed_buckets(new_config.get("roles", []))
-            source.check_roles_encryption(new_config.get("roles", []))
         except ValueError as error:
             raise document.ConfigInvalid(str(error)) from None
+        _validate_file_settings(source, new_config)
         for role in new_config.get("roles", []):
             if "allow_delete" in role and type(role["allow_delete"]) is not bool:
                 logger.warning("Non-boolean allow_delete for role '%s'; deletion denied", role.get("name"))
@@ -212,6 +206,22 @@ def load_file(source: ConfigurationFile, force_reload: bool = False) -> Dict[str
         source._config_mtime = current_mtime
         source._config_size = source.CONFIG_FILE.stat().st_size
         return _effective(source)
+
+
+def _validate_file_settings(source: ConfigurationFile, config: Dict[str, Any]) -> None:
+    """What makes the content of a configuration file usable as a whole; normalizes its bucket lists."""
+    try:
+        access.oidc_settings(config)
+        access.mcp_oauth_settings(config)
+        document.check_env_role_conflicts(config, source.env_bootstrap())
+        for role in config.get("roles", []):
+            name = role.get("name")
+            if isinstance(name, str) and (problem := access.stored_name_problem(name)):
+                raise document.StoredNameInvalid(f"Role name {problem}")
+        document.normalize_allowed_buckets(config.get("roles", []))
+        source.check_roles_encryption(config.get("roles", []))
+    except ValueError as error:
+        raise document.ConfigInvalid(str(error)) from None
 
 
 def _publish_file_content(source: ConfigurationFile, config: Dict[str, Any]) -> None:
@@ -398,6 +408,8 @@ class Change:
 
     document: document.StoredDocument
     removed_mapping_rules: tuple[int, ...] = ()
+    # Store it as a new generation even when it equals the current document (key maintenance).
+    always: bool = False
 
 
 @dataclass(frozen=True)
@@ -411,27 +423,69 @@ def _read_generation(session: Session) -> int | None:
     return session.scalar(select(AppConfig.generation).where(AppConfig.id == 0))
 
 
-def _read_stored(session: Session) -> _Stored:
-    """Both rows in one statement, refused unless together they are a usable database configuration."""
-    rows = session.execute(
-        select(AppConfig.id, AppConfig.generation, AppConfig.control, AppConfig.document).order_by(AppConfig.id)
-    ).all()
-    if [row.id for row in rows] != [0, 1]:
+@dataclass(frozen=True, eq=False)
+class _State:
+    """What `app_config` holds. Only database mode has a document."""
+
+    control: control_record.ControlRecord
+    generation: int
+    document: document.StoredDocument | None
+
+
+_ROWS = select(AppConfig.id, AppConfig.generation, AppConfig.control, AppConfig.document).order_by(AppConfig.id)
+# The same rows for a caller that reads through its own connection, at a revision of its own.
+_ROWS_SQL = "SELECT id, generation, control, document FROM app_config ORDER BY id"
+
+
+def _read_state(session: Session) -> _State:
+    return _state_of(session.execute(_ROWS).all())
+
+
+def _state_of(rows: Iterable, *, finishing: bool = False) -> _State:
+    """Both rows, refused unless they fit together. `finishing`: for the downgrade that marked them."""
+    rows = list(rows)
+    if [row[0] for row in rows] not in ([0], [0, 1]):
         raise document.ConfigUnavailable("no configuration is stored")
-    control_row, row = rows
+    _, generation, control_text, _ = rows[0]
     try:
-        control = control_record.parse(control_row.control)
-        if control.mode != "database" or control.downgrade_target is not None:
-            problem = "the stored configuration is not active"
-        elif control_row.generation != row.generation:
-            problem = "the stored generations differ"
-        else:
-            return _Stored(row.generation, document.parse_stored(row.document))
+        control = control_record.parse(control_text)
+        stored = document.parse_stored(rows[1][3]) if len(rows) == 2 else None
     except control_record.ControlInvalid as error:
         problem = f"control record: {error}"
     except document.DocumentError as error:
         problem = f"stored document: {error.reason}"
+    else:
+        if (control.mode == "database") is (stored is None):
+            problem = "no configuration is stored" if stored is None else "the stored configuration is not active"
+        elif control.downgrade_target is not None and not finishing:
+            problem = "a schema downgrade did not finish"
+        elif stored is not None and rows[1][1] != generation:
+            problem = "the stored generations differ"
+        else:
+            return _State(control, generation, stored)
     raise document.ConfigUnavailable(problem)
+
+
+def _read_stored(session: Session) -> _Stored:
+    """The usable database configuration, read in one statement."""
+    state = _read_state(session)
+    if state.document is None:
+        raise document.ConfigUnavailable("no configuration is stored")
+    return _Stored(state.generation, state.document)
+
+
+def _next_generation(current: int) -> int:
+    if current >= _MAX_GENERATION:
+        raise document.DocumentError("CONFIG_SAVE_FAILED", "the configuration generation is exhausted")
+    return current + 1
+
+
+@dataclass
+class _Writer:
+    """An open writer transaction. `written` is set just before the first row changes."""
+
+    session: Session
+    written: bool = False
 
 
 class DatabaseConfiguration:
@@ -577,11 +631,11 @@ class DatabaseConfiguration:
         self,
         prepare: Callable[[document.StoredDocument, protection.KeyRing | None], Change],
         *,
-        expected_generation: int,
+        expected_generation: int | None,
         updated_by: str,
         check_writer: Callable[[Session], object],
     ) -> Publication:
-        """Store one change with its grants, or nothing.
+        """Store one change with its grants, or nothing. `expected_generation=None` takes any generation.
 
         Names that the change adds or removes lose their grants and explicit defaults, removed
         ones also their SSO mapping references, whoever prepared it.
@@ -591,39 +645,31 @@ class DatabaseConfiguration:
         change that stores the same document keeps the generation.
         """
         with access.role_grants_lock, self._source._config_lock:
-            written = False
-            try:
-                with database.session_scope() as session:
-                    database.begin_write(session)
-                    stored = _read_stored(session)
-                    if stored.generation != expected_generation:
-                        raise document.ConfigConflict(stored.generation)
-                    check_writer(session)
-                    change = prepare(stored.document, self._key_ring())
-                    added, removed = self._role_name_changes(change.document, stored.document)
-                    change = _without_role_references(change, removed)
-                    if _same_document(change.document, stored.document):
-                        return Publication(stored.generation, changed=False)
-                    if stored.generation >= _MAX_GENERATION:
-                        raise document.DocumentError("CONFIG_SAVE_FAILED", "the configuration generation is exhausted")
-                    generation = stored.generation + 1
-                    # Opened before it is stored: what can't be loaded again is never committed.
-                    loaded = self._open(_Stored(generation, change.document))
-                    pruned = access.prune_role_grants_in_transaction(session, added | removed)
-                    written = True
-                    _write(session, stored.generation, generation, change.document, updated_by)
-            except BaseException as error:
-                if written:
-                    # The commit may have succeeded with its answer lost: the stored row decides.
-                    self._forget()
-                if not isinstance(error, (SQLAlchemyError, database.DatabaseError)):
-                    raise
-                # Driver errors quote the statement and its parameters.
-                logger.error("The configuration could not be stored (%s)", type(error).__name__)
-                raise document.DocumentError("CONFIG_SAVE_FAILED", "the database refused the change") from None
+            with self._writing() as writer:
+                session = writer.session
+                stored = _read_stored(session)
+                if expected_generation is not None and stored.generation != expected_generation:
+                    logger.info(
+                        "Configuration conflict expected=%d current=%d by=%s",
+                        expected_generation,
+                        stored.generation,
+                        updated_by,
+                    )
+                    raise document.ConfigConflict(stored.generation)
+                check_writer(session)
+                change = prepare(stored.document, self._key_ring())
+                added, removed = self._role_name_changes(change.document, stored.document)
+                change = _without_role_references(change, removed)
+                if not change.always and _same_document(change.document, stored.document):
+                    return Publication(stored.generation, changed=False)
+                generation = _next_generation(stored.generation)
+                # Opened before it is stored: what can't be loaded again is never committed.
+                loaded = self._open(_Stored(generation, change.document))
+                pruned = access.prune_role_grants_in_transaction(session, added | removed)
+                writer.written = True
+                _write(session, stored.generation, generation, change.document, updated_by)
             self._activate(loaded)
-        for name, count in pruned.items():
-            logger.info("role_grants_pruned role=%s users=%s", name, count)
+        _log_pruned(pruned)
         logger.info(
             "Configuration published mode=database generation=%d by=%s fields=%s roles=%d added=%d removed=%d",
             generation,
@@ -634,6 +680,26 @@ class DatabaseConfiguration:
             len(removed),
         )
         return Publication(generation, changed=True, removed_mapping_rules=change.removed_mapping_rules)
+
+    @contextmanager
+    def _writing(self) -> Iterator[_Writer]:
+        """The writer transaction of every change here, under the publication locks."""
+        with access.role_grants_lock, self._source._config_lock:
+            writer = None
+            try:
+                with database.session_scope() as session:
+                    database.begin_write(session)
+                    writer = _Writer(session)
+                    yield writer
+            except BaseException as error:
+                if writer is not None and writer.written:
+                    # The commit may have succeeded with its answer lost: the stored row decides.
+                    self._forget()
+                if not isinstance(error, (SQLAlchemyError, database.DatabaseError)):
+                    raise
+                # Driver errors quote the statement and its parameters.
+                logger.error("The configuration could not be stored (%s)", type(error).__name__)
+                raise document.DocumentError("CONFIG_SAVE_FAILED", "the database refused the change") from None
 
     def _role_name_changes(
         self, new: document.StoredDocument, old: document.StoredDocument
@@ -711,3 +777,828 @@ def _write(session: Session, previous: int, generation: int, stored: document.St
         )
         if result.rowcount != 1:
             raise document.DocumentError("CONFIG_SAVE_FAILED", "the stored configuration changed during the save")
+
+
+# --- The operator's console ------------------------------------------------------------------
+
+_READ_ATTEMPTS = 3
+_CONSOLE = "console"
+_MANAGED_SOURCE_REQUIRED = "Managed mode requires a readable configuration file."
+
+
+def settable_paths() -> tuple[str, ...]:
+    """The paths `asm config set` accepts: the settings only the operator may change."""
+    names = sorted(access.mcp_oauth_setting_names())
+    return ("/mcp_oauth", *(f"/mcp_oauth/{name}" for name in names), "/auth/oidc/email_linking")
+
+
+def _file_identity(status: os.stat_result) -> tuple[int, int, int, int]:
+    return status.st_dev, status.st_ino, status.st_mtime_ns, status.st_size
+
+
+def read_operator_file(path: Path, *, max_bytes: int = document.MAX_INTERCHANGE_BYTES) -> bytes:
+    """One stable version of a file that may be replaced meanwhile (an editor, a mounted ConfigMap).
+
+    Reads one byte past the limit, so that `document.parse_json` refuses a larger file. Raises
+    OSError when the file can't be read.
+    """
+    for _ in range(_READ_ATTEMPTS):
+        with open(path, "rb") as stream:
+            before = os.fstat(stream.fileno())
+            content = stream.read(max_bytes + 1)
+            after = os.fstat(stream.fileno())
+        if _file_identity(before) == _file_identity(after) == _file_identity(os.stat(path)):
+            return content
+    raise document.OperatorRefusal(
+        "CONFIG_UNAVAILABLE",
+        "The configuration source changed while it was being read. Try again after the update completes.",
+    )
+
+
+def _os_problem(error: OSError) -> str:
+    return error.strerror or type(error).__name__
+
+
+def _read_named_file(path: Path, *, max_bytes: int = document.MAX_INTERCHANGE_BYTES, label: str | None = None) -> bytes:
+    try:
+        return read_operator_file(path, max_bytes=max_bytes)
+    except OSError as error:
+        raise document.OperatorRefusal(
+            "CONFIG_UNAVAILABLE", f"Cannot read {label or path} ({_os_problem(error)})."
+        ) from None
+
+
+def refuse_existing_output(path: Path) -> None:
+    if os.path.lexists(path):
+        raise document.OperatorRefusal("CONFIG_INVALID", "The output file already exists. Choose a new file.")
+
+
+def write_output(path: Path, text: str) -> None:
+    """A new private file (0600), written and fsynced before it gets its name. Never replaces one."""
+    refuse_existing_output(path)
+    try:
+        created = create_secret_file(path, text)
+    except OSError as error:
+        raise document.OperatorRefusal("CONFIG_SAVE_FAILED", f"Cannot write {path} ({_os_problem(error)}).") from None
+    if not created:
+        refuse_existing_output(path)
+
+
+@dataclass(frozen=True, eq=False)
+class Export:
+    """The text of an export and what the operator must know about it, by name only."""
+
+    text: str = field(repr=False)
+    generation: int
+    # (role, field) of every credential the text holds, and of those read from the environment.
+    secrets: tuple[tuple[str, str], ...] = ()
+    resolved: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True, eq=False)
+class Review:
+    """What a change does, by name only: nothing here is a secret, a value or a document."""
+
+    generation: int
+    added: tuple[str, ...] = ()
+    removed: tuple[str, ...] = ()
+    changed: tuple[str, ...] = ()
+    # role -> (users who lose their grant, users who lose their default role)
+    access: dict[str, tuple[int, int]] = field(default_factory=dict)
+    settings: tuple[str, ...] = ()
+    operator_settings: tuple[str, ...] = ()
+    # (role, field, "kept" | "changed" | "removed")
+    secrets: tuple[tuple[str, str, str], ...] = ()
+    # (role, endpoint to approve) of every SSE-C role that waits for the operator.
+    unapproved: tuple[tuple[str, str], ...] = ()
+    endpoint_policy: str = ""
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, eq=False)
+class Proposal:
+    """A checked change that nothing has written yet; `Console.commit` publishes it."""
+
+    review: Review
+    # None: an unconditional apply.
+    expected_generation: int | None
+    prepare: Callable[[document.StoredDocument, protection.KeyRing | None], Change] = field(repr=False)
+    # What an approval covers, as (label, value).
+    connection: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True, eq=False)
+class KeyWork:
+    """What `rekey` or `recover` does, by name only."""
+
+    generation: int
+    unreadable: tuple[tuple[str, str], ...]
+    approvals: tuple[str, ...]
+    endpoint_exception: bool
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, eq=False)
+class ModeSwitch:
+    """A checked mode switch that nothing has written yet; `Console.switch_mode` performs it."""
+
+    mode: str
+    review: Review
+    # For database mode: the document to store, and the role names that lose their grants.
+    prepare: Callable[[protection.KeyRing | None], tuple[Change, set[str]]] | None = field(default=None, repr=False)
+
+
+# Gives the ring that protects a new value: the real one, or a trial one while only planning.
+_NewRing = Callable[[document.StoredDocument, protection.KeyRing | None], protection.KeyRing]
+_Prepare = Callable[[document.StoredDocument, protection.KeyRing | None, _NewRing], Change]
+
+
+class Console:
+    """What `asm config` does. The command line parses, asks and prints; every rule is here.
+
+    Live commands go through `DatabaseConfiguration.publish`, like a web save; a running server
+    notices the new generation by itself. Nothing here prints, and no result holds a secret except
+    the text of an `Export`.
+    """
+
+    def __init__(self, source: ConfigurationFile, key_source: protection.KeySource) -> None:
+        self._source = source
+        self._key_source = key_source
+        self._authority = DatabaseConfiguration(source, key_source, lambda: None)
+
+    # Reading.
+
+    def _state(self) -> _State:
+        try:
+            database.get_engine(existing=True)
+            with database.session_scope() as session:
+                return _read_state(session)
+        except (SQLAlchemyError, database.DatabaseError):
+            raise document.ConfigUnavailable("the database can't be read") from None
+
+    def _database_state(self, expected_generation: int | None = None) -> tuple[_State, document.StoredDocument]:
+        """The stored configuration a command changes; refused in every other mode."""
+        state = self._state()
+        if state.document is None:
+            if state.control.mode == "managed":
+                raise document.OperatorRefusal(
+                    "CONFIG_MANAGED",
+                    "Configuration is managed by the operator's file. Change that file to update settings.",
+                )
+            raise document.OperatorRefusal(
+                "CONFIG_UNINITIALIZED",
+                "ASM reads its configuration from config.json; the database holds none yet. Edit that file instead. "
+                "Nothing was changed.",
+            )
+        _require_generation(state, expected_generation)
+        return state, state.document
+
+    def _ring(self) -> protection.KeyRing | None:
+        """The configured key for a command that depends on it: a source that can't be used is an error."""
+        try:
+            return protection.read_key_ring(self._key_source)
+        except protection.KeySourceError as error:
+            raise document.OperatorRefusal(
+                "CONFIG_KEY_UNAVAILABLE", f"The configuration key can't be used. {error}."
+            ) from None
+
+    def _configured_file(self, mode: str = "managed") -> document.Interchange:
+        """The file the deployment selects: the authority of managed mode, and of 1.x before the import."""
+        try:
+            return document.parse_interchange(read_operator_file(self._source.CONFIG_FILE))
+        except OSError:
+            raise document.OperatorRefusal(
+                "CONFIG_UNAVAILABLE",
+                _MANAGED_SOURCE_REQUIRED if mode == "managed" else "The configuration file cannot be read.",
+            ) from None
+
+    def _managed_settings(self, parsed: document.Interchange) -> tuple[dict, tuple[tuple[str, str], ...]]:
+        """A managed file's settings with resolved references, refused unless every role could be used."""
+        _refuse_redacted(parsed)
+        config, resolved = document.resolve_references(parsed.config, os.environ)
+        _validate_file_settings(self._source, deepcopy(config))
+        for role, problem in zip(config["roles"], document.stored_role_problems(config["roles"])):
+            if problem := problem or document.role_settings_problem(role):
+                raise document.ConfigInvalid(f"role '{role.get('name')}': {problem}")
+        return config, resolved
+
+    def _with_defaults(self, config: dict) -> dict:
+        result = deepcopy(config)
+        self._source._migrate_config(result)
+        return result
+
+    def read(self, path: Path, *, legacy: bool | None = None) -> document.Interchange:
+        """An operator's file. `legacy` is the operator's word for a 1.x file; None accepts both forms."""
+        parsed = document.parse_interchange(_read_named_file(path))
+        if legacy is not None and parsed.legacy is not legacy:
+            raise document.OperatorRefusal(
+                "CONFIG_VERSION_REQUIRED",
+                "This file has no schema_version, so it is read as an ASM 1.x configuration: an empty bucket "
+                "list means all buckets. Pass --legacy to confirm that."
+                if parsed.legacy
+                else "This file has a schema_version. Run the command without --legacy.",
+            )
+        return parsed
+
+    # Status.
+
+    def status(self) -> dict[str, Any]:
+        """Everything an operator checks, ready for JSON. Writes nothing."""
+        state = self._state()
+        mode = state.control.mode
+        result: dict[str, Any] = {
+            "mode": mode,
+            "generation": state.generation,
+            "key": {"state": "not-needed", "source": None},
+            "unavailable_roles": [],
+            "sse_roles": [],
+            "warnings": [],
+        }
+        opened = None
+        if state.document is not None:
+            opened = self._add_roles(state.document, result)
+        elif mode == "managed":
+            try:
+                self._managed_settings(self._configured_file())
+            except (document.ConfigInvalid, document.DocumentError) as error:
+                result["warnings"].append(f"The managed file can't be used: {error}")
+        result["endpoint_policy"] = self._endpoint_policy(state.control, opened)
+        if opened is not None and opened.endpoint_exception == "invalid":
+            result["warnings"].append(
+                "The retained access to private storage endpoints can't be verified, so only public ones are allowed."
+            )
+        if (state.control.source or {}).get("retirement") in ("pending", "retained"):
+            result["warnings"].append(
+                "Configuration was imported, but the original plaintext file could not be retired. It is no longer "
+                "the configuration authority."
+            )
+        elif mode == "database" and self._source.CONFIG_FILE.exists():
+            result["warnings"].append(f"{self._source.CONFIG_FILE} is ignored: the database holds the configuration.")
+        return result
+
+    def _add_roles(self, stored: document.StoredDocument, result: dict) -> protection.OpenedDocument:
+        ring = None
+        try:
+            ring = protection.read_key_ring(self._key_source)
+        except protection.KeySourceError as error:
+            result["warnings"].append(f"The configuration key can't be used. {error}.")
+        opened = protection.open_document(stored, ring)
+        result["key"] = {"state": opened.key_state, "source": self._key_source.name}
+        result["warnings"] += self._key_warnings(stored, opened.key_state)
+        for role, checked in zip(stored.config["roles"], opened.roles, strict=True):
+            if checked.unavailable is not None:
+                result["unavailable_roles"].append(
+                    {"role": checked.name, "code": checked.unavailable, "reason": checked.reason}
+                )
+            if checked.name is not None and role.get("sse_type") == "SSE-C":
+                result["sse_roles"].append(
+                    {
+                        "role": checked.name,
+                        "endpoint": protection.approval_endpoint(role),
+                        "approved": checked.approved,
+                    }
+                )
+        return opened
+
+    def _key_warnings(self, stored: document.StoredDocument, state: str) -> tuple[str, ...]:
+        if state not in ("missing", "mismatch") or not protection.default_key_matches(stored, self._key_source):
+            return ()
+        return (
+            f"{self._key_source.name} is set, but the key that fits is {protection.DEFAULT_KEY_FILE_NAME} in the "
+            "data directory. Unset the variable, or point it at that key.",
+        )
+
+    def _endpoint_policy(
+        self, control: control_record.ControlRecord, opened: protection.OpenedDocument | None
+    ) -> dict[str, Any]:
+        """The effective storage endpoint policy, and the compatibility this installation retains."""
+        if opened is not None:
+            retained = opened.endpoint_exception
+        else:
+            retained = "none" if control.origin == control_record.FRESH else "valid"
+        if os.getenv("ASM_ALLOWED_STORAGE_ORIGINS"):
+            try:
+                origins = self._source.storage_endpoint_policy().origins or frozenset()
+            except ValueError as error:
+                raise document.OperatorRefusal("CONFIG_INVALID", str(error)) from None
+            effective, source, allowed = "strict", "ASM_ALLOWED_STORAGE_ORIGINS", sorted(map(str, origins))
+        elif control.mode == "uninitialized":
+            effective, source, allowed = "compatible", "default", []
+        elif retained == "valid":
+            effective, source, allowed = "compatible", "upgrade", []
+        else:
+            effective, source, allowed = "strict", "default", []
+        return {
+            "effective": effective,
+            "source": source,
+            "allowed_origins": allowed,
+            "retained_compatibility": retained,
+        }
+
+    # Exports.
+
+    def export(self, *, include_secrets: bool = False, resolve_references: bool = False) -> Export:
+        """The current configuration as a schema-2 file. Without secrets unless asked for them."""
+        state = self._state()
+        resolved: tuple[tuple[str, str], ...] = ()
+        if state.document is None:
+            config = self._configured_file(state.control.mode).config
+            if resolve_references and state.control.mode == "managed":
+                config, resolved = document.resolve_references(config, os.environ)
+        elif include_secrets:
+            config, unreadable = protection.open_settings(state.document, self._ring())
+            if unreadable:
+                raise document.OperatorRefusal(
+                    "ROLE_CREDENTIAL_UNAVAILABLE",
+                    f"These credentials could not be read: {_field_names(unreadable)}. Restore the configuration "
+                    "key, or enter them again, before a full export.",
+                )
+        else:
+            config = state.document.config
+        env_names = self._source.env_role_names()
+        roles = [role for role in config["roles"] if isinstance(role, dict) and role.get("name") not in env_names]
+        config = {**config, "roles": roles}
+        text = document.dump_interchange(config, redacted=not include_secrets)
+        return Export(text, state.generation, document.secret_fields(config) if include_secrets else (), resolved)
+
+    def rollback_export(self) -> Export:
+        """The complete configuration as the config.json ASM 1.8 reads, secrets in plain text."""
+        state = self._state()
+        config, resolved = self._rollback_settings(state)
+        return Export(document.dump_rollback(config), state.generation, document.secret_fields(config), resolved)
+
+    def _rollback_settings(self, state: _State) -> tuple[dict, tuple[tuple[str, str], ...]]:
+        resolved: tuple[tuple[str, str], ...] = ()
+        if state.document is not None:
+            config = self._usable_settings(state.document)
+        elif state.control.mode == "managed":
+            config, resolved = self._managed_settings(self._configured_file())
+        else:
+            raise document.OperatorRefusal(
+                "CONFIG_UNINITIALIZED",
+                "ASM reads its configuration from config.json, and ASM 1.8 reads the same file. There is nothing "
+                "to prepare.",
+            )
+        try:
+            # 1.8 stops at startup on what this refuses.
+            self._source.check_roles_encryption(config["roles"])
+        except ValueError as error:
+            raise document.OperatorRefusal("ROLE_CONFIGURATION_INVALID", str(error)) from None
+        return document.rollback_document(config), resolved
+
+    def _usable_settings(self, stored: document.StoredDocument) -> dict:
+        opened = protection.open_document(stored, self._ring())
+        waiting = "ROLE_OPERATOR_APPROVAL_REQUIRED"
+        broken = [role for role in opened.roles if role.unavailable not in (None, waiting)]
+        if broken:
+            listed = "\n".join(f"{role.name or 'a role without a name'}: {role.reason}" for role in broken)
+            raise document.OperatorRefusal(
+                "ROLE_CONFIGURATION_INVALID", f"These roles can't be used. Repair or remove them first.\n{listed}"
+            )
+        unapproved = [str(role.name) for role in opened.roles if role.unavailable == waiting]
+        if unapproved:
+            raise document.OperatorRefusal(
+                waiting,
+                "Rollback requires every SSE-C role to have a valid approval. Approve or remove the listed "
+                f"roles.\nRoles: {', '.join(unapproved)}",
+            )
+        return {**deepcopy(stored.config), "roles": [role.role for role in opened.roles]}
+
+    def require_rollback_export(
+        self, query: Callable[[str], Iterable], path: Path, *, expected_generation: int | None = None
+    ) -> None:
+        """Refuse a downgrade unless the file holds exactly what the database holds now.
+
+        `query` reads through the connection of the downgrade, also when an earlier attempt has
+        already marked the table or moved the revision.
+        """
+        state = _state_of(query(_ROWS_SQL), finishing=True)
+        _require_generation(state, expected_generation)
+        config, _ = self._rollback_settings(state)
+        limit = document.MAX_STORED_BYTES
+        exported = document.parse_json(_read_named_file(path, max_bytes=limit), max_bytes=limit)
+        if not document.same_json(exported, config):
+            raise document.OperatorRefusal(
+                "CONFIG_CONFLICT",
+                "The selected file does not match the current ASM 1.8 configuration export. Export again before "
+                "downgrade.",
+            )
+        logger.info("Configuration downgrade checked mode=%s generation=%d", state.control.mode, state.generation)
+
+    # Live changes.
+
+    def validate(self, path: Path, *, legacy: bool, managed: bool, compare: bool) -> Review | None:
+        """Check a file as `apply` (or, with `managed`, as the managed source) would. Writes nothing.
+
+        `compare`: the database is ready, so a stored configuration may lend its secrets.
+        """
+        if managed:
+            self._managed_settings(self.read(path, legacy=True if legacy else None))
+            return None
+        parsed = self.read(path, legacy=legacy)
+        state = self._state() if compare else None
+        stored = state is not None and state.document is not None
+        if not stored:
+            fresh = control_record.ControlRecord("database", control_record.FRESH)
+            state = _State(fresh, 0, document.StoredDocument({"roles": []}))
+        prepare = self._replacement(parsed)
+        return self._propose(state, prepare, None, hidden_kms=parsed.hidden_kms_roles, count_access=stored).review
+
+    def propose_apply(
+        self, path: Path, *, legacy: bool, expected_generation: int | None, strict_endpoints: bool = False
+    ) -> Proposal:
+        """Replace the whole configuration with a file. `expected_generation=None` is an unconditional apply."""
+        parsed = self.read(path, legacy=legacy)
+        state, _ = self._database_state(expected_generation)
+        prepare = self._replacement(parsed, strict_endpoints=strict_endpoints)
+        return self._propose(state, prepare, expected_generation, hidden_kms=parsed.hidden_kms_roles)
+
+    def propose_set(self, path: str, value: Path | bytes, *, expected_generation: int | None = None) -> Proposal:
+        """Replace one operator setting with the JSON in a file (or given); the rest stays as it is stored."""
+        if path not in settable_paths():
+            raise document.OperatorRefusal("CONFIG_INVALID", "This setting can't be changed with asm config set.")
+        # Not named by its path: an operator may have typed the value itself there.
+        raw = _read_named_file(value, label="the --value-json file") if isinstance(value, Path) else value
+        parsed = document.parse_json(raw, max_bytes=document.MAX_INTERCHANGE_BYTES, require_object=False)
+        document.refuse_references({"value": parsed})
+        state, _ = self._database_state(expected_generation)
+
+        def prepare(stored: document.StoredDocument, _ring: protection.KeyRing | None, _new: _NewRing) -> Change:
+            config = document.replace_setting(stored.config, path, parsed)
+            _check_operator_settings(config)
+            return Change(replace(stored, config=config))
+
+        return self._propose(state, prepare, state.generation)
+
+    def propose_approval(self, name: str, endpoint: str, *, expected_generation: int | None = None) -> Proposal:
+        """Approve the stored connection of one SSE-C role, as the proposal shows it."""
+        state, stored = self._database_state(expected_generation)
+        self._ring()
+
+        def prepare(current: document.StoredDocument, ring: protection.KeyRing | None, new_ring: _NewRing) -> Change:
+            return Change(protection.approve_sse_role(current, name, new_ring(current, ring), endpoint=endpoint))
+
+        proposal = self._propose(state, prepare, state.generation)
+        role = next(role for role in _named_roles(stored) if role["name"] == name)
+        shown = ("region", "access_key_id", "role_arn", "profile_name", "use_ssl", "verify_ssl")
+        return replace(
+            proposal,
+            connection=(
+                ("role", name),
+                ("type", str(role["type"])),
+                ("endpoint", role.get("endpoint_url") or "aws (no explicit endpoint)"),
+                *((key, str(role[key])) for key in shown if role.get(key) is not None),
+                ("variable", str(role["sse_customer_key_env"])),
+            ),
+        )
+
+    def commit(self, proposal: Proposal) -> Publication:
+        return self._publish(proposal.prepare, proposal.expected_generation)
+
+    def _publish(
+        self,
+        prepare: Callable[[document.StoredDocument, protection.KeyRing | None], Change],
+        expected_generation: int | None,
+    ) -> Publication:
+        try:
+            return self._authority.publish(
+                prepare,
+                expected_generation=expected_generation,
+                updated_by=_CONSOLE,
+                check_writer=lambda session: None,
+            )
+        except document.ConfigConflict as error:
+            raise _console_conflict(error.current_generation) from None
+
+    def _replacement(
+        self, parsed: document.Interchange, *, strict_endpoints: bool = False, carry_unavailable: bool = True
+    ) -> _Prepare:
+        """Prepare a whole replacement. A stored role lends its secrets to the role of the same name."""
+        # A 1.x file may hold settings under their older names.
+        config = self._with_defaults(parsed.config) if parsed.legacy else parsed.config
+
+        def prepare(stored: document.StoredDocument, ring: protection.KeyRing | None, new_ring: _NewRing) -> Change:
+            opened = protection.open_document(stored, ring)
+            unavailable = {role.name for role in opened.roles if role.unavailable and role.name is not None}
+            candidate = document.prepare_console_publication(
+                config,
+                stored.config,
+                self._source,
+                unavailable=unavailable if carry_unavailable else (),
+                defaults=self._source._get_default_config(),
+            )
+            _check_operator_settings(candidate)
+            if protection.needs_key(candidate, stored):
+                ring = new_ring(stored, ring)
+            result = protection.protect_update(dict(candidate), stored, ring)
+            if strict_endpoints:
+                result = protection.remove_endpoint_exception(result)
+            return Change(result, tuple(candidate.removed_mapping_rules))
+
+        return prepare
+
+    def _propose(
+        self,
+        state: _State,
+        prepare: _Prepare,
+        expected_generation: int | None,
+        *,
+        hidden_kms: tuple[str, ...] = (),
+        shown: document.StoredDocument | None = None,
+        count_access: bool = True,
+    ) -> Proposal:
+        """Run the change without writing anything, not even a key, and describe the result.
+
+        `shown` replaces the stored document in the description only. Without `count_access` the
+        database isn't asked who loses a role.
+        """
+        assert state.document is not None  # noqa: S101
+        ring = self._authority._key_ring()
+        used = ring
+
+        def trial_ring(stored: document.StoredDocument, current: protection.KeyRing | None) -> protection.KeyRing:
+            nonlocal used
+            if current is None and self._key_source.is_default and protection.key_state(stored, None) == "not-needed":
+                current = protection.trial_ring()
+            used = self._authority._ring_for_new_values(stored, current)
+            return used
+
+        change = prepare(state.document, ring, trial_ring)
+        added, removed = self._authority._role_name_changes(change.document, state.document)
+        result = _without_role_references(change, removed).document
+        document.dump_stored(result)  # refuses what could not be stored
+        opened = protection.open_document(result, used)
+        before = replace(state, document=shown or state.document)
+        review = self._review(before, result, opened, added, removed)
+        if count_access:
+            review = replace(review, access=_role_assignments(added | removed))
+        names = {role["name"]: role for role in _named_roles(result)}
+        missing = [name for name in hidden_kms if name in names and names[name].get("sse_kms_key_id") in (None, "")]
+        notes = tuple(
+            f"role '{name}': the export leaves out a KMS key ID, and this configuration has none for the role. "
+            "The bucket's default key will be used."
+            for name in missing
+        )
+        return Proposal(
+            replace(review, warnings=review.warnings + notes),
+            expected_generation,
+            lambda stored, current: prepare(stored, current, self._authority._ring_for_new_values),
+        )
+
+    def _review(
+        self,
+        state: _State,
+        new: document.StoredDocument,
+        opened: protection.OpenedDocument,
+        added: set[str],
+        removed: set[str],
+    ) -> Review:
+        assert state.document is not None  # noqa: S101
+        old_config = state.document.config
+        old_roles = {role["name"]: role for role in _named_roles(state.document)}
+        new_roles = {role["name"]: role for role in _named_roles(new)}
+        secrets = []
+        for name, role in sorted(new_roles.items()):
+            for key in document.ROLE_SECRET_FIELDS:
+                before, after = old_roles.get(name, {}).get(key), role.get(key)
+                if after not in (None, ""):
+                    secrets.append((name, key, "kept" if document.same_json(before, after) else "changed"))
+                elif before not in (None, ""):
+                    secrets.append((name, key, "removed"))
+        waiting = "ROLE_OPERATOR_APPROVAL_REQUIRED"
+        return Review(
+            generation=state.generation,
+            added=tuple(sorted(added)),
+            removed=tuple(sorted(removed)),
+            changed=tuple(
+                name
+                for name in sorted(old_roles.keys() & new_roles.keys())
+                if not document.same_json(old_roles[name], new_roles[name])
+            ),
+            settings=tuple(key for key in _changed_fields(new.config, old_config) if key not in ("roles", "mcp_oauth")),
+            operator_settings=document.changed_operator_settings(new.config, old_config),
+            secrets=tuple(secrets),
+            unapproved=tuple(
+                (role.name, protection.approval_endpoint(new_roles[role.name]))
+                for role in opened.roles
+                if role.unavailable == waiting and role.name is not None
+            ),
+            endpoint_policy=self._endpoint_policy(state.control, opened)["effective"],
+            warnings=tuple(
+                f"role '{role.name}' can't be used: {role.reason}"
+                for role in opened.roles
+                if role.unavailable not in (None, waiting)
+            ),
+        )
+
+    # Key maintenance, with ASM stopped.
+
+    def plan_rekey(self) -> KeyWork:
+        state, stored = self._database_state()
+        return self._key_work(state, stored, protection.rekey(stored, self._ring()))
+
+    def rekey(self, work: KeyWork) -> Publication:
+        return self._maintain(work, protection.rekey)
+
+    def plan_recovery(self) -> KeyWork:
+        """Without any key yet, `recover` will generate the default one."""
+        state, stored = self._database_state()
+        return self._key_work(state, stored, protection.recover(stored, self._ring() or protection.trial_ring()))
+
+    def recover(self, work: KeyWork) -> Publication:
+        def action(stored: document.StoredDocument, ring: protection.KeyRing | None) -> protection.KeyMaintenance:
+            return protection.recover(stored, ring or protection.create_default_key(self._key_source))
+
+        return self._maintain(work, action)
+
+    def _key_work(self, state: _State, stored: document.StoredDocument, done: protection.KeyMaintenance) -> KeyWork:
+        warnings = self._key_warnings(stored, protection.key_state(stored, self._ring()))
+        return KeyWork(state.generation, done.unreadable, done.approvals, done.endpoint_exception, warnings)
+
+    def _maintain(
+        self,
+        work: KeyWork,
+        action: Callable[[document.StoredDocument, protection.KeyRing | None], protection.KeyMaintenance],
+    ) -> Publication:
+        def prepare(stored: document.StoredDocument, _ring: protection.KeyRing | None) -> Change:
+            result = action(stored, self._ring()).document
+            # Without any protected value there is nothing to renew, so no new generation either.
+            return Change(result, always=result is not stored)
+
+        try:
+            return self._publish(prepare, work.generation)
+        except protection.KeySourceError as error:
+            raise document.OperatorRefusal("CONFIG_KEY_UNAVAILABLE", f"{error}.") from None
+
+    # Switching the authority, with ASM stopped.
+
+    def plan_mode(self, mode: str, path: Path) -> ModeSwitch | None:
+        """Check the file that becomes the configuration. None when the mode is already the recorded one."""
+        state = self._state()
+        if state.control.mode == "uninitialized":
+            raise document.OperatorRefusal(
+                "CONFIG_UNINITIALIZED",
+                "ASM reads its configuration from config.json and no mode is recorded yet. Nothing was changed.",
+            )
+        if state.control.mode == mode:
+            return None
+        return self._plan_managed(state, path) if mode == "managed" else self._plan_database(state, path)
+
+    def _plan_managed(self, state: _State, path: Path) -> ModeSwitch:
+        """Grants stay as they are: from now on the file alone decides which of them count."""
+        assert state.document is not None  # noqa: S101
+        parsed = self._configured_file()
+        configured = self._source.CONFIG_FILE
+        if path.resolve() != configured.resolve():
+            raise document.OperatorRefusal(
+                "CONFIG_INVALID",
+                f"Managed mode reads {configured}. Pass that file with --from, or set S3_FILE_MANAGER_CONFIG to the "
+                "file you want first.",
+            )
+        config, _ = self._managed_settings(parsed)
+        # Compared with opened secrets, so that an unchanged credential reads as kept.
+        current, _ = protection.open_settings(state.document, self._authority._key_ring())
+        before = document.StoredDocument(current)
+        after = document.StoredDocument(self._with_defaults(config))
+        old, new = ({role["name"] for role in _named_roles(item)} for item in (before, after))
+        review = self._review(
+            replace(state, document=before), after, protection.OpenedDocument("not-needed", (), "none"), set(), set()
+        )
+        policy = self._endpoint_policy(replace(state.control, mode="managed"), None)
+        return ModeSwitch(
+            "managed",
+            replace(
+                review,
+                added=tuple(sorted(new - old)),
+                removed=tuple(sorted(old - new)),
+                endpoint_policy=policy["effective"],
+            ),
+        )
+
+    def _plan_database(self, state: _State, path: Path) -> ModeSwitch:
+        """Names the managed file had and the new one keeps hold their grants; every other name loses them.
+
+        So a name that returns after it was gone never inherits old grants, as in every publication.
+        """
+        parsed = self.read(path)
+        document.refuse_references(parsed.config)
+        _refuse_redacted(parsed)
+        current = document.StoredDocument(self._with_defaults(self._configured_file().config))
+        # Names only: nothing of the managed file is taken over, so every secret must be in the new one.
+        known = sorted({role["name"] for role in _named_roles(current)})
+        names = document.StoredDocument({"roles": [{"name": name} for name in known]})
+        before = _State(replace(state.control, mode="database"), state.generation, names)
+        prepare = self._replacement(parsed, carry_unavailable=False)
+        proposal = self._propose(before, prepare, state.generation, shown=current)
+
+        def build(ring: protection.KeyRing | None) -> tuple[Change, set[str]]:
+            change = proposal.prepare(names, ring)
+            added, removed = self._authority._role_name_changes(change.document, names)
+            return _without_role_references(change, removed), added | removed
+
+        return ModeSwitch("database", proposal.review, build)
+
+    def switch_mode(self, switch: ModeSwitch) -> int:
+        """Change the authority in one transaction; returns the new generation."""
+        pruned: dict[str, int] = {}
+        with self._authority._writing() as writer:
+            session = writer.session
+            state = _read_state(session)
+            _require_generation(state, switch.review.generation)
+            generation = _next_generation(state.generation)
+            stamp = {"generation": generation, "updated_at": datetime.now(UTC), "updated_by": _CONSOLE}
+            if switch.prepare is None:
+                writer.written = True
+                session.execute(delete(AppConfig).where(AppConfig.id == 1))
+            else:
+                change, pruned_names = switch.prepare(self._authority._key_ring())
+                self._authority._open(_Stored(generation, change.document))
+                pruned = access.prune_role_grants_in_transaction(session, pruned_names)
+                writer.written = True
+                text = document.dump_stored(change.document)
+                session.execute(
+                    insert(AppConfig).values(id=1, document=text, schema_version=document.SCHEMA_VERSION, **stamp)
+                )
+            control = replace(state.control, mode=switch.mode).dump()
+            session.execute(update(AppConfig).where(AppConfig.id == 0).values(control=control, **stamp))
+        _log_pruned(pruned)
+        logger.info(
+            "Configuration mode switched from=%s to=%s generation=%d by=%s",
+            state.control.mode,
+            switch.mode,
+            generation,
+            _CONSOLE,
+        )
+        return generation
+
+
+def check_copyable(query: Callable[[str], Iterable], key_source: protection.KeySource) -> tuple[str, ...]:
+    """Refuse to copy a stored configuration that would not work in the copy; returns warnings.
+
+    The copy keeps every envelope and approval as it is, so the target needs the same key: it must
+    fit now. A role that can't be used on its own is copied unchanged and named in the warnings.
+    """
+    stored = _state_of(query(_ROWS_SQL)).document
+    if stored is None:
+        return ()
+    ring, problem = None, ""
+    try:
+        ring = protection.read_key_ring(key_source)
+    except protection.KeySourceError as error:
+        problem = f" ({error})"
+    opened = protection.open_document(stored, ring)
+    if opened.key_state in ("missing", "mismatch"):
+        raise document.OperatorRefusal(
+            "CONFIG_KEY_UNAVAILABLE",
+            "The configuration key is missing or does not match the source database, so its credentials could not "
+            f"be read after the copy{problem}. Restore the matching key. If it is lost, run asm config recover first. "
+            "Nothing was changed.",
+        )
+    return tuple(f"role '{role.name}' can't be used: {role.reason}" for role in opened.roles if role.unavailable)
+
+
+def _role_assignments(names: set[str]) -> dict[str, tuple[int, int]]:
+    try:
+        return access.count_role_assignments(names)
+    except (SQLAlchemyError, database.DatabaseError):
+        raise document.ConfigUnavailable("the database can't be read") from None
+
+
+def _refuse_redacted(parsed: document.Interchange) -> None:
+    if parsed.redacted:
+        raise document.OperatorRefusal(
+            "CONFIG_INVALID",
+            "This is a redacted export: it has no credentials. Use a complete file, or export again with "
+            "--include-secrets.",
+        )
+
+
+def _check_operator_settings(config: dict) -> None:
+    """The SSO and MCP OAuth blocks, checked against the environment of this deployment."""
+    try:
+        access.oidc_settings(config)
+        access.mcp_oauth_settings(config)
+    except ValueError as error:
+        raise document.ConfigUpdateError(422, str(error)) from None
+
+
+def _require_generation(state: _State, expected: int | None) -> None:
+    if expected is not None and expected != state.generation:
+        raise _console_conflict(state.generation)
+
+
+def _console_conflict(generation: int) -> document.OperatorRefusal:
+    return document.OperatorRefusal(
+        "CONFIG_CONFLICT",
+        f"The stored configuration is at generation {generation}, not at the one this command expects. Inspect it "
+        "and run the command again. Nothing was changed.",
+    )
+
+
+def _field_names(fields: tuple[tuple[str, str], ...]) -> str:
+    return ", ".join(f"{role}.{name}" for role, name in fields)
+
+
+def _log_pruned(pruned: dict[str, int]) -> None:
+    for name, count in pruned.items():
+        logger.info("role_grants_pruned role=%s users=%s", name, count)
