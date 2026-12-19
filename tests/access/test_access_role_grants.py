@@ -35,3 +35,36 @@ def test_prune_locks_before_counting_grants(monkeypatch):
         assert access.prune_role_grants({"Team"}) == {"Team": 1}
     assert len(locked) == 1
     assert users.count_grants_by_role() == {}
+
+
+def _seed_member():
+    from another_s3_manager.access import users
+
+    users.create_user("member", "hash", allowed_roles=["Team", "Other"])
+    users.update_user("member", default_role="Team")
+    return users
+
+
+def test_pruning_joins_the_callers_transaction():
+    users = _seed_member()
+    users.create_user("guest", "hash", allowed_roles=["Team"])
+    with users.write_scope() as session:
+        removed = access.prune_role_grants_in_transaction(session, {"Team", "Absent"})
+        assert removed == {"Absent": 0, "Team": 2}
+        assert access.prune_role_grants_in_transaction(session, set()) == {}
+    assert users.count_grants_by_role() == {"Other": 1}
+    member = users.get_user_by_username("member")
+    assert member["allowed_roles"] == ["Other"] and member["default_role"] is None
+
+
+def test_rollback_of_the_callers_transaction_restores_grants_and_defaults(monkeypatch):
+    users = _seed_member()
+    # The caller may still roll back, so nothing may report the grants as pruned.
+    monkeypatch.setattr(users.logger, "info", lambda *args: pytest.fail("Pruning logged before the commit"))
+    with pytest.raises(RuntimeError, match="publication failed"):
+        with users.write_scope() as session:
+            assert access.prune_role_grants_in_transaction(session, {"Team"}) == {"Team": 1}
+            raise RuntimeError("publication failed")
+    assert users.count_grants_by_role() == {"Other": 1, "Team": 1}
+    member = users.get_user_by_username("member")
+    assert member["allowed_roles"] == ["Other", "Team"] and member["default_role"] == "Team"

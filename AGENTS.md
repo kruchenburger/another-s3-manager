@@ -166,9 +166,10 @@ another-s3-manager/
 │       ├── access/          # Access context: authentication, repositories and access policies
 │       ├── storage/          # Storage context: path/prefix, upload/TTL/limit, listing-pagination rules (pure)
 │       ├── accounts/         # Accounts context: s3manager env → roles, role-setting validation (pure)
+│       ├── configuration/    # Configuration context: document rules, config.json load/save, publication
 │       ├── main.py          # FastAPI app, API endpoints
 │       ├── auth.py           # Web auth dependencies and compatibility exports
-│       ├── config.py         # Config management (config.json)
+│       ├── config.py         # Configuration facade: cached state, env roles, setting resolvers
 │       ├── constants.py      # App constants, paths
 │       ├── database.py       # SQLAlchemy engine + session_scope()
 │       ├── models.py         # ORM models (User, Role, Ban)
@@ -246,7 +247,8 @@ call it and translate its error.
   botocore `provide-client-params` handler per client and scrubs KMS key IDs from error
   responses in an `after-call` handler; `verify=None` when checks are on, so `AWS_CA_BUNDLE`
   is honoured. Web routes and MCP tools carry no SSE code.
-  `config` → `storage` is an allowed import (ignored edge in `access-no-adapters`). Limit values are resolved only by
+  `config` → `storage` and `configuration.document` → `storage` / `accounts` are allowed imports
+  (ignored edges in `access-no-adapters`). Limit values are resolved only by
   `config.py` (`resolve_max_file_size`, `resolve_presigned_ttls`,
   `resolve_max_client_load`, `resolve_global_read_cap`, `resolve_move_max_objects`).
   The MCP read cap is `access.effective_read_cap`; `read_file` checks it on the HEAD size and
@@ -272,6 +274,19 @@ call it and translate its error.
   raw body of whatever the role's `endpoint_url` returned; KMS key IDs are redacted. Both
   adapters therefore answer one failure alike (a missing bucket is `S3_NOT_FOUND` in MCP too).
   Moves still reach S3 through `move_jobs`.
+- `configuration/` — loading, updating and publishing the configuration. `document.py` holds the
+  pure rules over a document: what a save may omit (`merge_update`, stored secrets and role
+  security fields), what it may not change (`mcp_oauth`, `email_linking`, environment roles),
+  the overlay and strip of environment roles, and `prepare_update` against an old document.
+  `service.py` loads and caches `config.json`, saves it atomically, gives the locked
+  `security_snapshot` and publishes an update (`publish_update`: prune added names, save, prune
+  removed names, under `access.role_grants_lock`). `config.py` is the facade every other module
+  calls. It keeps the state (`CONFIG_FILE`, the cache and its lock), file defaults and
+  migration, environment roles, and the limit, TTL, encryption (including
+  `check_sse_managed_roles`), endpoint-policy and base-path resolvers. It passes itself to
+  `configuration/` as the injected dependency: a name that `ConfigurationFile` or
+  `UpdateEnvironment` lists takes effect there when replaced on `config`, other names do not; never import `config` from `configuration/`. `document.py`
+  gets the Access rules the same way, because importing Access would reach the database.
 - Boundaries are enforced by import-linter (`[tool.importlinter]` in `pyproject.toml`,
   `uv run lint-imports`, also in CI): adapters (`main`, `mcp_server`,
   `reset_admin_password`, `cli`) do not import each other, `access` imports no adapter, no
@@ -279,15 +294,18 @@ call it and translate its error.
   package root (`from another_s3_manager import access`), never `access.service` /
   `access.policies` / `access.errors`. Likewise code outside `storage` imports only its
   package root (`from another_s3_manager import storage`); Storage imports no adapter,
-  config, Access, S3 client or framework. Accounts follows the same two contracts
+  config, Access, S3 client or framework. Configuration follows the same package-root rule. Accounts follows the same two contracts
   (`accounts-package-pure`, `accounts-api-only`); Access never imports it directly (only
   through config's overlay). Only `cli` imports `database_copy` (`database-copy-cli-only`).
   Other contracts include `adapters-independent`, `access-no-adapters`,
   `access-api-only`, `storage-no-adapters`, `adapters-use-storage-service`, `storage-package-pure`,
-  `storage-api-only`, `accounts-package-pure`, `accounts-api-only`.
+  `storage-api-only`, `accounts-package-pure`, `accounts-api-only`, `configuration-api-only`,
+  `configuration-no-adapters`, `configuration-no-s3-client` (client-cache clearing is injected)
+  and `configuration-document-pure` (no ORM, file access, Access or framework, directly or
+  through another module).
 - Config update has one entry point, `config.prepare_config_update(new, old)`: it validates a
   POST against one snapshot and raises `ConfigUpdateError(status, message)`; `apply_config_update`
-  runs it under `access.role_grants_lock` with grant pruning, save and client-cache clearing.
+  (`configuration.publish_update`) runs it under `access.role_grants_lock` with grant pruning, save and client-cache clearing.
   The web route only maps the error. Role-name rules, `validate_role_definition` and
   `validate_allowed_buckets` live in `accounts/roles.py`. A role's `allowed_buckets` must be a
   list of bucket names or `null` (names trimmed and lowercased; duplicates and invalid names
@@ -307,6 +325,9 @@ call it and translate its error.
   stay in env and memory: not in config.json, export, `GET /api/config` or logs), and
   `GET /api/config` marks them `managed_by_env`. In compat mode startup also refuses the
   built-in default admin password (`access.admin_password_is_default`).
+- Role-grant pruning has one home, `access.prune_role_grants_in_transaction(session, names)`: it
+  removes the grants and clears explicit defaults in the caller's write transaction, and the
+  caller commits. `access.prune_role_grants` opens its own transaction, calls it and logs.
 - Access also owns current-account validation, account lifecycle and atomic password/session-epoch
   mutations. `principal_for` is the shared status entry point; its private snapshot seam accepts only
   trusted transaction or freshly loaded per-attempt state. `account_identity` is the single
@@ -318,7 +339,8 @@ call it and translate its error.
   thin adapter test (`tests/test_web_storage_adapters.py`, `tests/test_mcp_storage_adapters.py`).
   s3manager env rules once in `tests/accounts/test_accounts_s3manager_env_*`, publication in
   `tests/test_config_env_roles.py`, adapters in `tests/test_web_env_roles_adapters.py` and
-  `tests/test_mcp_env_roles.py`; `tests/conftest.py` clears every s3manager variable.
+  `tests/test_mcp_env_roles.py`; Configuration boundaries in `tests/configuration/`;
+  `tests/conftest.py` clears every s3manager variable.
 
 ## Database
 
