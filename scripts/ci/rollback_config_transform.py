@@ -1,4 +1,4 @@
-"""Make a 1.7 config.json acceptable to ASM 1.6: python3 this.py path/to/config.json"""
+"""Make the prepared config.json acceptable to ASM 1.6: python3 this.py path/to/config.json"""
 
 import json
 import os
