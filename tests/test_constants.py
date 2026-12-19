@@ -296,3 +296,29 @@ def test_read_only_config_dir_falls_back_to_image_data_dir(monkeypatch, tmp_path
         monkeypatch.setattr(constants, check, lambda p, real=real: p != ro_dir and real(p))
     monkeypatch.setattr("another_s3_manager.config.load_config", lambda force_reload=False: {})
     assert constants.get_data_dir() == image_dir
+
+
+@pytest.mark.parametrize("found", ["another_s3_manager.db", "jwt_secret", "config.key"])
+@pytest.mark.parametrize("place", ["config", "image"])
+def test_a_directory_with_an_installation_is_never_passed_over(monkeypatch, tmp_path, found, place):
+    """The next directory would be an empty ASM beside the real one."""
+    monkeypatch.delenv("DATA_DIR", raising=False)
+    directories = {"config": tmp_path / "etc", "image": tmp_path / "image-data"}
+    monkeypatch.setenv("S3_FILE_MANAGER_CONFIG", str(directories["config"] / "config.json"))
+    constants = reload_constants()
+    monkeypatch.setattr(constants, "IMAGE_DATA_DIR", directories["image"])
+    monkeypatch.setattr(constants, "_can_use_dir", lambda path: path not in directories.values())
+    directories[place].mkdir()
+    (directories[place] / found).touch()
+    with pytest.raises(constants.LocationError) as error:
+        constants.resolve_data_dir()
+    assert str(directories[place]) in str(error.value) and "DATA_DIR" in str(error.value)
+    monkeypatch.setenv("DATA_DIR", str(tmp_path / "chosen"))
+    assert constants.resolve_data_dir() == tmp_path / "chosen"
+
+
+def test_the_key_file_has_one_name():
+    from another_s3_manager import constants
+    from another_s3_manager.configuration import protection
+
+    assert constants.CONFIG_KEY_FILE_NAME == protection.DEFAULT_KEY_FILE_NAME
