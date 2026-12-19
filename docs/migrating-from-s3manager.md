@@ -57,7 +57,7 @@ Ignored variables log a warning unless noted.
 | `S3_<n>_ENDPOINT` | `host[:port]`; unset or `s3.amazonaws.com` means AWS. A scheme is kept. A path, query or user info stops startup. | Works |
 | `S3_<n>_REGION` | Role region. | Works |
 | `S3_<n>_ACCESS_KEY_ID` | Required unless `USE_IAM` is true. | Works |
-| `S3_<n>_SECRET_ACCESS_KEY` | Required unless `USE_IAM` is true. Kept in memory only: never in `config.json`, the export, the API or logs. | Works |
+| `S3_<n>_SECRET_ACCESS_KEY` | Required unless `USE_IAM` is true. Kept in memory only: never in the database, the export, the API or logs. | Works |
 | `S3_<n>_USE_IAM` | AWS SDK default credential chain. It also reads `AWS_ACCESS_KEY_ID` and profile files first. Keys given alongside are ignored. | Works differently |
 | `S3_<n>_IAM_ENDPOINT` | Set `AWS_EC2_METADATA_SERVICE_ENDPOINT` instead. | Ignored |
 | `S3_<n>_USE_SSL` | `https` or `http`. Must agree with a scheme in `ENDPOINT`. | Works |
@@ -98,8 +98,8 @@ Ignored variables log a warning unless noted.
 - s3manager's `/<NAME>/buckets` bookmarks don't exist in ASM.
 - Roles from the environment are read-only in **Admin Console → Roles**. Change
   the variables and restart, or remove them and create the role in the UI.
-- They are never written to `config.json` or the export. A `config.json` role
-  with the same name stops the config from applying until one is renamed.
+- They are never stored or exported. While the ASM [settings](configuration.md) hold
+  a role with the same name, they can't be used until one of the two is renamed.
 - Grants bind by role name: keep `S3_<n>_NAME` stable.
 
 ## 4. Verify before switching traffic

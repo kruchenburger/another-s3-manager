@@ -5,7 +5,8 @@ description: "Review unreleased changes and earlier releases before upgrading yo
 
 # Changelog
 
-Check the [deployment FAQ](faq.md#how-do-i-back-up-asm) before upgrading.
+Before upgrading from 1.x, read [Upgrade from 1.x](configuration.md#upgrade-from-1x)
+and [back up ASM](database.md#backups).
 Find published versions on [GitHub Releases](https://github.com/kruchenburger/another-s3-manager/releases).
 
 ## [Unreleased]

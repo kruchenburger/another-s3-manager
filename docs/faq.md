@@ -17,7 +17,12 @@ See [provider setup](providers.md).
 
 The [storage endpoint policy](endpoint-policy.md) blocked the destination.
 Check the role's endpoint and any proxy. In strict mode the operator must
-explicitly allow private and proxied origins.
+explicitly allow private and proxied origins. New installations are strict.
+
+## Why does editing config.json change nothing?
+
+Since 2.0 the settings are in the database, unless the file was mounted read-only. See
+[Configuration](configuration.md).
 
 ## Why does login fail on local HTTP?
 
@@ -42,17 +47,14 @@ Yes, through signed links. See the [MCP threat model](mcp.md#threat-model).
 
 No. ASM keeps [move jobs](folders-and-move.md) in memory even with
 [PostgreSQL or MySQL](database.md). Run one instance and keep `DATA_DIR`
-on a volume. No Helm chart is published.
+on a volume. No Helm chart is published. Settings can stay in a ConfigMap:
+[Configuration on Kubernetes](configuration.md#kubernetes).
 
 ## How do I back up ASM?
 
-- Wait for moves to finish, stop ASM, and copy `DATA_DIR` and any separate
-  `S3_FILE_MANAGER_CONFIG` file.
-- For a [server database](database.md#backups), also take a dump with
-  `pg_dump` or `mysqldump`.
-- For live SQLite, use `sqlite3 .backup`. Copying the running database file can miss
-  changes in the WAL.
-- Backups contain credentials. Objects are backed up through your provider.
+Save the data directory with its configuration key and, with PostgreSQL or MySQL, a
+dump of that database: [Backups](database.md#backups). Objects are backed up through
+your provider.
 
 ## Where can I check service health?
 

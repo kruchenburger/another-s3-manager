@@ -19,7 +19,12 @@ plus the buckets it exposes.
 | Other S3-compatible service | `s3_compatible` | Both keys and a required `endpoint_url`                            |
 
 Only **Other S3-compatible service** shows the endpoint, SSL and addressing
-fields. The other types accept `endpoint_url` in `config.json` only.
+fields. The other types accept `endpoint_url` only in a file that you
+[apply or manage](configuration.md).
+
+On a new installation the operator must first
+[allow endpoints on private addresses](endpoint-policy.md#choose-a-mode), such as
+`http://minio:9000`.
 
 ## Connect MinIO
 
@@ -27,7 +32,7 @@ Use the S3 API port, not the console port. Recipients of temporary links must
 reach the same host: a container-only hostname works for browsing but breaks
 shared links.
 
-A role in the `roles` array of `config.json`:
+The same role in the `roles` array of a [settings file](configuration.md):
 
 ```json
 {
@@ -45,15 +50,16 @@ A role in the `roles` array of `config.json`:
 
 - `addressing_style`: `path` (`host/bucket`), `virtual` (`bucket.host`) or
   `auto`. `path_style: true` means `path` when `addressing_style` is unset.
-- An empty or omitted `allowed_buckets` allows every bucket the credentials
-  can access.
+- `allowed_buckets`: omitted means every bucket the credentials can access.
+  [All choices](users-roles-permissions.md#give-someone-one-bucket).
 - Keep `use_ssl` and `verify_ssl` on for an HTTPS endpoint.
 - `endpoint_url` may carry a path when the provider needs one (Supabase Storage
   serves S3 at `https://<project>.supabase.co/storage/v1/s3`). ASM never shows
   what the endpoint returned when it isn't an S3 answer: such a failure reads
   "The storage endpoint returned a response ASM could not read" and the details
   stay in the server log.
-- The config file holds secrets. Protect it and its backups.
+- Protect a file with credentials. A managed file can name
+  [environment variables](configuration.md#managed-file) instead.
 
 ## AWS IAM policy for browsing and downloading
 

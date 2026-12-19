@@ -17,8 +17,8 @@ docker run -d --name asm -p 127.0.0.1:8080:8080 \
 unset ADMIN_PASSWORD
 ```
 
-The volume holds the default SQLite database, the configuration and the generated signing
-key. Keep it when you replace the container.
+The volume holds the default SQLite database with your settings, and the generated
+signing and configuration keys. Keep it when you replace the container.
 
 ## Docker Compose
 
@@ -43,8 +43,13 @@ step 4. If you already have SQLite users, follow the
 4. In **Admin Console → Users**, grant the role to a non-admin user. Sign in
    as that user and check the bucket list. Admins see every role.
 
-If you use a custom endpoint, review the [storage endpoint policy](endpoint-policy.md)
-before giving other admins access.
+**Storage on a private address**, such as MinIO in the same Compose project, is refused
+until you allow it: set `ASM_ALLOWED_STORAGE_ORIGINS` to its origin, for example
+`http://minio:9000`, and recreate the container. See the
+[storage endpoint policy](endpoint-policy.md).
+
+To change settings from the command line or keep them in a file, see
+[Configuration](configuration.md).
 
 ## The admin password
 
