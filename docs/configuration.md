@@ -70,8 +70,8 @@ Check these cases before you upgrade:
 
 - **`config.json` is missing at `S3_FILE_MANAGER_CONFIG`, but one is inside the
   application package.** The first start uses that one and logs a warning. Later ASM
-  reads only the configured path. A read-only file in the package is followed until you
-  put one at the configured path.
+  reads only the configured path. A read-only file in the package is followed until
+  ASM starts with a usable one at the configured path.
 
 If the file can't be imported, or the configuration key can't be read or created, ASM stops,
 names the reason and leaves the file and the database as they are, so 1.8 still starts:
@@ -512,8 +512,9 @@ Start with `asm config status` and the log. Each refusal to start is one
 | `The configuration key could not be created in the data directory (…)` …                | Make `DATA_DIR` writable for user ID 1001, or set `ASM_CONFIG_KEY_FILE` to a key you created.                                                                                                                                                            |
 
 Most of these refusals come before ASM changes the database, so 1.8 still starts. If the
-message ends with `The database schema is already upgraded, so ASM 1.8 does not start on it.`
-and you want to go back, see
+first start stopped later, the message adds
+`The database schema is already upgraded, so the previous version does not start on it.`
+and the commands that go back. See
 [After a failed first start](database.md#after-a-failed-first-start).
 
 ### ASM runs, but something doesn't work

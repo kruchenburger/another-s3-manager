@@ -411,10 +411,12 @@ delete the file. Upgrading again imports it like the first time.
 
 ASM checks the file, the key and the data directory before it changes the database, so
 after most failures 1.8 still starts. A later failure may have upgraded the schema, and
-even have stored the settings. Its message ends with
-`To go back instead, stop ASM and run: asm db downgrade --to c180a001 --yes`. That command
-is enough only while no settings are stored. Ask the database, with the 2.0 image and
-ASM stopped:
+even have recorded the settings. Then the message ends with the commands that go back:
+only the downgrade while no settings are recorded, otherwise `prepare-rollback` and the
+downgrade with `--config-file`. Run them with the 2.0 image and ASM stopped.
+
+Once the first start is complete, a refusal names only its reason. If you no longer have
+the message, ask the database:
 
 ```bash
 docker compose stop app
