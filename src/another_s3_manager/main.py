@@ -327,14 +327,20 @@ def run_startup_tasks() -> None:
         from another_s3_manager.migration import migrate_json_if_needed
 
         migrate_json_if_needed()
-    except json.JSONDecodeError:
+    except ValueError as error:
         logger.critical(
-            "Legacy users.json or bans.json is corrupt. Fix or delete the file manually, then restart.",
-            exc_info=True,
+            "Legacy users.json or bans.json cannot be imported: %s. Fix or delete the file manually, then restart.",
+            error,
         )
         sys.exit(1)
-    except Exception:
-        logger.warning("JSON migration failed; DB is still usable", exc_info=True)
+    except Exception as error:
+        # Serving now would offer a seeded default admin instead of the accounts still in the files.
+        # The type alone: a database error's text can quote password hashes.
+        logger.critical(
+            "Importing users.json and bans.json failed (%s). Nothing was imported; fix the cause, then restart.",
+            type(error).__name__,
+        )
+        sys.exit(1)
 
     _report_dangling_role_grants()
     _warn_default_placeholder_yielded()

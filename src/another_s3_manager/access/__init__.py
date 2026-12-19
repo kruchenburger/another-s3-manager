@@ -116,6 +116,7 @@ from another_s3_manager.access.tokens import count_active_tokens
 from another_s3_manager.access.users import (
     admin_password_is_default,
     admin_password_set_via,
+    adopt_legacy_accounts,
     ban_user,
     prune_role_grants,
     reset_admin_password,
@@ -133,6 +134,7 @@ def require_delete(role_name: str | None, config: dict) -> None:
 
 
 __all__ = [
+    "adopt_legacy_accounts",
     "InvalidUsername",
     "stored_name_problem",
     "validate_new_username",

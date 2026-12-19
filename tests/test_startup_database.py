@@ -135,3 +135,31 @@ def test_stored_name_limits(startup, monkeypatch, kind, caplog):
     assert [r.message for r in caplog.records if r.levelno == logging.CRITICAL] == [
         f"{what} '{name[:40]}…' is {len(name)} characters; on PostgreSQL and MySQL the limit is 255."
     ]
+
+
+@pytest.mark.sqlite_only
+@pytest.mark.parametrize("cause", ["content", "database"])
+def test_failed_legacy_import_stops_startup(startup, caplog, monkeypatch, cause):
+    """Serving would offer a seeded default admin instead of the accounts still in users.json."""
+    from another_s3_manager import migration
+
+    content = '{"users": [{"username": "old", "password_hash": 5}]}'
+    if cause == "database":
+
+        def fail(*args):
+            raise RuntimeError("INSERT ... MARK_HASH")
+
+        monkeypatch.setattr(migration, "adopt_legacy_accounts", fail)
+        content = '{"users": [{"username": "old", "password_hash": "MARK_HASH"}]}'
+    # Past the schema step, which refuses unreadable files on its own.
+    monkeypatch.setattr(startup, "_run_alembic_upgrade", lambda: None)
+    constants.get_users_file().write_text(content)
+    monkeypatch.setattr(startup.logger, "handlers", [caplog.handler])
+    monkeypatch.setattr(startup.logger, "propagate", False)
+    monkeypatch.setattr(startup.logger, "disabled", False)
+    with pytest.raises(SystemExit) as error:
+        startup.run_startup_tasks()
+    assert error.value.code == 1
+    (critical,) = [r.getMessage() for r in caplog.records if r.levelno == logging.CRITICAL]
+    assert "users.json" in critical and "MARK_HASH" not in caplog.text
+    assert users.count_users() == 0
