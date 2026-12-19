@@ -288,6 +288,8 @@ def _transfer(
     counts = {table.name: session.scalar(select(func.count()).select_from(table)) for table in _TABLES}
     _check_counts(counts, replace, confirmed)
     _check_target_config(session, replace, confirmed_config)
+    # The snapshot can't have changed, but the key that must open the copy can.
+    _check_source_config(cursor, None)
     if replace:
         for table in (*_NOT_COPIED, *reversed(_TABLES)):
             with _writing(table, *_bounds(session, table)):

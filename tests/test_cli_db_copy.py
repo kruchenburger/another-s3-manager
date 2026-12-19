@@ -881,6 +881,23 @@ def test_a_role_nobody_can_use_is_copied_with_a_warning(disposable_database, sou
     assert capsys.readouterr().err == warning
 
 
+def test_a_key_changed_during_the_confirmation_stops_the_copy(disposable_database, source, capsys, monkeypatch):
+    schema.ensure_schema(explicit=True)
+    configure_target(disposable_database)
+    configure_source(source, monkeypatch)
+
+    def confirm(_question):
+        monkeypatch.setenv("ASM_CONFIG_KEY", KEY_2)
+        return "yes"
+
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", confirm)
+    assert cli.main(["db", "copy", "--from", str(source), "--replace"]) == 1
+    assert "The configuration key is missing or does not match the source database" in capsys.readouterr().err
+    with disposable_database.connect() as conn:
+        assert conn.execute(select(AppConfig.generation).order_by(AppConfig.id)).scalars().all() == [7, 7]
+
+
 @pytest.mark.parametrize("changed", [False, True], ids=["same", "changed"])
 def test_replacing_names_the_configuration_it_deletes(disposable_database, source, capsys, monkeypatch, changed):
     schema.ensure_schema(explicit=True)
