@@ -380,6 +380,26 @@ def test_an_installation_managed_by_the_package_file_keeps_it(monkeypatch, tmp_p
         config.load_config()
 
 
+@pytest.mark.parametrize("configured", [None, "{broken"], ids=["absent", "broken"])
+def test_the_package_file_may_be_away_for_a_start(monkeypatch, tmp_path, configured):
+    """Only a usable file at the configured path proves that the operator moved it."""
+    mounted, package = packaged(monkeypatch, tmp_path, TEAM)
+    restart(monkeypatch, "managed")
+    remembered = control()
+    content = package.read_bytes()
+    package.unlink()
+    if configured is not None:
+        mounted.write_text(configured, encoding="utf-8")
+    restart(monkeypatch)
+    with pytest.raises(configuration.ConfigInvalid):
+        config.load_config()
+    assert control() == remembered
+    mounted.unlink(missing_ok=True)
+    package.write_bytes(content)
+    restart(monkeypatch)
+    assert config.CONFIG_FILE == package and role("Team") and control() == remembered
+
+
 def test_a_lost_managed_file_is_never_replaced_by_the_package_file(monkeypatch, tmp_path):
     mounted, package = packaged(monkeypatch, tmp_path, KEYED)
     put(mounted, TEAM)

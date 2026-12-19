@@ -20,6 +20,7 @@ from another_s3_manager.configuration.service import (
     DatabaseConfiguration,
     check_managed_roles,
     imported_file,
+    managed_file_usable,
     refuse_redacted,
     validate_file_settings,
 )
@@ -119,7 +120,8 @@ def activate(
         mode = choose_mode(requested, control.mode, file)
         if control.mode == "database":
             _read_key_ring(key_source)
-        if control.mode == "managed" and control.from_package and not package:
+        # An absent or broken file proves no move: the package file may only be away for a moment.
+        if control.mode == "managed" and control.from_package and not package and managed_file_usable(source):
             _forget_package_file(stored, control)
         if control.mode != "uninitialized":
             return control

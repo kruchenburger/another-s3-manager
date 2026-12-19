@@ -111,7 +111,7 @@ def follow_source(control: control_record.ControlRecord) -> None:
 
     Afterwards the configured path is the only one, missing or not. An installation that was
     adopted in managed mode from the package file has no other source, so it keeps that one until
-    there is a file at the configured path.
+    there is a usable file at the configured path (`bootstrap.activate` then forgets the package).
     """
     global CONFIG_FILE
     keeps_package_file = control.mode == "managed" and control.from_package
