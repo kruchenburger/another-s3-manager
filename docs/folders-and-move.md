@@ -45,5 +45,5 @@ Keep other writers away from both locations during a move.
 | Running jobs                           | 2 per user and 4 overall        |
 | Finished jobs                          | Up to 200 for at most one hour  |
 
-`move_max_objects` in the config overrides `MOVE_MAX_OBJECTS`. For a larger
+The `move_max_objects` setting overrides `MOVE_MAX_OBJECTS`. For a larger
 folder, split the move or use a [CLI](comparisons/cli.md).

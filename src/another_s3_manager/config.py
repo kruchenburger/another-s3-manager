@@ -1,12 +1,11 @@
 """
-Configuration facade: the cached `config.json`, and every setting resolver.
+Configuration facade: which configuration is the authority, and every setting resolver.
 
-Loading, saving, publication and the update rules live in `configuration/`. This module
-owns the file path, the published cache and its lock, the resolvers of limits, TTLs,
-encryption and the base path, and keeps the names its callers use.
+Loading, publication, startup and the update rules live in `configuration/`. This module
+owns the authority (the database or the managed file), the loaded file and its lock, the
+resolvers of limits, TTLs, encryption and the base path, and keeps the names its callers use.
 """
 
-import json
 import logging
 import os
 import sys
@@ -18,15 +17,18 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib.parse import urlparse
 
-from another_s3_manager import access, accounts, configuration, storage
+from another_s3_manager import access, accounts, configuration, control_record, storage
 from another_s3_manager.constants import (
     CONFIG_FILE,
     DEFAULT_MAX_CLIENT_LOAD,
     DEFAULT_MAX_FILE_SIZE,
     DEFAULT_PRESIGNED_URL_DEFAULT_TTL,
     DEFAULT_PRESIGNED_URL_MAX_TTL,
+    LEGACY_CONFIG_FILE,  # noqa: F401 -- part of configuration.ConfigurationFile
     PRESIGNED_URL_HARD_CEILING,
-    peek_db_path,
+    configured_config_file,
+    legacy_config_in_use,
+    resolve_data_dir,
 )
 from another_s3_manager.utils import normalize_base_path
 
@@ -38,7 +40,6 @@ StoredNameInvalid = configuration.StoredNameInvalid
 ConfigUpdateError = configuration.ConfigUpdateError
 ConfigConflict = configuration.ConfigConflict
 DocumentError = configuration.DocumentError
-GrantPruningError = configuration.GrantPruningError
 ROLE_SECRET_FIELDS = configuration.ROLE_SECRET_FIELDS
 sse_key_env_for = storage.sse_key_env_for
 _DEFAULT_ROLE_PLACEHOLDER = configuration.DEFAULT_ROLE_PLACEHOLDER
@@ -52,33 +53,30 @@ def reraise_config_invalid(error: BaseException) -> None:
         raise error
 
 
-# Global cache for configuration
-_config_cache: Dict[str, Any] = {}
-_config_mtime: int = 0
-_config_size: int = -1
-_config_parsed: tuple[Dict[str, Any], bytes] | None = None
-# Process-local: advances when changed file content is published (`Snapshot.authority`).
+# The managed file as it was loaded last.
+_managed: configuration.ManagedFile | None = None
+# Process-local: advances when changed file content is loaded (`Snapshot.authority`).
 _config_revision: int = 0
-# The database authority. Nothing sets it at runtime yet: config.json is the only authority.
+# The database authority, set by `activate`. None means that the managed file is the authority.
 _database_configuration: configuration.DatabaseConfiguration | None = None
+# Managed mode of an installation that is older than 2.0: private storage endpoints need no explicit list.
+_managed_compatibility = False
+# Files beside a stored configuration that held a plaintext credential when ASM started.
+_plaintext_leftovers: tuple[Path, ...] = ()
 
-# Serializes save and reload (file I/O + cache/mtime publication) across threads.
-# R001 moved every request onto a worker-thread pool, so concurrent reloads
-# are now real: without this, two threads could both read the file, both
-# migrate their own copy, and both write config.json back-to-back. The lock
-# does not protect plain reads of `_config_cache` below (those stay lock-free
-# and rely on the atomic-rebind argument documented in configuration/service.py).
+# Serializes reloads of the file and publications across threads. Plain reads of the loaded
+# file take no lock (see configuration/service.py).
 _config_lock = threading.RLock()
 
 # What configuration/ reads from this module. It is the module itself, so each name is looked
-# up when it is used: rebinding the cache or replacing a function here reaches that code too.
+# up when it is used: replacing a function here reaches that code too.
 _source = sys.modules[__name__]
 
 
 def load_config(force_reload: bool = False) -> Dict[str, Any]:
-    """The effective configuration (file plus environment roles): a private copy of the cache.
+    """The effective configuration (the authority plus environment roles): a private copy of the cache.
 
-    The file is read again when it changed, or when `force_reload` is set. The returned
+    It is read again when it changed, or when `force_reload` is set. The returned
     dictionary knows its authority (`configuration.Snapshot`): hand it on as it is to an Access
     write that depends on it, a rebuilt plain dictionary can't be rechecked.
     """
@@ -108,6 +106,79 @@ operation = configuration.operation
 _ENV_SSE_VARIABLES = {"sse_type": "SSE_TYPE", "sse_kms_key_id": "SSE_KEY", "sse_customer_key_env": "SSE_KEY"}
 
 
+def follow_source(control: control_record.ControlRecord) -> None:
+    """Which file this process reads. The one inside the package is only ever the source of a first adoption.
+
+    Afterwards the configured path is the only one, missing or not. An installation that was
+    adopted in managed mode from the package file has no other source, so it keeps that one until
+    there is a usable file at the configured path (`bootstrap.activate` then forgets the package).
+    """
+    global CONFIG_FILE
+    keeps_package_file = control.mode == "managed" and control.from_package
+    if legacy_config_in_use() and control.mode != "uninitialized" and not keeps_package_file:
+        CONFIG_FILE = configured_config_file()
+
+
+def check_startup(control: control_record.ControlRecord) -> None:
+    """Refuse a source or a key that `activate` would refuse, while the schema is still unchanged.
+
+    `control`: what this database records, or will record once its schema is upgraded.
+    """
+    follow_source(control)
+    configuration.check(_source, configuration_key_source(), configuration.requested_mode(os.environ), control)
+
+
+def activate(clear_clients: Callable[[], None]) -> None:
+    """Follow the recorded authority of this database; its first start records one and imports the file."""
+    stored = configuration.DatabaseConfiguration(_source, configuration_key_source(), clear_clients)
+    mode = configuration.requested_mode(os.environ)
+    control = configuration.activate(_source, stored, configuration_key_source(), mode, package=legacy_config_in_use())
+    _follow(control, stored)
+
+
+def follow_recorded_authority() -> None:
+    """For a console command outside the server: use what a start recorded, and record nothing."""
+    stored = configuration.DatabaseConfiguration(_source, configuration_key_source(), lambda: None)
+    try:
+        control = stored.read_state().control
+    except ConfigInvalid as error:
+        logger.warning("The recorded configuration mode can't be read: %s", error)
+        return
+    _follow(control, stored)
+
+
+def _follow(control: control_record.ControlRecord, stored: configuration.DatabaseConfiguration) -> None:
+    global _database_configuration, _managed_compatibility
+    follow_source(control)
+    _managed_compatibility = control.origin != control_record.FRESH
+    _database_configuration = stored if control.mode == "database" else None
+
+
+def authority_name() -> str:
+    """What the configuration is read from, for the log. Never part of an answer: it may hold a path."""
+    return f"configuration file {CONFIG_FILE}" if _database_configuration is None else "stored configuration"
+
+
+def retire_imported_source() -> None:
+    """Rename the imported file once everything it led to is committed; then look for plaintext that stays."""
+    global _plaintext_leftovers
+    if _database_configuration is None:
+        return
+    imported = configuration.retire_source(_source, _database_configuration)
+    _plaintext_leftovers = configuration.plaintext_leftovers(imported)
+
+
+def source_warnings() -> list[str]:
+    """Stable codes for files beside a stored configuration that an administrator should know about."""
+    if _database_configuration is None:
+        return []
+    found = {
+        "SOURCE_IGNORED": CONFIG_FILE.exists(),
+        "PLAINTEXT_BACKUP": any(path.exists() for path in _plaintext_leftovers),
+    }
+    return [code for code, present in found.items() if present]
+
+
 def console() -> configuration.Console:
     """The operator's console (`asm config`), with the configuration key of this deployment."""
     return configuration.Console(_source, configuration_key_source())
@@ -115,7 +186,7 @@ def console() -> configuration.Console:
 
 def configuration_key_source():
     """Where the configuration key comes from. Creates no directory and loads no configuration."""
-    return configuration.select_key_source(os.environ, peek_db_path().parent)
+    return configuration.select_key_source(os.environ, resolve_data_dir())
 
 
 def env_bootstrap() -> accounts.EnvBootstrap:
@@ -165,8 +236,16 @@ def env_role_names() -> frozenset[str]:
     return frozenset(role["name"] for role in env_roles())
 
 
-def storage_endpoint_policy() -> accounts.EndpointPolicy:
-    return accounts.parse_endpoint_policy(os.getenv("ASM_ALLOWED_STORAGE_ORIGINS"))
+def storage_endpoint_policy(*, compatible: bool | None = None) -> accounts.EndpointPolicy:
+    """The operator's list; without one, strict unless this installation kept its private endpoints.
+
+    `compatible` is that exception; None asks the current authority. Raises ValueError for an invalid list.
+    """
+    allowed = os.getenv("ASM_ALLOWED_STORAGE_ORIGINS")
+    if compatible is None and not allowed:
+        stored = _database_configuration
+        compatible = _managed_compatibility if stored is None else stored.keeps_private_endpoints()
+    return accounts.parse_endpoint_policy(allowed, compatible=bool(compatible))
 
 
 def _file_endpoints(roles: list[dict]) -> Iterator[tuple[str, str]]:
@@ -192,17 +271,24 @@ def storage_endpoint_inventory(roles: list[dict]) -> list[str]:
     return list(dict.fromkeys(origins))
 
 
-def check_changed_endpoints(roles: list[dict], old_roles: list[dict]) -> None:
+def refused_endpoints(roles: list[dict]) -> list[str]:
+    """Why the current policy refuses an endpoint, one line per role, as far as its URL alone can tell."""
     policy = storage_endpoint_policy()
+    refused = []
+    for name, url in _file_endpoints(roles):
+        try:
+            policy.validate_endpoint(name, url)
+        except ValueError as error:
+            refused.append(str(error))
+    return refused
+
+
+def check_changed_endpoints(roles: list[dict], old_roles: list[dict], *, compatible: bool) -> None:
+    policy = storage_endpoint_policy(compatible=compatible)
     previous = dict(_file_endpoints(old_roles))
     for name, url in _file_endpoints(roles):
         if url != previous.get(name):
             policy.validate_endpoint(name, url)
-
-
-def file_config() -> Dict[str, Any]:
-    """The file-only config (no environment roles), freshly reloaded."""
-    return configuration.file_document(_source)
 
 
 def redacted_export() -> str:
@@ -216,14 +302,14 @@ def role_name_changes(payload_names, old_config: Dict[str, Any]) -> tuple[set, s
 
 
 def default_placeholder_yielded() -> bool:
-    """True when config.json's untouched first-boot `Default` placeholder yields to an environment role."""
+    """True when the untouched first-boot `Default` placeholder yields to an environment role."""
     if "Default" not in env_role_names():
         return False
-    return any(role == _DEFAULT_ROLE_PLACEHOLDER for role in file_config().get("roles", []) or [])
+    return any(role == _DEFAULT_ROLE_PLACEHOLDER for role in configuration.own_roles(_source))
 
 
 def default_lazy_loading() -> bool:
-    """`enable_lazy_loading` when config.json does not set it."""
+    """`enable_lazy_loading` when the configuration does not set it."""
     return os.getenv("ENABLE_LAZY_LOADING", "true").lower() == "true"
 
 
@@ -280,7 +366,7 @@ def resolve_role_encryption(role: Dict[str, Any], *, from_env: Optional[bool] = 
     """A role's server-side encryption, with its SSE-C key read from the variable it names.
 
     The only environment read for SSE. An environment (s3manager) role reads `SSE_KEY`; a
-    config.json role reads only `sse_key_env_for(name)`. `from_env=None` decides by the role
+    configured role reads only `sse_key_env_for(name)`. `from_env=None` decides by the role
     name (a file role can never share a name with an environment role). Raises
     storage.InvalidEncryption (a ValueError) naming the field or variable, never a value;
     an SSE-C role whose variable isn't set is refused here, per request.
@@ -291,13 +377,27 @@ def resolve_role_encryption(role: Dict[str, Any], *, from_env: Optional[bool] = 
     return storage.encryption_from_role(role, _customer_key(key_env))
 
 
+def customer_key_problem(role: Dict[str, Any]) -> str | None:
+    """Why an SSE-C role can't be used with the customer key this process received, else None."""
+    if role.get("sse_type") != "SSE-C":
+        return None
+    key_env = sse_key_env_for(role.get("name"))
+    customer_key = _customer_key(key_env)
+    if customer_key is None:
+        return f"{key_env} is not set. Set it (exactly 32 bytes) and restart ASM"
+    try:
+        storage.check_customer_key(key_env, customer_key)
+    except storage.InvalidEncryption as error:
+        return str(error)
+    return None
+
+
 def check_roles_encryption(roles: list) -> None:
-    """Refuse the first config.json role whose encryption settings are invalid (ValueError naming the role).
+    """Refuse the first stored or file role whose encryption settings are invalid (ValueError naming the role).
 
     Callers pass file roles only, so `SSE_KEY` is refused here. Two SSE-C roles may not map to
-    one key variable. A key variable that isn't set is accepted everywhere (save, reload,
-    startup): that role alone refuses its requests until the key exists. A set key must be
-    exactly 32 bytes.
+    one key variable. A key variable that isn't set is accepted everywhere: that role alone
+    refuses its requests until the key exists. A set key must be exactly 32 bytes.
     """
     variables: Dict[str, Any] = {}
     for role in roles or []:
@@ -322,26 +422,6 @@ def check_roles_encryption(roles: list) -> None:
             variables[key_env] = name
 
 
-def check_file_roles_encryption_at_startup() -> None:
-    """Startup refusal for unsafe or malformed config.json encryption (ValueError naming the role).
-
-    HTTP endpoints, certificate checks off, a wrong key length, variable collisions and invalid
-    values stop startup; a missing key does not (see `missing_sse_keys`). Reads the file
-    directly so only encryption problems stop startup; any other invalid content keeps
-    answering with ConfigInvalid until it is fixed, as before.
-    """
-    if not CONFIG_FILE.exists():
-        return
-    try:
-        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-            raw = json.load(f)
-    except (OSError, ValueError):
-        return
-    roles = raw.get("roles") if isinstance(raw, dict) else None
-    if isinstance(roles, list):
-        check_roles_encryption(roles)
-
-
 def missing_sse_keys(roles: list) -> list[tuple[str, str]]:
     """(role name, variable) for every SSE-C role whose key variable isn't set (startup warnings)."""
     missing = []
@@ -363,64 +443,6 @@ def require_role_presign_allowed(role_name: str, config: Optional[Dict[str, Any]
     role = next((r for r in roles if isinstance(r, dict) and r.get("name") == role_name), None)
     if role is not None:
         storage.require_role_presign_allowed(role)
-
-
-def sse_key_from_env(role: Dict[str, Any]) -> bool:
-    """A config.json SSE-C role whose key variable is set: operator-managed, like environment roles."""
-    if role.get("sse_type") != "SSE-C":
-        return False
-    return bool(os.environ.get(sse_key_env_for(role.get("name")), ""))
-
-
-# Flags compared as the S3 client reads them (storage.parse_client_bool), with its defaults:
-# `verify_ssl: ""` is false to the client, so it differs from a missing (true) flag.
-_CONNECTION_FLAG_DEFAULTS = {"use_ssl": True, "verify_ssl": True, "path_style": False, "use_path_style": False}
-
-
-def _connection_fields(role: Dict[str, Any]) -> Dict[str, Any]:
-    fields: Dict[str, Any] = {}
-    for key, value in role.items():
-        if key in configuration.SSE_ROLE_EDITABLE_FIELDS:
-            continue
-        if key in _CONNECTION_FLAG_DEFAULTS:
-            fields[key] = storage.parse_client_bool(value, _CONNECTION_FLAG_DEFAULTS[key])
-        elif value not in (None, "", []) and not (key == "addressing_style" and value == "auto"):
-            fields[key] = value
-    for key, default in _CONNECTION_FLAG_DEFAULTS.items():
-        fields.setdefault(key, default)
-    return fields
-
-
-def check_sse_managed_roles(new_roles: list[dict], old_roles: list[dict]) -> None:
-    """Web saves can't redirect an environment-held SSE-C key (ValueError; the route answers 422).
-
-    A config.json role whose `ASM_SSE_KEY_<ROLE>` is set gets that key on every request, so
-    whoever controls its endpoint receives the key. Through the web API such a role can't be
-    created (or renamed into) and none of its connection, identity or encryption fields can
-    change; deleting it and editing description, buckets and delete permission stay allowed.
-    The operator edits config.json and restarts. Runs after preserve_role_secrets, so a kept
-    secret compares equal.
-    """
-    existing = {role.get("name"): role for role in old_roles if isinstance(role, dict)}
-    for role in new_roles:
-        if not isinstance(role, dict):
-            continue
-        name = role.get("name")
-        old = existing.get(name)
-        old_managed = old is not None and sse_key_from_env(old)
-        if not (old_managed or sse_key_from_env(role)):
-            continue
-        variable = sse_key_env_for(name)
-        if not old_managed:
-            raise ValueError(
-                f"role '{name}': {variable} is set in the environment, so an SSE-C role that reads it "
-                "can only be added in config.json; edit config.json and restart"
-            )
-        if _connection_fields(role) != _connection_fields(old):
-            raise ValueError(
-                f"role '{name}': its SSE-C key comes from {variable} in the environment, so only its "
-                "description, buckets and delete permission can change here; edit config.json and restart"
-            )
 
 
 def role_encryption_summary(role: Dict[str, Any]) -> Optional[str]:
@@ -474,30 +496,17 @@ def resolve_move_max_objects(config: Optional[Dict[str, Any]] = None) -> int:
         raise ValueError(str(error)) from None
 
 
-def _migrate_config(config: Dict[str, Any]) -> bool:
-    """Migrate `config` in place by adding missing fields with default values.
-
-    Takes the dict to migrate as an explicit argument (rather than reaching
-    for the module-level `_config_cache`) so callers can migrate a LOCAL,
-    not-yet-published dict to completion before ever exposing it as
-    `_config_cache` — see load_config's atomic-rebind comment for why that
-    matters under concurrent readers.
-    """
-    config_modified = False
-
+def _migrate_config(config: Dict[str, Any]) -> None:
+    """Give every omitted setting its default, in place. Only for a private copy, never for shared settings."""
     if "move_max_objects" not in config:
         config["move_max_objects"] = resolve_move_max_objects({})
-        config_modified = True
 
     if "enable_lazy_loading" not in config:
         config["enable_lazy_loading"] = default_lazy_loading()
-        config_modified = True
     if "max_file_size" not in config:
         config["max_file_size"] = resolve_max_file_size({})
-        config_modified = True
     if "max_client_load" not in config:
         config["max_client_load"] = resolve_max_client_load({})
-        config_modified = True
     # Split the legacy `auto_inline_extensions` key (which conflated two unrelated
     # features) into two:
     #   - preview_text_extensions: which TEXT files preview inline in the web UI
@@ -530,68 +539,50 @@ def _migrate_config(config: Dict[str, Any]) -> bool:
                 ]
             else:
                 config["upload_inline_extensions"] = list(DEFAULT_UPLOAD_INLINE_EXTENSIONS)
-        # Drop the obsolete legacy keys so config.json stops carrying them.
+        # Drop the obsolete legacy keys so nothing carries them on.
         config.pop("auto_inline_extensions", None)
         config.pop("_auto_inline_seeded", None)
-        config_modified = True
     # Password policy defaults — added Phase 4d. Conservative baseline:
     # require length+uppercase+lowercase+digit, leave special opt-in.
     if "password_min_length" not in config:
         config["password_min_length"] = 8
-        config_modified = True
     if "password_min_uppercase" not in config:
         config["password_min_uppercase"] = 1
-        config_modified = True
     if "password_min_lowercase" not in config:
         config["password_min_lowercase"] = 1
-        config_modified = True
     if "password_min_digits" not in config:
         config["password_min_digits"] = 1
-        config_modified = True
     if "password_min_special" not in config:
         config["password_min_special"] = 0
-        config_modified = True
     # MCP server defaults — added Phase 5
     if "mcp_enabled" not in config:
         config["mcp_enabled"] = True
-        config_modified = True
     if "mcp_disable_writes" not in config:
         config["mcp_disable_writes"] = False
-        config_modified = True
     if "mcp_text_extensions" not in config:
         config["mcp_text_extensions"] = []
-        config_modified = True
     if "mcp_global_max_read_bytes" not in config:
         config["mcp_global_max_read_bytes"] = access.MAX_READ_BYTES_CEILING
-        config_modified = True
     # MCP big-bucket ergonomics — added 2026-07-12.
     if "mcp_summary_max_keys" not in config:
         config["mcp_summary_max_keys"] = 50_000
-        config_modified = True
     if "mcp_summary_prefix_scan_pages" not in config:
         config["mcp_summary_prefix_scan_pages"] = 20
-        config_modified = True
     if "mcp_list_page_size" not in config:
         config["mcp_list_page_size"] = 1000
-        config_modified = True
     if "mcp_list_max_page_size" not in config:
         config["mcp_list_max_page_size"] = 10_000
-        config_modified = True
     if "presigned_url_default_ttl" not in config or "presigned_url_max_ttl" not in config:
         if "presigned_url_default_ttl" not in config:
             config["presigned_url_default_ttl"] = int(
                 os.getenv("PRESIGNED_URL_DEFAULT_TTL", str(DEFAULT_PRESIGNED_URL_DEFAULT_TTL))
             )
-            config_modified = True
         if "presigned_url_max_ttl" not in config:
             config["presigned_url_max_ttl"] = int(
                 os.getenv("PRESIGNED_URL_MAX_TTL", str(DEFAULT_PRESIGNED_URL_MAX_TTL))
             )
-            config_modified = True
     # Note: data_dir is not migrated automatically - it should be set explicitly if needed
     # Note: default_role is optional and not migrated automatically - it should be set explicitly if needed
-
-    return config_modified
 
 
 def _get_default_config() -> Dict[str, Any]:
@@ -680,51 +671,6 @@ def resolve_presigned_ttls(config: Dict[str, Any]) -> tuple[int, int]:
     return default_ttl, max_ttl
 
 
-def is_config_writable() -> bool:
-    """
-    Check if config file is writable (not read-only).
-
-    Returns:
-        True if config file can be written, False otherwise
-    """
-    if not CONFIG_FILE.exists():
-        # If file doesn't exist, check if parent directory is writable
-        try:
-            CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
-            test_file = CONFIG_FILE.parent / ".write_test"
-            return _can_write_test_file(test_file)
-        except (OSError, PermissionError):
-            return False
-
-    # Check if file is writable
-    try:
-        # Try to open file in append mode (doesn't modify content but checks write permission)
-        with open(CONFIG_FILE, "a", encoding="utf-8"):
-            pass
-        return True
-    except (OSError, PermissionError):
-        return False
-
-
-def _save_config_internal(config: Dict[str, Any]) -> None:
-    """The save itself, for callers that must not go through a wrapped `save_config`."""
-    configuration.save_file(_source, config)
-
-
-def save_config(config: Dict[str, Any], skip_migration: bool = False) -> None:
-    """
-    Save configuration to file.
-
-    Args:
-        config: Configuration dictionary to save
-        skip_migration: Accepted for compatibility; a save never migrates
-
-    Raises:
-        PermissionError: If config file is read-only
-    """
-    _save_config_internal(config)
-
-
 def get_config_value(key: str, default: Any = None, env_var: Optional[str] = None) -> Any:
     """
     Get a configuration value with fallback to environment variable and default.
@@ -756,49 +702,9 @@ def get_config_value(key: str, default: Any = None, env_var: Optional[str] = Non
     return value if value is not None else default
 
 
-def _can_write_test_file(test_file: Path) -> bool:
-    """Try to write and remove a temporary test file."""
-    try:
-        test_file.write_text("test")
-        test_file.unlink()
-        return True
-    except (OSError, PermissionError):
-        return False
-
-
 def security_snapshot() -> AbstractContextManager[Dict[str, Any]]:
     """Order config publication and callback commits under one immutable attempt."""
     return configuration.security_snapshot(_source)
-
-
-def merge_and_validate_update(new: dict, old: dict) -> configuration.ConfigUpdate:
-    """Validate updates and clean mappings without writing effective defaults."""
-    return configuration.merge_update(new, old, _source)
-
-
-def prepare_config_update(new: dict, old: dict) -> configuration.ConfigUpdate:
-    """Prepare a POST against one snapshot. File reload has separate omission semantics."""
-    return configuration.prepare_update(new, old, _source)
-
-
-def apply_config_update(
-    new: dict,
-    *,
-    load: Callable[..., dict],
-    save: Callable[[dict], None],
-    prune: Callable[[set[str]], object],
-    clear_clients: Callable[[], None],
-    log: logging.Logger,
-) -> tuple[int, ...]:
-    """Serialize snapshot, validation, grant changes, publication and client invalidation."""
-    return configuration.publish_update(
-        new, _source, load=load, save=save, prune=prune, clear_clients=clear_clients, log=log
-    )
-
-
-def is_stored_in_database() -> bool:
-    """Whether the database, not `config.json`, is the authority."""
-    return _database_configuration is not None
 
 
 def parse_settings(raw: bytes) -> dict:
@@ -807,9 +713,9 @@ def parse_settings(raw: bytes) -> dict:
 
 
 def publish_web_update(new: dict, *, actor: dict, expected_generation: int | None) -> configuration.Publication:
-    """Publish an administrator's save of the stored configuration (`is_stored_in_database`)."""
+    """Publish an administrator's save. Raises DocumentError `CONFIG_MANAGED` in managed mode."""
     if _database_configuration is None:
-        raise RuntimeError("config.json is the authority")
+        raise DocumentError("CONFIG_MANAGED", "the operator's file is the authority")
     return _database_configuration.publish_web(new, actor=actor, expected_generation=expected_generation)
 
 

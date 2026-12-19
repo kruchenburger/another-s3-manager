@@ -1,6 +1,8 @@
 import pytest
 
 from another_s3_manager import access, config
+from tests.configuration.stored_config import rows
+from tests.settings_store import merge_update, save_config
 
 
 def test_nested_auth_omission_preserves_off_short_ttl_and_rules(monkeypatch):
@@ -22,19 +24,17 @@ def test_nested_auth_omission_preserves_off_short_ttl_and_rules(monkeypatch):
             },
         },
     }
-    result = config.merge_and_validate_update({"auth": {"oidc": {"display_name": "SSO"}}}, old)
+    result = merge_update({"auth": {"oidc": {"display_name": "SSO"}}}, old)
     assert result["auth"]["local_login"] == "off"
     assert result["auth"]["oidc"]["session_max_minutes"] == 5
     assert result["auth"]["oidc"]["role_mapping"] == old["auth"]["oidc"]["role_mapping"]
     assert (
-        config.merge_and_validate_update({"auth": {"oidc": {"role_mapping": {"rules": []}}}}, old)["auth"]["oidc"][
-            "role_mapping"
-        ]["rules"]
+        merge_update({"auth": {"oidc": {"role_mapping": {"rules": []}}}}, old)["auth"]["oidc"]["role_mapping"]["rules"]
         == []
     )
     for candidate in ({"auth": None}, {"auth": {"oidc": None}}, {"auth": {"oidc": {"role_mapping": {"rules": None}}}}):
         with pytest.raises(ValueError):
-            config.merge_and_validate_update(candidate, old)
+            merge_update(candidate, old)
 
 
 @pytest.mark.parametrize(
@@ -52,23 +52,7 @@ def test_invalid_auth_settings(field, value):
         access.oidc_settings({"auth": {"oidc": {field: value}}})
 
 
-def test_failed_disk_write_never_publishes_partial_candidate(monkeypatch):
-    previous = config.load_config()
-    disk = config.CONFIG_FILE.read_bytes()
-    candidate = {**previous, "auth": {"oidc": {"display_name": "Candidate"}}}
-
-    def fail(value, stream, **kwargs):
-        stream.write('{"incomplete":')
-        raise OSError("fixture write failure")
-
-    monkeypatch.setattr(config.json, "dump", fail)
-    with pytest.raises(OSError):
-        config.save_config(candidate)
-    assert config._config_cache == previous
-    assert config.CONFIG_FILE.read_bytes() == disk
-
-
-def test_secret_canaries_absent_from_config_save_get_and_export(app_client, monkeypatch, tmp_path):
+def test_secret_canaries_absent_from_config_save_get_and_export(app_client, stored_settings, monkeypatch, tmp_path):
     from another_s3_manager import users
     from tests.test_web_user_lifecycle import authenticate
 
@@ -86,27 +70,21 @@ def test_secret_canaries_absent_from_config_save_get_and_export(app_client, monk
     assert response.status_code == 200
     response = app_client.get("/api/config")
     assert response.json()["auth_runtime"]["client_id"] == "asm"
-    for text in (response.text, app_client.get("/api/config/export").text, config.CONFIG_FILE.read_text()):
+    for text in (response.text, app_client.get("/api/config/export").text, rows()[2]):
         assert "env-secret-canary" not in text and "file-secret-canary" not in text
 
 
 @pytest.mark.parametrize("force", [True, False])
-def test_invalid_reload_and_internal_save_never_publish_defaults(force):
+def test_an_invalid_reload_never_publishes_defaults_or_older_settings(force):
     import json
 
     previous = config.load_config()
-    path = config.CONFIG_FILE
     bad = {**previous, "auth": {"oidc": {"role_mapping": {"mode": "wrong"}}}}
-    path.write_text(json.dumps(bad))
-    with pytest.raises(config.ConfigInvalid):
-        config.load_config(force_reload=force)
-    assert config._config_cache == previous
-    with pytest.raises(ValueError):
-        config._save_config_internal(bad)
-    assert config._config_cache == previous
-    config._config_cache = {}
-    with pytest.raises(config.ConfigInvalid):
-        config.load_config(force_reload=True)
+    config.CONFIG_FILE.write_text(json.dumps(bad))
+    for _ in range(2):
+        with pytest.raises(config.ConfigInvalid):
+            config.load_config(force_reload=force)
+        assert config._managed is None
 
 
 def test_oidc_origin_secret_precedence_and_secure_cookie_validation(monkeypatch, tmp_path):
@@ -192,24 +170,24 @@ PREFERRED_USERNAME_DETAIL = (
         ),
     ],
 )
-def test_config_post_reports_specific_secret_free_auth_error(app_client, monkeypatch, auth, detail):
+def test_config_post_reports_specific_secret_free_auth_error(app_client, stored_settings, monkeypatch, auth, detail):
     from another_s3_manager import users
     from tests.test_web_user_lifecycle import authenticate
 
     actor = users.create_user("local-admin", "hash", is_admin=True, must_change_password=False)
     headers = authenticate(app_client, actor)
     previous = config.load_config()
-    disk = config.CONFIG_FILE.read_bytes()
+    stored = rows()
     monkeypatch.setenv("OIDC_CLIENT_SECRET", "client-secret-canary")
     response = app_client.post("/api/config", json={**previous, "auth": auth}, headers=headers)
     assert response.status_code == 422
     assert response.json() == {"detail": detail}
     assert "canary" not in response.text
-    assert config.CONFIG_FILE.read_bytes() == disk
+    assert rows() == stored
     assert config.load_config() == previous
 
 
-def test_preferred_username_rule_in_the_file_is_refused_and_last_good_kept():
+def test_preferred_username_rule_in_the_file_is_refused_and_nothing_older_is_used():
     import json
 
     previous = config.load_config()
@@ -226,7 +204,7 @@ def test_preferred_username_rule_in_the_file_is_refused_and_last_good_kept():
         config.load_config(force_reload=True)
     with pytest.raises(config.ConfigInvalid, match="the user may be able to set it themselves"):
         config.load_config()
-    assert config._config_cache == previous
+    assert config._managed is None
     # Other claims, including nested ones, stay valid.
     access.oidc_settings(
         {"auth": {"oidc": {"role_mapping": {"rules": [{"claim": "realm_access.roles", "value": "x", "admin": True}]}}}}
@@ -266,7 +244,7 @@ def test_external_reload_treats_the_file_as_authoritative(force, edit, expected)
 
     path = config.CONFIG_FILE
     start = {**config.load_config(), "auth": copy.deepcopy(SECURED)}
-    config.save_config(start)
+    save_config(start)
     assert config.load_config()["auth"] == SECURED
     changed = copy.deepcopy(start)
     edit(changed["auth"])
@@ -275,14 +253,14 @@ def test_external_reload_treats_the_file_as_authoritative(force, edit, expected)
     os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
     assert config.load_config(force_reload=force)["auth"] == expected
     # The next internal save does not write the removed keys back.
-    config.save_config(config.load_config())
+    save_config(config.load_config())
     assert json.loads(path.read_text())["auth"] == expected
 
 
 def test_removing_the_auth_block_from_the_file_takes_effect_on_reload():
     import json
 
-    config.save_config({**config.load_config(), "auth": SECURED})
+    save_config({**config.load_config(), "auth": SECURED})
     raw = json.loads(config.CONFIG_FILE.read_text())
     raw.pop("auth")
     config.CONFIG_FILE.write_text(json.dumps(raw))
@@ -290,13 +268,13 @@ def test_removing_the_auth_block_from_the_file_takes_effect_on_reload():
     assert access.oidc_settings(config.load_config()).mode == "sync"
 
 
-def test_partial_api_update_still_preserves_omitted_security_fields(app_client):
+def test_partial_api_update_still_preserves_omitted_security_fields(app_client, stored_settings):
     from another_s3_manager import users
     from tests.test_web_user_lifecycle import authenticate
 
     actor = users.create_user("local-admin", "hash", is_admin=True, must_change_password=False)
     headers = authenticate(app_client, actor)
-    config.save_config({**config.load_config(), "auth": SECURED})
+    save_config({**config.load_config(), "auth": SECURED})
     body = config.load_config()
     body.pop("auth")
     assert app_client.post("/api/config", json=body, headers=headers).status_code == 200
@@ -386,10 +364,10 @@ def test_invalid_config_file_answers_with_its_reason_not_a_generic_500(app_clien
     config.CONFIG_FILE.write_text(json.dumps(bad))
     response = app_client.get("/api/config")
     assert response.status_code == 503
-    detail = response.json()["detail"]
-    assert detail.startswith("config.json is invalid and was not applied; fix the file: ")
+    detail = response.json()["detail"]["message"]
+    assert detail.startswith("Configuration is invalid and was not applied: ")
     assert "rules[0]: claim 'preferred_username' is not allowed" in detail
-    assert config._config_cache == previous
+    assert config._managed is None
     config.CONFIG_FILE.write_text(json.dumps(previous))
     assert app_client.get("/api/config").status_code == 200
 
@@ -404,9 +382,9 @@ def test_sign_in_answers_503_with_the_reason_while_the_config_file_is_invalid(ap
     kwargs = {"data": {"username": "admin", "password": "x"}} if method == "post" else {}
     response = app_client.request(method.upper(), url, follow_redirects=False, **kwargs)
     assert response.status_code == 503
-    detail = response.json()["detail"]
-    assert detail.startswith("config.json is invalid and was not applied; fix the file: ")
-    assert "line 1 column 2" in detail
+    detail = response.json()["detail"]["message"]
+    assert detail.startswith("Configuration is invalid and was not applied: ")
+    assert "line 1, column 2" in detail
 
 
 def mapping_config(*claims, groups_claim=None):
@@ -492,7 +470,7 @@ def test_groups_claim_cannot_name_a_user_editable_claim(groups_claim):
         {"groups_claim": "preferred_username"},
     ],
 )
-def test_disallowed_claim_in_the_file_is_refused_and_last_good_kept(oidc):
+def test_disallowed_claim_in_the_file_is_refused_and_nothing_older_is_used(oidc):
     import json
 
     previous = config.load_config()
@@ -501,4 +479,4 @@ def test_disallowed_claim_in_the_file_is_refused_and_last_good_kept(oidc):
         config.load_config(force_reload=True)
     with pytest.raises(config.ConfigInvalid, match="is not allowed"):
         config.load_config()
-    assert config._config_cache == previous
+    assert config._managed is None

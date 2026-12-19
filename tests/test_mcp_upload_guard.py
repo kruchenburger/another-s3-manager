@@ -26,6 +26,8 @@ import json
 
 from starlette.requests import Request
 
+from tests.settings_store import save_config
+
 
 def reload_main():
     import another_s3_manager.main as main
@@ -69,7 +71,7 @@ def test_resolve_mcp_body_max_bytes_exceeds_max_file_size_itself():
     main = reload_main()
     cfg = config_module.load_config(force_reload=True)
     cfg["max_file_size"] = 100 * 1024 * 1024
-    config_module.save_config(cfg)
+    save_config(cfg)
 
     assert main.resolve_mcp_body_max_bytes() > main.resolve_max_file_size()
 
@@ -182,7 +184,7 @@ def test_mcp_body_guard_admits_realistic_upload_at_exact_max_file_size(mocker):
     main = reload_main()
     cfg = config_module.load_config(force_reload=True)
     cfg["max_file_size"] = 100_000
-    config_module.save_config(cfg)
+    save_config(cfg)
 
     payload = b"x" * cfg["max_file_size"]
     encoded = base64.b64encode(payload).decode()
@@ -285,7 +287,7 @@ def test_mcp_post_with_oversized_body_gets_413_via_http(app_client):
 
     cfg = config_module.load_config(force_reload=True)
     cfg["max_file_size"] = 10
-    config_module.save_config(cfg)
+    save_config(cfg)
     before = upload_rejected_total.labels(reason="size_limit")._value.get()
 
     response = app_client.post(

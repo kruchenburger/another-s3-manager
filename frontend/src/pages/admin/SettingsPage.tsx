@@ -1,5 +1,4 @@
 import {
-  Alert,
   Button,
   Group,
   Paper,
@@ -12,11 +11,6 @@ import { useForm } from "@mantine/form";
 import { notifications } from "@mantine/notifications";
 import { Download } from "lucide-react";
 import { useEffect, useRef, useState, type FocusEvent } from "react";
-import {
-  isManaged,
-  isVersioned,
-  OPERATOR_HINT,
-} from "@/features/admin/configState";
 import { useConfigEditor } from "@/features/admin/hooks/useConfigEditor";
 import { exportConfig } from "@/features/admin/api/adminApi";
 import { toWritableConfig } from "@/features/admin/api/configShape";
@@ -337,13 +331,6 @@ export function SettingsPage() {
       <StaleDraftAlert editor={editor} />
       <ConfigConflictDialog editor={editor} />
 
-      {readOnly && !isManaged(config) && (
-        <Alert color="yellow">
-          These settings are mounted read-only (e.g. Kubernetes ConfigMap).
-          Edits are disabled — modify the source ConfigMap to change them.
-        </Alert>
-      )}
-
       <form ref={formRef} onSubmit={onSubmit} onFocus={rememberField}>
         {/* keepMounted: keeps inactive tab panels in the DOM so their inputs
             participate in the form, screen-readers can announce them, and
@@ -365,7 +352,6 @@ export function SettingsPage() {
               form={form}
               readOnly={fieldsLocked}
               runtime={config?.auth_runtime}
-              operatorHint={isVersioned(config) ? OPERATOR_HINT : undefined}
             />
           </Tabs.Panel>
 

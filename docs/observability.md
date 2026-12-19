@@ -213,10 +213,17 @@ with `ACCESS_LOG_EXCLUDE_PATHS` (comma-separated); set it empty to log every
 request. Failed requests (status >= 400) to those paths are always logged, so a
 failing health check or a `/metrics` outage is still visible.
 
+Two messages are worth an alert, because ASM keeps running:
+`The managed configuration file … can't be used` (error) and `role '<name>' is unavailable`
+(warning at startup). See
+[When something is wrong](configuration.md#when-something-is-wrong).
+
 ## Health check
 
 `GET /health` returns `{"status": "ok", "version": "<semver>"}` — used by the
 Docker `HEALTHCHECK` and suitable for k8s liveness/readiness probes. It is
-always unauthenticated.
+always unauthenticated. It says that ASM runs, not that its settings are usable: with a
+missing or invalid [managed file](configuration.md#managed-file) or a lost key it stays
+`ok`. Check those with `asm config status`.
 
 [Deployment FAQ](faq.md)

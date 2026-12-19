@@ -3,14 +3,13 @@ import type { AppConfig } from "@/types/api";
 /**
  * Strip derived/runtime fields the backend adds to GET /api/config responses
  * but does NOT expect on POST. Notably:
- *   - `data_dir`: response is the resolved current value; persisting it would
- *     latch the path into config.json and override env-var resolution on
- *     future deployments (constants.py:get_data_dir falls back to config).
+ *   - `data_dir`: response is the resolved current value; the data
+ *     directory belongs to the deployment, not to the settings.
  *   - `current_role`: response-only, computed per-request from per-user perms.
- *   - `is_read_only`: filesystem capability check, never config data.
+ *   - `is_read_only`: the settings are managed by the operator's file.
  *   - roles with `managed_by_env`: synthesized from environment variables.
- *   - with `schema_version: 2`: the state of the configuration and of each role.
- *     The version itself is sent, so an empty bucket list means "no buckets".
+ *   - the state of the configuration and of each role.
+ * The schema version is sent, so an empty bucket list means "no buckets".
  *
  * The save payload is built via explicit allowlist for the same reason
  * (a contract inherited from the pre-Phase-7 vanilla admin page).
@@ -21,13 +20,12 @@ export function toWritableConfig(config: AppConfig): AppConfig {
     // the server re-adds them on every read, so a save leaves them out.
     // The markers below are response-only: the server never stores them. Everything else of
     // a role goes back as received, also of one that can't be used now.
-    ...(config.schema_version === 2 ? { schema_version: 2 } : {}),
+    schema_version: 2,
     roles: config.roles
       .filter((r) => !r.managed_by_env)
       .map(
         ({
           sse_kms_key_id_set: _set,
-          sse_key_from_env: _fromEnv,
           available: _available,
           unavailable_code: _code,
           unavailable_reason: _reason,

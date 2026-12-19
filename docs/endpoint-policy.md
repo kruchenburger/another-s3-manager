@@ -9,8 +9,8 @@ A web admin can choose where a role sends signed S3 requests. As the
 operator, set `ASM_ALLOWED_STORAGE_ORIGINS` to restrict access to private
 services and loopback addresses.
 
-The policy covers every `config.json` role with an explicit `endpoint_url`,
-including roles in a read-only file. It applies to S3 requests from the web
+The policy covers every role with an explicit `endpoint_url`, in the database or
+in a [managed file](configuration.md#managed-file). It applies to S3 requests from the web
 UI, MCP and move jobs. The following roles are exempt.
 
 - Roles defined through [s3manager environment variables](migrating-from-s3manager.md).
@@ -18,26 +18,17 @@ UI, MCP and move jobs. The following roles are exempt.
 - Roles without `endpoint_url`, including those using the AWS default
   endpoint or the operator's `AWS_ENDPOINT_URL`.
 
-## Upgrade to 1.5.0
-
-Private MinIO installations, Compose service names such as `http://minio:9000`,
-`http://localhost:9000` and installations behind `HTTPS_PROXY` keep working
-in the default compatible mode. File roles pointing at `169.254.x.x` or a
-cloud metadata host stop working. If you intentionally run storage at such
-an address, define the role through environment variables.
-
-In compatible mode, startup lists the endpoint origins of applicable roles
-in a warning. **Review each origin before trusting it.** A web admin may
-have supplied it. Do not copy the inventory wholesale into the allow-list.
-In 2.0.0 an unset variable will mean no private destinations.
-
 ## Choose a mode
 
-| `ASM_ALLOWED_STORAGE_ORIGINS` | Mode                       | Public direct connections | Private and loopback connections | Proxied requests    |
-| ----------------------------- | -------------------------- | ------------------------- | -------------------------------- | ------------------- |
-| Unset or empty                | Compatible (1.5.0 default) | Allowed                   | Allowed                          | Allowed             |
-| `none`                        | Strict                     | Allowed                   | Refused                          | Refused             |
-| Comma-separated origins       | Strict                     | Allowed                   | Listed origins only              | Listed origins only |
+| `ASM_ALLOWED_STORAGE_ORIGINS` | Mode                                                                                                     | Public direct connections | Private and loopback connections | Proxied requests    |
+| ----------------------------- | -------------------------------------------------------------------------------------------------------- | ------------------------- | -------------------------------- | ------------------- |
+| Unset, new installation       | Strict                                                                                                   | Allowed                   | Refused                          | Refused             |
+| Unset, upgraded from 1.x      | Compatible, see [Upgraded installations](#upgraded-installations)                                        | Allowed                   | Allowed                          | Allowed             |
+| `none`                        | Strict                                                                                                   | Allowed                   | Refused                          | Refused             |
+| Comma-separated origins       | Strict                                                                                                   | Allowed                   | Listed origins only              | Listed origins only |
+
+An empty value counts as unset. `asm config status` shows the mode in use and where
+it comes from.
 
 In both modes, ASM refuses link-local, unspecified and multicast addresses
 and known cloud metadata destinations wherever it can identify them.
@@ -69,12 +60,45 @@ For virtual-hosted buckets, a request to `bucket.objects.example.org` can
 inherit that role's listing only with the same scheme and port. A separate
 role with that bucket hostname needs its own entry for private access.
 
+## Upgraded installations
+
+An installation that already had accounts when it first started 2.0 keeps the
+compatible mode, so that `http://minio:9000` or a storage behind `HTTPS_PROXY`
+doesn't stop working. The log and the Settings page warn about it:
+`Private storage access was preserved during upgrade. Ask the operator to review allowed storage origins.`
+
+This is more than your old roles. **Any web admin can point any role at a private
+address**, also a role created later. Link-local and cloud metadata addresses stay
+refused.
+
+To end it, choose one:
+
+- **Set `ASM_ALLOWED_STORAGE_ORIGINS`** to the origins you use, or to `none`. The
+  startup log lists the origins of your roles. Check each one before you copy it: a
+  web admin may have supplied it. Only this variable is permanent, and it is the
+  only way in [managed mode](configuration.md#managed-file).
+- **In database mode, without a variable**, apply the current settings with the strict
+  default. Use the number that `export` prints as `Source generation`:
+
+```bash
+docker compose exec app asm config export --output /tmp/settings.json &&
+docker compose exec app asm config apply --from /tmp/settings.json \
+  --if-generation 12 --endpoint-default strict
+docker compose exec app rm -f /tmp/settings.json
+```
+
+Without the variable, compatible mode returns when you switch the installation to
+managed mode, or go back to 1.8 and upgrade again. Moving from managed mode to the
+database, and [recovering from a lost key](configuration.md#if-the-key-is-lost),
+make it strict.
+
 ## When ASM checks a role
 
 - **On save**, ASM checks new or changed endpoints without a DNS lookup.
   A policy refusal returns HTTP 422. Saving an unrelated setting leaves
-  existing endpoints alone. A hand-edited file can load even if a role
-  will fail when used.
+  existing endpoints alone. A managed file can load even if a role
+  will fail when used. A hostname such as `minio` passes here and is refused
+  when it is used.
 - **Before each request attempt**, ASM checks the outgoing host and proxy
   decision. On each new direct connection it checks the actual peer IP
   after TCP connects and before TLS or request bytes. This prevents DNS

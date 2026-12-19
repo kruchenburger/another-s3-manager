@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   managedRoleEdit,
+  managedRolePayload,
   roleAllowsDelete,
   sseKeyEnvError,
   sseKeyEnvFor,
@@ -132,7 +133,7 @@ describe("region on default and assume_role roles", () => {
   });
 });
 
-describe("operator-managed SSE-C role edits", () => {
+describe("operator-approved SSE-C role edits", () => {
   const received = {
     name: "vault",
     type: "s3_compatible",
@@ -146,7 +147,6 @@ describe("operator-managed SSE-C role edits", () => {
     description: "old",
     allowed_buckets: ["a"],
     allow_delete: true,
-    sse_key_from_env: true,
   } as unknown as AppRole;
 
   it("sends connection fields exactly as received, with only the editable ones changed", () => {
@@ -161,10 +161,9 @@ describe("operator-managed SSE-C role edits", () => {
       allowed_buckets: ["a", "b"],
       allow_delete: false,
     } as AppRole;
-    const out = stripIrrelevantFields(managedRoleEdit(received, values));
-    const { sse_key_from_env: _marker, ...expected } = received as AppRole & Record<string, unknown>;
+    const out = managedRolePayload(managedRoleEdit(received, values));
     expect(out).toEqual({
-      ...expected,
+      ...received,
       description: "new",
       allowed_buckets: ["a", "b"],
       allow_delete: false,

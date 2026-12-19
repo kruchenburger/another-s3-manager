@@ -7,6 +7,7 @@ from botocore.exceptions import ClientError
 
 from another_s3_manager import move_jobs as moves
 from another_s3_manager.errors import MoveError
+from tests.settings_store import save_config
 
 
 @pytest.fixture
@@ -688,7 +689,7 @@ def test_move_cleanup_refused_for_role(storage, monkeypatch):
         result = original(*args)
         cfg = config.load_config()
         cfg["roles"][0]["allow_delete"] = False
-        config.save_config(cfg)
+        save_config(cfg)
         return result
 
     monkeypatch.setattr(moves, "copy_entry", copy_and_revoke)
@@ -718,12 +719,12 @@ def test_move_role_flip_between_delete_batches_reports_both_counts(storage, monk
         deleted = original(job, keys)
         cfg = config.load_config()
         cfg["roles"][0]["allow_delete"] = False
-        config.save_config(cfg)
+        save_config(cfg)
         return deleted
 
     monkeypatch.setattr(moves, "delete_batch", delete_then_revoke)
     job = start(user, request([{"path": "source", "kind": "folder"}]))
-    job.future.result(timeout=30)
+    job.future.result(timeout=90)  # only guards against a hang: 1001 objects on a slow runner
     assert job.state == "cancelled_access"
     assert job.snapshot()["result"] == {"moved": 1000, "source_kept": 1}
     assert job.failures[0]["code"] == "DELETION_DISABLED_FOR_ROLE"
@@ -751,7 +752,7 @@ def test_cleanup_rechecks_at_delete_dispatch(storage, monkeypatch, revoke_at):
     def revoke():
         cfg = config.load_config()
         cfg["roles"][0]["allow_delete"] = False
-        config.save_config(cfg)
+        save_config(cfg)
 
     def head(**kwargs):
         result = original_head(**kwargs)
@@ -800,7 +801,7 @@ def test_move_delete_batch_rechecks_after_client_and_retry(storage, monkeypatch,
     def revoke():
         cfg = config.load_config()
         cfg["roles"][0]["allow_delete"] = False
-        config.save_config(cfg)
+        save_config(cfg)
 
     def client(role):
         if revoke_at == "client":
@@ -839,7 +840,7 @@ def test_cleanup_reports_all_remaining_copies_after_revocation(storage, monkeypa
     def delete(**kwargs):
         cfg = config.load_config()
         cfg["roles"][0]["allow_delete"] = False
-        config.save_config(cfg)
+        save_config(cfg)
         return {"Deleted": kwargs["Delete"]["Objects"]}
 
     client.delete_objects.side_effect = delete
@@ -868,7 +869,7 @@ def test_storage_target_change_before_delete(storage, monkeypatch, changed_role)
             cfg["roles"][0]["endpoint_url"] = "http://different.test"
         else:
             cfg["roles"].append({"name": "unrelated", "type": "default", "endpoint_url": "http://different.test"})
-        config.save_config(cfg)
+        save_config(cfg)
         return result
 
     monkeypatch.setattr(moves, "copy_entry", copy_and_change)

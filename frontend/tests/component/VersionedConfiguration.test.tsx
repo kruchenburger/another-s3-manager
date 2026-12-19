@@ -354,6 +354,23 @@ describe("settings with versions", () => {
     expect(await maxLoad()).toBeDisabled();
   });
 
+  it.each([
+    [
+      "SOURCE_IGNORED",
+      "A configuration file is present but is not being followed. Use asm config apply to import changes.",
+    ],
+    [
+      "PLAINTEXT_BACKUP",
+      "The imported configuration backup contains plaintext credentials. Secure or remove it after verifying the upgrade.",
+    ],
+  ] as const)("shows the %s notice", async (warning, text) => {
+    vi.mocked(getConfig).mockResolvedValue(
+      stored({}, { warnings: [warning] }),
+    );
+    open("/admin/settings");
+    expect(await screen.findByText(text)).toBeInTheDocument();
+  });
+
   it.each(["missing", "mismatch"] as const)(
     "warns about unreadable credentials when the key is %s",
     async (key_state) => {
@@ -641,31 +658,5 @@ describe("roles with versions", () => {
         "No roles are defined in the managed configuration.",
       ),
     ).toBeInTheDocument();
-  });
-});
-
-describe("config.json, without versions", () => {
-  it("keeps the 1.x bucket field, meaning and save", async () => {
-    vi.mocked(getConfig).mockResolvedValue(
-      stored({
-        schema_version: undefined,
-        generation: undefined,
-        configuration: undefined,
-        roles: [{ name: "Files", type: "default", allowed_buckets: [] }],
-      }),
-    );
-    vi.mocked(saveConfig).mockResolvedValue({});
-    const user = open("/admin/roles/Files");
-    const description = await screen.findByLabelText("Description");
-    expect(
-      screen.queryByRole("radio", { name: "No buckets" }),
-    ).not.toBeInTheDocument();
-    expect(screen.getByText("All buckets")).toBeInTheDocument();
-    await user.type(description, "x");
-    await user.click(screen.getByRole("button", { name: /^save/i }));
-    await waitFor(() => expect(saveConfig).toHaveBeenCalledTimes(1));
-    const [config, generation] = vi.mocked(saveConfig).mock.calls[0]!;
-    expect(config).not.toHaveProperty("schema_version");
-    expect(generation).toBeUndefined();
   });
 });

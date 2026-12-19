@@ -29,7 +29,7 @@ function encryptionFields(role: AppRole): Partial<AppRole> {
 }
 
 /**
- * The environment variable a config.json role reads its SSE-C key from:
+ * The environment variable a role reads its SSE-C key from:
  * ASM_SSE_KEY_ + the role name upper-cased, every character outside A-Z/0-9 → "_".
  * Mirrors config.sse_key_env_for (the server refuses any other variable), so the
  * form shows it read-only instead of letting an admin name someone else's key.
@@ -70,10 +70,9 @@ export function sseKeyEnvError(
  * secrets) but config pollution that confuses ops and review.
  */
 /**
- * Edit of a role whose SSE-C key is set in the environment: only description, buckets
+ * Edit of a role whose connection the operator approved: only description, buckets
  * and the delete switch change; every other field goes back exactly as GET returned it
  * (the server refuses any connection change, including a default the form filled in).
- * Keeps the `sse_key_from_env` marker so stripIrrelevantFields passes it through.
  */
 export function managedRoleEdit(initial: AppRole, values: AppRole): AppRole {
   return {
@@ -87,7 +86,6 @@ export function managedRoleEdit(initial: AppRole, values: AppRole): AppRole {
 /** What a save sends for a role whose connection the form did not let anyone change. */
 export function managedRolePayload(role: AppRole): AppRole {
   const {
-    sse_key_from_env: _fromEnv,
     sse_kms_key_id_set: _kmsSet,
     sse_kms_key_id_clear: _kmsClear,
     managed_by_env: _byEnv,
@@ -109,7 +107,6 @@ function keptRegion(role: AppRole): Partial<AppRole> {
 }
 
 export function stripIrrelevantFields(role: AppRole): AppRole {
-  if (role.sse_key_from_env) return managedRolePayload(role);
   const base: AppRole = {
     name: role.name,
     type: role.type,

@@ -388,10 +388,18 @@ def _prepare_rollback(args, parser) -> int:
     _require_tty(args, parser)
     configuration.refuse_existing_output(args.output)
     export = _console().rollback_export()
+    _warn(export.warnings)
     _print_exported(export)
     if not _confirmed(args, "Write a plaintext configuration for ASM 1.8? [y/N]"):
         return 1
-    return _write_export(args.output, export)
+    _write_export(args.output, export)
+    # 1.8 would look for its database beside the new file.
+    data_dir = constants.data_dir_line(constants.resolve_data_dir())
+    print(
+        f"Start ASM 1.8 with these settings:\nS3_FILE_MANAGER_CONFIG={args.output.absolute()}\n{data_dir}",
+        file=sys.stderr,
+    )
+    return 0
 
 
 # --- Grammar ---------------------------------------------------------------------------------
@@ -523,7 +531,10 @@ def _arguments() -> _Parser:
 def main(argv: list[str] | None = None) -> int:
     args = _arguments().parse_args(argv)
     try:
+        constants.resolve_data_dir()
         return args.run(args, args.parser)
+    except constants.LocationError as error:
+        print(error, file=sys.stderr)
     except schema.DatabaseStartupError as error:
         print(error.cli_message, file=sys.stderr)
     except _CONFIG_ERRORS as error:

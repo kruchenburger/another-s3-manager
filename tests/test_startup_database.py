@@ -1,9 +1,11 @@
 """Drive the real startup adapter without starting a web server."""
 
 import logging
+import multiprocessing
+import time
 
 import pytest
-from sqlalchemy import inspect
+from sqlalchemy import event, inspect
 
 from another_s3_manager import constants, database, users
 
@@ -27,9 +29,9 @@ def test_startup_order_and_lazy_admin(startup, app_client, monkeypatch):
     def observe(module, name):
         original = getattr(module, name)
 
-        def run():
+        def run(**kwargs):
             calls.append(name)
-            return original()
+            return original(**kwargs)
 
         monkeypatch.setattr(module, name, run)
 
@@ -69,6 +71,44 @@ def test_server_skips_legacy_json(server_schema, startup, caplog, monkeypatch):
     ]
     assert users.count_users() == 0
     assert all(p.read_text() == "invalid JSON must not be read" for p in paths)
+
+
+def _slow_bootstrap(created):
+    from another_s3_manager import schema
+    from another_s3_manager.models import Base
+
+    def hold(*_args, **_kwargs):
+        created.set()
+        time.sleep(6)
+
+    event.listen(Base.metadata, "after_create", hold)
+    schema.ensure_schema()
+
+
+def test_a_start_waits_for_another_one_that_creates_the_tables(disposable_database, startup):
+    """On MySQL the tables are visible before the schema version. That is no damage while the lock is held."""
+    from another_s3_manager import schema
+
+    context = multiprocessing.get_context("spawn")
+    created = context.Event()
+    first = context.Process(target=_slow_bootstrap, args=(created,))
+    first.start()
+    try:
+        assert created.wait(30)
+        if disposable_database.dialect.name == "mysql":
+            names = inspect(disposable_database).get_table_names()
+            assert "app_config" in names and "alembic_version" not in names
+        begun = time.monotonic()
+        startup.run_startup_tasks()
+        assert time.monotonic() - begun > 4
+        first.join(20)
+        assert first.exitcode == 0
+    finally:
+        if first.is_alive():
+            first.terminate()
+            first.join(5)
+    with disposable_database.connect() as connection:
+        assert schema.schema_state(connection) == database.SCHEMA_HEAD
 
 
 @pytest.mark.parametrize("case", ["created", "absent", "explicit"])
@@ -133,9 +173,15 @@ def test_stored_name_limits(startup, monkeypatch, kind, caplog):
     with pytest.raises(SystemExit) as caught:
         startup.run_startup_tasks()
     assert caught.value.code == 1
-    assert [r.message for r in caplog.records if r.levelno == logging.CRITICAL] == [
-        f"{what} '{name[:40]}…' is {len(name)} characters; on PostgreSQL and MySQL the limit is 255."
-    ]
+    message = f"{what} '{name[:40]}…' is {len(name)} characters; on PostgreSQL and MySQL the limit is 255."
+    if kind == "file":
+        # The database of this test is an upgraded one at head that has recorded no mode yet.
+        message = (
+            f"The managed configuration file {os.environ['S3_FILE_MANAGER_CONFIG']}: {message}\n"
+            "The database schema is already upgraded, so ASM 1.8 does not start on it. To go back to 1.8, stop ASM "
+            "and run: asm db downgrade --to c180a001 --yes"
+        )
+    assert [r.message for r in caplog.records if r.levelno == logging.CRITICAL] == [message]
 
 
 @pytest.mark.sqlite_only

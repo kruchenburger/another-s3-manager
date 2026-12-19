@@ -41,8 +41,8 @@ agent to share a confidential file.
 
 ## Limit who may use personal tokens
 
-`mcp_oauth.personal_tokens` in `config.json` decides who may create and use
-personal MCP tokens:
+The setting `mcp_oauth.personal_tokens` decides who may create and use personal MCP
+tokens:
 
 | Value           | Who may use tokens |
 | --------------- | ------------------ |
@@ -50,8 +50,9 @@ personal MCP tokens:
 | `admins`        | Admins only        |
 | `off`           | Nobody             |
 
-```json
-"mcp_oauth": { "personal_tokens": "admins" }
+```bash
+printf '"admins"' | docker compose exec -T app \
+  asm config set /mcp_oauth/personal_tokens --value-json - --yes
 ```
 
 - A refused token answers `PAT_NOT_ALLOWED` and creating one answers 403.
@@ -62,10 +63,7 @@ personal MCP tokens:
 - The refusal tells the person to remove the `Authorization` header and connect
   with SSO. An app that still sends a token never offers the browser sign-in:
   [Moving from a token to sign-in](mcp-setup.md#moving-from-a-token-to-sign-in).
-- The setting lives in `config.json` only. The admin Settings page keeps it
-  and refuses to change it. With any other value ASM keeps running, but every
-  request that reads the configuration answers 503 with the reason until the
-  file is fixed.
+- Only the operator can change it, as [every `mcp_oauth` setting](#settings).
 - Rolling back to 1.7.x re-enables every token ([Going back](database.md#going-back)).
 
 ## Sign in through ASM (OAuth)
@@ -76,17 +74,9 @@ the web UI (SSO, or a password where [`LOCAL_LOGIN`](sso.md#local-recovery-and-a
 allows it) and approves the app. It works without SSO too: any account that
 may sign in to the web UI may connect an app.
 
-```json
-"mcp_oauth": {
-  "enabled": true,
-  "clients": [
-    {
-      "id": "adm_cursor",
-      "name": "Cursor",
-      "redirect_uris": ["cursor://anysphere.cursor-mcp/oauth/callback", "http://localhost/callback"]
-    }
-  ]
-}
+```bash
+printf 'true' | docker compose exec -T app \
+  asm config set /mcp_oauth/enabled --value-json - --yes
 ```
 
 Requirements:
@@ -103,8 +93,24 @@ Requirements:
 
 ### Settings
 
-`mcp_oauth` lives in `config.json` only. The admin Settings page keeps it and
-refuses to change it. `MCP_OAUTH_ENABLED=true|false` overrides `enabled`.
+Only the operator changes `mcp_oauth`; the admin pages can't. Use
+[`asm config set /mcp_oauth/<key>`](configuration.md#with-asm-config) as above, or edit
+the [managed file](configuration.md#managed-file). ASM follows the change without a
+restart. `MCP_OAUTH_ENABLED=true|false` overrides `enabled`.
+
+To add an app that ASM doesn't know, set `clients` to the whole list:
+
+```bash
+docker compose exec -T app asm config set /mcp_oauth/clients --value-json - --yes <<'JSON'
+[
+  {
+    "id": "adm_cursor",
+    "name": "Cursor",
+    "redirect_uris": ["cursor://anysphere.cursor-mcp/oauth/callback", "http://localhost/callback"]
+  }
+]
+JSON
+```
 
 | Key                      | Default                                      | Meaning                                                                                                                                                                                                                                                                                                                |
 | ------------------------ | -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -118,8 +124,9 @@ refuses to change it. `MCP_OAUTH_ENABLED=true|false` overrides `enabled`.
 | `allow_admin_accounts`   | `true`                                       | `false` refuses admin accounts and ends their existing connections.                                                                                                                                                                                                                                                    |
 | `personal_tokens`        | `all`                                        | Who may use personal tokens: [see below](#limit-who-may-use-personal-tokens). Read even when `enabled` is `false`.                                                                                                                                                                                                     |
 
-An invalid value makes the configuration invalid: ASM keeps running, but
-requests that read the configuration answer 503 with the reason.
+`asm config set` refuses an invalid value and changes nothing. In a managed file an
+invalid value makes the whole file invalid: requests answer 503 with the reason until
+you fix it.
 
 ### What people see
 

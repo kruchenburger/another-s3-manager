@@ -9,7 +9,7 @@ import {
 import { getErrorCode, getErrorMessage } from "@/utils/apiError";
 import type { AppConfig } from "@/types/api";
 
-/** Where the settings live and what the operator has to look at. Empty for config.json. */
+/** Where the settings live and what the operator has to look at. */
 export function ConfigNotices({ config }: { config: AppConfig }) {
   const state = config.configuration;
   if (!state) return null;
@@ -32,6 +32,18 @@ export function ConfigNotices({ config }: { config: AppConfig }) {
         <Alert color="yellow">
           Private storage access was preserved during upgrade. Ask the operator
           to review allowed storage origins.
+        </Alert>
+      )}
+      {state.warnings.includes("SOURCE_IGNORED") && (
+        <Alert color="yellow">
+          A configuration file is present but is not being followed. Use asm
+          config apply to import changes.
+        </Alert>
+      )}
+      {state.warnings.includes("PLAINTEXT_BACKUP") && (
+        <Alert color="yellow">
+          The imported configuration backup contains plaintext credentials.
+          Secure or remove it after verifying the upgrade.
         </Alert>
       )}
     </>

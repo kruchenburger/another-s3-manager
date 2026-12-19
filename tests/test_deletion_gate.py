@@ -8,6 +8,7 @@ from another_s3_manager import config as config_mod
 from another_s3_manager import move_jobs
 from another_s3_manager.errors import MoveError
 from another_s3_manager.mcp_server import McpError
+from tests.settings_store import save_config
 from tests.test_main import login
 from tests.test_mcp_tools import _call, _fake_request, alice_user, tool_registry  # noqa: F401
 
@@ -27,7 +28,7 @@ def _apply(monkeypatch, env, cfg_flag):
     else:
         monkeypatch.setenv("DISABLE_DELETION", env)
     cfg = config_mod.load_config(force_reload=True)
-    config_mod.save_config({**cfg, "disable_deletion": cfg_flag})
+    save_config({**cfg, "disable_deletion": cfg_flag})
 
 
 @pytest.mark.asyncio

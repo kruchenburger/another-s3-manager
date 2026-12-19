@@ -1,6 +1,7 @@
 """The personal-token policy (mcp_oauth.personal_tokens, 1.8.0): one rule, on use and on create."""
 
 import pytest
+from tests.settings_store import save_config
 
 from another_s3_manager import access, api_tokens, config, users
 
@@ -49,7 +50,7 @@ def test_pat_allowed(policy, admin, allowed):
 
 def _set_policy(policy):
     current = config.load_config(force_reload=True)
-    config.save_config({**current, "mcp_oauth": {"personal_tokens": policy}})
+    save_config({**current, "mcp_oauth": {"personal_tokens": policy}})
 
 
 @pytest.mark.parametrize("policy", ["all", "admins", "off"])

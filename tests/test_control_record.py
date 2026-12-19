@@ -7,6 +7,7 @@ import pytest
 from another_s3_manager import control_record
 
 VALID = {"format": 1, "mode": "uninitialized", "origin": "fresh", "source": None, "downgrade_target": None}
+IMPORTED = {"kind": "legacy-file", "sha256": "0a" * 32, "retirement": "retired"}
 
 
 def test_round_trip():
@@ -15,8 +16,14 @@ def test_round_trip():
         assert control_record.parse(record.dump()) == record
     assert json.loads(control_record.new("fresh").dump()) == VALID
     for target in ("c180a001", "c131a001"):
-        managed = control_record.ControlRecord("managed", "fresh", {"path": "x"}, target)
-        assert control_record.parse(managed.dump()) == managed
+        for mode, source in (
+            ("managed", None),
+            ("managed", {"kind": "package-file"}),
+            ("database", {"kind": "legacy-file", "sha256": "0a" * 32, "retirement": "pending"}),
+            ("database", {"kind": "package-file", "sha256": "0a" * 32, "retirement": "kept"}),
+        ):
+            record = control_record.ControlRecord(mode, "legacy-database", source, target)
+            assert control_record.parse(record.dump()) == record
 
 
 @pytest.mark.parametrize(
@@ -42,8 +49,13 @@ def test_round_trip():
         json.dumps({**VALID, "mode": "managed", "source": {"path": "x" * 16384}}),
         json.dumps({**VALID, "mode": "managed"}).replace("null", "[" * 40 + "]" * 40, 1),
         "[" * 5000,
+        json.dumps({**VALID, "source": {"kind": "package-file"}}),
+        json.dumps({**VALID, "mode": "database", "source": {"kind": "package-file"}}),
+        json.dumps({**VALID, "mode": "managed", "source": {"kind": "legacy-file"}}),
+        json.dumps({**VALID, "mode": "managed", "source": IMPORTED}),
+        json.dumps({**VALID, "mode": "database", "source": {**IMPORTED, "retirement": "lost"}}),
     ],
-    ids=range(20),
+    ids=range(25),
 )
 def test_anything_else_is_refused_without_echoing_it(stored):
     with pytest.raises(control_record.ControlInvalid) as error:

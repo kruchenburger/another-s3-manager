@@ -136,7 +136,6 @@ def test_before_send_blocks_known_hosts_without_dns(store, monkeypatch, host, us
 
 def test_strict_literal_before_send_even_for_read_only_file_role(store, monkeypatch):
     monkeypatch.setenv("ASM_ALLOWED_STORAGE_ORIGINS", "none")
-    monkeypatch.setattr(config, "is_config_writable", lambda: False)
     store.role.update(endpoint_url=store.url.replace("store.test", "127.0.0.1"), managed_by_env=True)
     with pytest.raises(errors.S3EndpointNotAllowedError) as caught:
         client_for(store).list_buckets()

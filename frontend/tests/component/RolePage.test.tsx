@@ -53,7 +53,7 @@ describe("RolePage without buckets", () => {
   ];
 
   it("says so when an administrator gave the role no buckets", () => {
-    show({ schema_version: 2, roles: role([]) });
+    show({ roles: role([]) });
     expect(
       screen.getByText(
         "This role has no bucket access. Ask an administrator to change its bucket access.",
@@ -61,11 +61,8 @@ describe("RolePage without buckets", () => {
     ).toBeInTheDocument();
   });
 
-  it.each([
-    ["an account without buckets", { schema_version: 2, roles: role(null) }],
-    ["config.json, where an empty list is every bucket", { roles: role([]) }],
-  ])("keeps the general text for %s", (_case, config) => {
-    show(config);
+  it("keeps the general text for an account without buckets", () => {
+    show({ roles: role(null) });
     expect(
       screen.getByText(/has no buckets configured\. Contact your admin\./),
     ).toBeInTheDocument();

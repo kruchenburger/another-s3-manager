@@ -328,10 +328,9 @@ export interface AppRole {
   use_ssl?: boolean;
   verify_ssl?: boolean;
   addressing_style?: "auto" | "virtual" | "path";
-  // Missing or null: every bucket. An empty list: none with schema_version 2, every
-  // bucket without it.
+  // Missing or null: every bucket. An empty list: none.
   allowed_buckets?: string[] | null;
-  // Form-only (schema_version 2): which of the three the admin chose.
+  // Form-only: which of the three the admin chose.
   bucket_access?: BucketAccess;
   // Server-side encryption, for every role type. GET /api/config never returns
   // sse_kms_key_id; a blank value on save keeps the stored one.
@@ -344,13 +343,10 @@ export interface AppRole {
   sse_kms_key_id_set?: boolean;
   // Write-only: drop the stored KMS key ID (use the bucket's default key).
   sse_kms_key_id_clear?: boolean;
-  // Response-only (GET /api/config): an SSE-C role whose key variable is set in the
-  // environment. Its connection fields are operator-managed (edit config.json).
-  sse_key_from_env?: boolean;
   // Response-only (GET /api/config): the role is set by environment variables,
   // read-only in the UI and left out of save payloads.
   managed_by_env?: boolean;
-  // Response-only, with schema_version 2. unavailable_reason and sse_approved are for
+  // Response-only. unavailable_reason and sse_approved are for
   // administrators; a role that can't be used is sent back unchanged in saves.
   available?: boolean;
   unavailable_code?: string;
@@ -375,7 +371,7 @@ export interface PasswordPolicy {
 }
 
 export interface AppConfig {
-  // 2 when the configuration has versions; absent for config.json.
+  // The meaning of the document: with 2 an empty bucket list is "no buckets".
   schema_version?: number;
   // Response-only: the version a save names in If-Match. null in managed mode.
   generation?: string | null;

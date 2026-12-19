@@ -16,7 +16,7 @@ const baseRole = {
   name: "Default",
   type: "default" as const,
   description: "",
-  allowed_buckets: [],
+  allowed_buckets: null,
 };
 const r2Role = {
   name: "R2",
@@ -215,7 +215,9 @@ describe("RolesPage", () => {
     expect(nameInput).toBeDisabled();
 
     // Type-picker locked in edit mode — every radio disabled.
-    const radios = screen.getAllByRole("radio");
+    const radios = within(
+      screen.getAllByRole("radiogroup")[0]!,
+    ).getAllByRole("radio");
     expect(radios.length).toBe(5);
     radios.forEach((r) => expect(r).toBeDisabled());
   });

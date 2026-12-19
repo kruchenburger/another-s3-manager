@@ -2,6 +2,7 @@ import pytest
 
 from another_s3_manager import move_reservations as reservations
 from another_s3_manager.errors import MoveError
+from tests.settings_store import save_config
 
 # Reuse the MCP fixtures by import: `pytest_plugins` in a non-root test module is
 # ignored when the whole suite runs, which left these fixtures undefined in CI.
@@ -121,7 +122,7 @@ def test_write_authorization_precedes_busy(operation, denial, monkeypatch):
 
     cfg = config.load_config()
     cfg["roles"][0]["allowed_buckets"] = ["allowed"]
-    config.save_config(cfg)
+    save_config(cfg)
     user = {"is_admin": False, "allowed_roles": [] if denial == "role" else ["Default"]}
     bucket = "allowed" if denial == "role" else "forbidden"
     monkeypatch.setattr(s3_client, "get_s3_client", lambda *args: pytest.fail("unauthorized S3 access"))

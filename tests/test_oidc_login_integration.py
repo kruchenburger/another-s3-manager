@@ -5,6 +5,7 @@ import httpx
 import pytest
 
 from another_s3_manager import access, config
+from tests.settings_store import save_config
 
 
 def begin(op):
@@ -155,8 +156,8 @@ def test_commit_failure_does_not_publish_session_or_renewal(oidc, monkeypatch):
     original = users.write_scope
 
     @contextmanager
-    def failing_scope():
-        with original() as session:
+    def failing_scope(config=None):
+        with original(config) as session:
             yield session
             raise SQLAlchemyError("commit fixture failure")
 
@@ -254,8 +255,12 @@ def test_external_file_reload_serializes_with_callback_grants(oidc, monkeypatch,
 
     from another_s3_manager.access import users
     from another_s3_manager.access.oidc import identities
+    from tests.settings_store import import_settings
     from tests.test_web_user_lifecycle import authenticate
 
+    candidate = {**json.loads(config.CONFIG_FILE.read_text()), "roles": []}
+    if publication == "post":
+        import_settings(monkeypatch)
     actor = users.create_user("publisher", "hash", is_admin=True, must_change_password=False)
     headers = authenticate(app_client, actor)
     entered, release, attempted = Event(), Event(), Event()
@@ -271,15 +276,14 @@ def test_external_file_reload_serializes_with_callback_grants(oidc, monkeypatch,
     with ThreadPoolExecutor(max_workers=2) as pool:
         callback = pool.submit(asyncio.run, access.complete_oidc_login(query, cookies))
         assert entered.wait(10)
-        # A raw edit is not published until load_config obtains coordination.
-        candidate = json.loads(config.CONFIG_FILE.read_text())
-        candidate["roles"] = []
 
         def publish():
-            attempted.set()
             if publication == "file":
+                # Nobody told ASM, but the edit is there before the callback writes.
                 config.CONFIG_FILE.write_text(json.dumps(candidate))
+                attempted.set()
                 return config.load_config(True)
+            attempted.set()
             response = app_client.post("/api/config", json=candidate, headers=headers)
             assert response.status_code == 200
             assert response.json()["removed_mapping_rules"] == [0]
@@ -289,10 +293,14 @@ def test_external_file_reload_serializes_with_callback_grants(oidc, monkeypatch,
         assert attempted.wait(10)
         assert not reload.done()
         release.set()
-        assert callback.result(10).session
+        completed = callback.result(10)
         assert reload.result(10)["roles"] == []
-    from another_s3_manager.access import users
-
+    if publication == "file":
+        # Decided again on the edited file, which maps the groups to no role any more.
+        assert completed.session is None and completed.code == "no_access"
+        assert users.get_user_by_username("reader") is None
+        return
+    assert completed.session
     assert access.allowed_roles(users.get_user_by_username("reader"), config.load_config()) == []
 
 
@@ -327,7 +335,7 @@ def live_op(monkeypatch, tmp_path):
         cfg["auth"] = {
             "oidc": {"role_mapping": {"rules": [{"claim": "groups", "value": "data-team", "roles": ["Default"]}]}}
         }
-        config.save_config(cfg)
+        save_config(cfg)
         access.oidc_startup(config.load_config())
         op.secret_file = secret
         yield op

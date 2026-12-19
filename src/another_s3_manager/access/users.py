@@ -9,7 +9,7 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterable
 from contextlib import contextmanager, nullcontext
 from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence
 
@@ -37,23 +37,21 @@ role_grants_lock = threading.RLock()
 
 
 @contextmanager
-def write_scope():
-    """Lock grants before serializing SQLite writers, including other processes."""
-    with role_grants_lock, session_scope() as session:
-        begin_write(session)
-        yield session
+def write_scope(config: Mapping | None = None):
+    """Lock grants before serializing SQLite writers, including other processes.
 
-
-def confirm_configuration(session: Session, config: Mapping | None) -> None:
-    """First step of every write decided on `config`: raise ConfigurationChanged if it is outdated.
-
-    Runs inside the writer transaction, through the check the loaded configuration carries
-    (`config.load_config()`), so Access never reads the configuration here nor takes its lock
-    under the database writer. None and a plain dictionary carry no check: nothing to confirm.
+    `config` is what the write was decided on, as `config.load_config()` returned it. An outdated
+    one raises ConfigurationChanged before the block runs, and the one that passed stays the
+    current one until the commit. The order is grants lock, configuration lock, database writer:
+    a managed file is read again before the transaction, never inside it. None and a plain
+    dictionary carry no check: nothing to confirm.
     """
-    recheck = getattr(config, "recheck", None)
-    if recheck is not None:
-        recheck(session)
+    hold, recheck = getattr(config, "hold", nullcontext), getattr(config, "recheck", None)
+    with role_grants_lock, hold(), session_scope() as session:
+        begin_write(session)
+        if recheck is not None:
+            recheck(session)
+        yield session
 
 
 _CONFIGURATION_ATTEMPTS = 3
@@ -131,8 +129,7 @@ def validate_new_username(username: str) -> None:
 
 def stored_name_problem(name: str) -> str | None:
     """Return a diagnostic suffix for an existing role or issuer on a server database."""
-    # Resolving the default SQLite path can itself load config. Never initialize
-    # the engine from inside that load. Startup rechecks the effective names.
+    # Never connect from inside a configuration load. Startup rechecks the effective names.
     engine = database._engine
     if engine is None or engine.dialect.name == "sqlite":
         return None
@@ -143,20 +140,24 @@ def stored_name_problem(name: str) -> str | None:
     return None
 
 
-def startup_roles() -> list[dict]:
-    """Resolve the dialect outside publication locks, then check the effective startup snapshot."""
-    from another_s3_manager.config import StoredNameInvalid, load_config
+def check_startup_names(role_names: Iterable[str] = ()) -> None:
+    """Resolve the dialect outside publication locks, then check the issuer and these role names against it."""
+    from another_s3_manager.config import StoredNameInvalid
 
     database.get_engine()
-    # OIDC_ISSUER comes from the environment only. Check it before loading
-    # config.json so invalid file content cannot hide the stored-name limit.
     if problem := stored_name_problem(os.environ.get("OIDC_ISSUER", "")):
         raise StoredNameInvalid(f"OIDC_ISSUER {problem}")
-    roles = load_config(force_reload=True).get("roles", [])
-    for role in roles:
-        name = role.get("name")
+    for name in role_names:
         if isinstance(name, str) and (problem := stored_name_problem(name)):
             raise StoredNameInvalid(f"Role name {problem}")
+
+
+def startup_roles() -> list[dict]:
+    """Check the effective startup snapshot against what the database can store."""
+    from another_s3_manager.config import load_config
+
+    roles = load_config(force_reload=True).get("roles", [])
+    check_startup_names(role.get("name") for role in roles)
     return roles
 
 
@@ -465,8 +466,7 @@ def reset_admin_password(new_password_hash: str, *, config: Mapping | None = Non
 
     Returns "updated" or "created".
     """
-    with write_scope() as session:
-        confirm_configuration(session, config)
+    with write_scope(config) as session:
         admin = session.execute(select(User).where(User.username == "admin")).scalar_one_or_none()
         if admin is None:
             _refuse_before_legacy_adoption(session)
@@ -825,8 +825,7 @@ def create_user(
     `config` is the configuration the grants and the password were checked against.
     """
     validate_new_username(username)
-    with write_scope() as session:
-        confirm_configuration(session, config)
+    with write_scope(config) as session:
         existing = session.execute(select(User).where(User.username == username)).scalar_one_or_none()
         if existing:
             raise ValueError(f"User {username} already exists")
@@ -862,8 +861,7 @@ def update_user(username: str, **kwargs: Any) -> Dict[str, Any]:
     `config` is the configuration the changes were checked against, if any.
     """
     config = kwargs.pop("config", None)
-    with nullcontext(kwargs.pop("_session")) if "_session" in kwargs else write_scope() as session:
-        confirm_configuration(session, config)
+    with nullcontext(kwargs.pop("_session")) if "_session" in kwargs else write_scope(config) as session:
         user = session.execute(select(User).where(User.username == username)).scalar_one_or_none()
         if not user:
             raise ValueError(f"User {username} not found")

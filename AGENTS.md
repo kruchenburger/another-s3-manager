@@ -41,15 +41,17 @@ from the workspace root when shared tooling is required.
   Disabled callbacks and callbacks after console local recovery mutate nothing.
 - All config publishers and callback commits use lock order role_grants_lock →
   config lock → database writer lock. No external API or password hashing work under publication locks.
-  Every Access write decided on the configuration calls `users.confirm_configuration(session, config)`
-  first in its writer transaction and runs inside `access.retry_on_configuration_change` (three
-  attempts, then `ConfigurationChanged`: 503 / MCP `CONFIG_UNAVAILABLE`, nothing written). The check
-  takes no lock. Token exchange, code redemption and hashing stay outside the repeated part.
-  An invalid config file is never applied, and every operation that reads config,
+  Every Access write decided on the configuration opens `users.write_scope(config)` with that
+  snapshot and runs inside `access.retry_on_configuration_change` (three
+  attempts, then `ConfigurationChanged`: 503 / MCP `CONFIG_UNAVAILABLE`, nothing written). The scope
+  compares a managed file with the snapshot before its transaction starts and holds the config lock
+  through the commit; the stored generation is compared inside the transaction.
+  Token exchange, code redemption and hashing stay outside the repeated part.
+  An invalid managed file is never applied, and every operation that reads config,
   including sign-in, is refused until it is fixed. Every web route and every `/mcp`
   request answers 503 with the reason; an MCP tool that reads it fails with
-  `CONFIG_INVALID` and the same reason. `ConfigUnavailable` (stored configuration) is a
-  `ConfigInvalid` whose 503 detail is `{code, message}` with a fixed text.
+  `CONFIG_INVALID` and the same reason. The 503 detail is
+  `{code, message}`; `ConfigUnavailable` (stored configuration) is a `ConfigInvalid` with a fixed text.
   `ConfigInvalid` is not a `ValueError`, and
   adapter catch-alls call `config.reraise_config_invalid` first. Returned snapshots
   cannot mutate the shared cache. Partial nested saves preserve security
@@ -117,8 +119,8 @@ from the workspace root when shared tooling is required.
   `EMAIL_LINKING_OFF`, `SSO_NOT_CONFIGURED`, `ADMIN_NEEDS_MERGE`,
   `LINK_EMAIL_PENDING`, `LINK_EMAIL_IN_USE`, `NOT_LINKED`,
   `LOCAL_LOGIN_UNAVAILABLE` (409); `INVALID_LINK_DAYS`, `INVALID_LINK_EMAIL`
-  (422). Pre-linking needs `auth.oidc.email_linking: true`, which is
-  file-managed (web saves keep it and refuse a change); admins link by merge
+  (422). Pre-linking needs `auth.oidc.email_linking: true`, which only the
+  operator changes (web saves keep it and refuse a change); admins link by merge
   only. `users.count_enabled_local_admins` and `users.become_local` are shared
   with console recovery. Mapping rules accept boolean `admit`;
   `access.rule_has_effect` (admin, roles or admit) is the one "rule has an
@@ -142,7 +144,7 @@ from the workspace root when shared tooling is required.
 - `mcp_oauth` keys: `enabled`, `clients_allowed` (`known`/`any`/`configured`),
   `trusted_client_hosts`, `clients[]` (`adm_…`), `grant_days` (1–30, 7, a hard
   limit from approval), `access_token_minutes`, `recent_sign_in_minutes`,
-  `allow_admin_accounts`, `personal_tokens`. File-managed; `MCP_OAUTH_ENABLED`
+  `allow_admin_accounts`, `personal_tokens`. Operator-only; `MCP_OAUTH_ENABLED`
   overrides `enabled`. Enabled needs `PUBLIC_URL`: https, plain http only on
   `localhost`/`127.0.0.1`/`[::1]`; every emitted URL comes from it.
 - Off (or `mcp_enabled=false`) keeps grants: `/mcp` refuses them, refresh answers
@@ -172,10 +174,10 @@ another-s3-manager/
 │       ├── access/          # Access context: authentication, repositories and access policies
 │       ├── storage/          # Storage context: path/prefix, upload/TTL/limit, listing-pagination rules (pure)
 │       ├── accounts/         # Accounts context: s3manager env → roles, role-setting validation (pure)
-│       ├── configuration/    # Configuration context: document formats and rules, key and protected values, config.json load/save, publication
+│       ├── configuration/    # Configuration context: document formats and rules, key and protected values, the managed file, the stored configuration, startup import, console
 │       ├── main.py          # FastAPI app, API endpoints
 │       ├── auth.py           # Web auth dependencies and compatibility exports
-│       ├── config.py         # Configuration facade: cached state, env roles, setting resolvers
+│       ├── config.py         # Configuration facade: the authority in use, env roles, setting resolvers
 │       ├── constants.py      # App constants, paths
 │       ├── database.py       # SQLAlchemy engine + session_scope()
 │       ├── models.py         # ORM models (User, Role, Ban)
@@ -216,7 +218,7 @@ call it and translate its error.
   raises `AccessDenied(code, message)` (a `PermissionError` subclass), `__init__.py` is the
   public API. Adapters map `AccessDenied.code` to their own answer in one table each.
   A bucket list means one thing in `policies.py`: missing or `null` is every bucket, a list is its members, `[]` is
-  none (`allows_no_bucket`). `config.json` keeps its 1.x meaning because the snapshot turns its `[]` into `null`.
+  none (`allows_no_bucket`). Only a file without `schema_version` has the 1.x meaning: reading it turns its `[]` into `null`.
   `list_buckets_for_role` answers `[]` for a No buckets role without calling S3. Only a role that
   `allows_every_bucket` may ask S3 for all names; `Attempt.check` repeats that (`every_bucket`) before each request.
 - `storage/` — path and prefix rules (`paths.py`: object key, folder prefix, delete
@@ -242,18 +244,18 @@ call it and translate its error.
   refused, by mode only) and KMS key ID redaction (`redact_kms_key_ids`).
   `config.resolve_role_encryption` is the only environment read: an env role reads
   `SSE_KEY`, a file role only `ASM_SSE_KEY_<ROLE>` (`storage.sse_key_env_for` and `check_key_variable`; names without
-  A-Z/0-9 and two SSE-C roles on one variable are refused). A file role whose variable is set
-  is operator-managed: `config.check_sse_managed_roles` refuses web saves that create it or
-  change anything but description, buckets and `allow_delete` (422; load is unaffected), and
-  `GET /api/config` marks it `sse_key_from_env`; the SPA sends such a role back exactly as
-  received plus the three editable fields (`managedRoleEdit`). Connection flags compare as the
+  A-Z/0-9 and two SSE-C roles on one variable are refused). A stored SSE-C role gets its key only after
+  the operator approved its exact connection (`asm config approve-sse`; the import approves what 1.x already
+  used), and the web may then change only its description, buckets and `allow_delete` (`CONFIG_OPERATOR_ONLY`).
+  A managed file is the operator's own, so its roles need no approval. Connection flags compare as the
   client reads them (`storage.parse_client_bool`). Startup logs one INFO line per SSE-C role
   with its type, key variable and endpoint host: before setting `ASM_SSE_KEY_<ROLE>`, check
-  that role's endpoint in config.json — a role created in the UI may point anywhere. A missing key never stops the instance: save,
+  that role's endpoint. A missing key never stops the instance: save,
   reload and startup accept it (startup logs one WARNING per role, `config.missing_sse_keys`)
-  and that role alone refuses its S3 requests. Unsafe or malformed setups (HTTP, certificate
+  and that role alone refuses its S3 requests. In a stored configuration a key of the wrong length costs only
+  its role too. In a managed file unsafe or malformed setups (HTTP, certificate
   checks off, wrong key length, collisions, invalid values) stop startup
-  (`refuse_invalid_role_encryption`, CRITICAL + exit 1). `config.require_role_presign_allowed` is the one presign entry point
+  (`configuration.check_managed_roles`, CRITICAL + exit 1, before the schema changes). `config.require_role_presign_allowed` is the one presign entry point
   (web `/api/me`, the presign route, MCP). `s3_client` applies the parameters with one
   botocore `provide-client-params` handler per client and scrubs KMS key IDs from error
   responses in an `after-call` handler; `verify=None` when checks are on, so `AWS_CA_BUNDLE`
@@ -301,21 +303,40 @@ call it and translate its error.
   `AbortMultipartUpload` adds a note about the parts left behind. Clients are cached per role under
   (authority, target), built and probed under a per-key lock only, and stored only if no clients were
   dropped meanwhile and their configuration is still in use.
-- `configuration/` — loading, updating and publishing the configuration. `document.py` holds the
-  pure rules over a document: what a save may omit (`merge_update`, stored secrets and role
-  security fields), what it may not change (`mcp_oauth`, `email_linking`, environment roles),
-  the overlay and strip of environment roles, and `prepare_update` against an old document.
-  `service.py` loads and caches `config.json`, saves it atomically, gives the locked
-  `security_snapshot` and publishes an update (`publish_update`: prune added names, save, prune
-  removed names, under `access.role_grants_lock`). `config.py` is the facade every other module
-  calls. It keeps the state (`CONFIG_FILE`, the cache and its lock), file defaults and
-  migration, environment roles, and the limit, TTL, encryption (including
-  `check_sse_managed_roles`), endpoint-policy and base-path resolvers. It passes itself to
+- `configuration/` — the one home of the configuration. Its authority is recorded once, in the control row of
+  `app_config`: `database` (the document row; the web and `asm config` change it) or `managed` (the operator's
+  file, followed while ASM runs and never written). Nothing falls back from one to the other.
+  `bootstrap.py` decides at startup: `choose_mode` is the whole state table over `ASM_CONFIG_MODE`, the
+  recorded mode and the state of the file. `check` runs before the schema changes, against the control record
+  that is there or that the upgrade will write (`schema.startup_control`): it reads the file, the key source and the
+  roles of a managed file, and creates a key the import will need, so that what it refuses leaves 1.8 startable. It is
+  the `preflight` of `schema.ensure_schema`, on a server under the migration lock that the upgrade holds too: a
+  catalog another process is still creating is never judged, and the schema never changes without the check.
+  A refusal goes through `main._refuse_start`, which names the way back to 1.8 as the database is now: the
+  downgrade, with `prepare-rollback` first once a configuration is adopted, and nothing once the first start has completed (the
+  imported file retired and the accounts adopted) or on an installation that began with 2.0.
+  `activate` records the first authority and imports a 1.x file in one transaction;
+  `retire_source` renames the file after the accounts are adopted too (a read-only one is recorded as `kept` and
+  never touched). The file inside the package is only the source of a first adoption, which the control record
+  remembers (`package-file`); `config.follow_source` then switches to the configured path, except for a managed
+  installation that has no other file; `activate` forgets the package file once a usable one is configured.
+  Every step may run again after an interruption, and an initialized configuration is never imported over.
+  An import keeps every grant.
+  `source_file.py` reads and classifies the file (missing, unreadable, read-only, writable are four different
+  states) and retires exactly the imported content to `*.migrated.bak`, 0600, never over an older backup.
+  `document.py` holds the pure rules over a document: what a save may omit (`merge_update`, stored secrets and
+  role security fields), what it may not change, the overlay and strip of environment roles, and
+  `prepare_update` against an old document. `service.py` holds `load_managed` (a file that can't be used
+  withdraws the settings until it is corrected), `DatabaseConfiguration` and `Console`.
+  `config.py` is the facade every other module calls. It keeps which authority is followed, the managed file's
+  cache and its lock, defaults and 1.x normalization, environment roles, and the limit, TTL, encryption,
+  endpoint-policy and base-path resolvers. It passes itself to
   `configuration/` as the injected dependency: a name that `ConfigurationFile` or
   `UpdateEnvironment` lists takes effect there when replaced on `config`, other names do not; never import `config` from `configuration/`. `document.py`
   gets the Access rules the same way, because importing Access would reach the database.
-- `load_config()` returns a `Snapshot`: a private dict that knows its authority (`file` plus a
-  process-local revision, or `database` plus the stored generation) and its `recheck(session)`.
+- `load_config()` returns a `Snapshot`: a private dict that knows its authority (`managed` plus a
+  process-local revision, or `database` plus the stored generation), its `hold()` (a managed file is compared
+  again before the transaction) and its `recheck(session)`; `users.write_scope(config)` uses both.
   Pass it on as it is to the Access write that depends on it; a rebuilt plain dict confirms nothing.
   `config.operation()` is one operation boundary: an HTTP request (`_ConfigurationOperation`, outside
   every other middleware but the base path), an MCP tool call (`_tool_call`), a console recovery
@@ -325,12 +346,11 @@ call it and translate its error.
   stored generation with the cached one, so an unchanged configuration is neither validated nor
   copied. It shares its content with the cache: never change what it returns. With
   `users.get_user_by_id` (one statement) it is the whole cost of a check;
-  `tests/test_storage_attempts.py` counts the statements, loads and copies. `config.json` is never
+  `tests/test_storage_attempts.py` counts the statements, loads and copies. A managed file is never
   pinned: an edit is visible on the next load, also inside an operation.
-- `configuration/` also holds the building blocks of the 2.0.0 database configuration. The server
-  does not select them yet: `config._database_configuration` is None, `config.json` is the only
-  authority and 1.x behaviour is unchanged. `service.DatabaseConfiguration` reads, caches and
-  publishes the rows of `app_config`; `publish` is the only writer. Under role_grants_lock → config
+- `service.DatabaseConfiguration` reads, caches and
+  publishes the rows of `app_config`; `publish` is the only writer of a change, `initialize` the only one of a first
+  authority. Under role_grants_lock → config
   lock → writer: generation, actor, document, grant pruning, both rows, one commit. It derives added and
   removed role names itself and prunes their grants and SSO rule references; a preparation can't skip that.
   The snapshot and the S3 clients switch after the commit, one switch at a time and only to the stored
@@ -357,8 +377,8 @@ call it and translate its error.
   `document.shown_endpoint`, never raw. Codes are in `DocumentError`;
   an `OperatorRefusal` carries its whole console message. A file replaces the configuration as a whole,
   but a secret it omits, blanks or redacts is kept for the role of the same name; `set` takes only
-  `settable_paths()`. `${NAME}` is allowed in the credential fields of a managed file only. Until
-  adoption every change is refused on an `uninitialized` control row. Output files are new, 0600 and
+  `settable_paths()`. `${NAME}` is allowed in the credential fields of a managed file only. Before
+  the first start recorded an authority every change is refused. Output files are new, 0600 and
   fsynced.
 - Boundaries are enforced by import-linter (`[tool.importlinter]` in `pyproject.toml`,
   `uv run lint-imports`, also in CI): adapters (`main`, `mcp_server`,
@@ -377,14 +397,14 @@ call it and translate its error.
   `configuration-document-pure` (no ORM, file access, Access or framework, directly or
   through another module) and `configuration-protection-isolated` (no adapter, ORM, S3 client,
   stateful module or framework; it may create the key file through `secret_files`).
-- Config update has one entry point, `config.prepare_config_update(new, old)`: it validates a
-  POST against one snapshot and raises `ConfigUpdateError(status, message)`; `apply_config_update`
-  (`configuration.publish_update`) runs it under `access.role_grants_lock` with grant pruning, save and client-cache clearing.
-  The web route only maps the error. Role-name rules, `validate_role_definition` and
+- A save has one entry point, `config.publish_web_update(new, actor=, expected_generation=)`: `CONFIG_MANAGED`
+  in managed mode, else `DatabaseConfiguration.publish_web`, which validates the POST with
+  `document.prepare_web_publication` inside the publication. It raises `ConfigUpdateError(status, message)` or a
+  `DocumentError` code; the web route only maps them. Role-name rules, `validate_role_definition` and
   `validate_allowed_buckets` live in `accounts/roles.py`, with `require_connection_fields` (what the S3 client
   can't be built without; the client calls it) and `role_definition_problem` (why a stored role can't be used). A role's `allowed_buckets` must be a
   list of bucket names or `null` (names trimmed and lowercased; duplicates and invalid names
-  refused): 422 on save, `ConfigInvalid` (503) when `config.json` holds a bad value.
+  refused): 422 on save, `ConfigInvalid` (503) when a managed file holds a bad value.
 - `accounts/` owns the s3manager environment parser (`s3manager_env.py`, ASM-62): the
   cloudlena/s3manager `S3_<n>_*` / unnumbered variables become role dicts plus startup
   warnings and refusals (exit 1, CRITICAL naming the variable). `SSE_TYPE`/`SSE_KEY` map onto
@@ -397,7 +417,7 @@ call it and translate its error.
   refuses edits to them (422) and excludes them from grant pruning
   (`role_name_changes`); a same-name file role is `ConfigInvalid` except the untouched
   `Default` placeholder, which yields. Env roles are read-only, never persisted (secrets
-  stay in env and memory: not in config.json, export, `GET /api/config` or logs), and
+  stay in env and memory: not in the database, export, `GET /api/config` or logs), and
   `GET /api/config` marks them `managed_by_env`. In compat mode startup also refuses the
   built-in default admin password (`access.admin_password_is_default`).
 - Role-grant pruning has one home, `access.prune_role_grants_in_transaction(session, names)`: it
@@ -414,8 +434,10 @@ call it and translate its error.
   thin adapter test (`tests/test_web_storage_adapters.py`, `tests/test_mcp_storage_adapters.py`).
   s3manager env rules once in `tests/accounts/test_accounts_s3manager_env_*`, publication in
   `tests/test_config_env_roles.py`, adapters in `tests/test_web_env_roles_adapters.py` and
-  `tests/test_mcp_env_roles.py`; Configuration boundaries, formats, protection, publisher and snapshots in
-  `tests/configuration/`, the `asm config` commands in `tests/test_cli_config.py`; what a lost race with a publication does to each Access write in
+  `tests/test_mcp_env_roles.py`; Configuration boundaries, formats, protection, publisher, snapshots, the managed file and the first start
+  (`test_bootstrap.py`: every startup state and interruption) in
+  `tests/configuration/`, whole server starts in `tests/test_startup_configuration.py`. Tests follow a managed
+  file unless they ask for the `stored_settings` fixture or a `DatabaseStore`; the `asm config` commands in `tests/test_cli_config.py`; what a lost race with a publication does to each Access write in
   `tests/access/test_access_configuration_races.py` (both authorities, `stored_config.before_write`);
   changes during an S3 operation in `tests/test_storage_attempts.py` (scripted transport, no network);
   `tests/conftest.py` clears every s3manager variable.
@@ -424,7 +446,7 @@ call it and translate its error.
 
 - SQLite remains the default. PostgreSQL 15+ (UTF8) and MySQL 8.4+ (InnoDB,
   page size at least 16384) are opt-in. MariaDB is unsupported. Run one
-  instance per database. Config and the generated JWT secret stay in DATA_DIR.
+  instance per database. The configuration key (`config.key`) and the generated JWT secret stay in DATA_DIR.
 - Startup and `asm db migrate` share `schema.ensure_schema()`. By default it
   upgrades SQLite through Alembic (already at head: a check without the writer lock). Server startup
   uses a dedicated NullPool connection and a 60-second migration lock.
@@ -443,9 +465,10 @@ call it and translate its error.
   test compares the models with the revision chain. PR CI checks rollback
   on the same volume to the newest published non-prerelease `vX.Y.Z`
   release (`scripts/ci/previous_release.py`, override `ROLLBACK_BASE`),
-  seeded by `scripts/ci/rollback-fixture.py`, with configuration stored and changed in the
-  database (`scripts/ci/rollback-stored-config.py`, `asm config`), and the documented config
-  transform `scripts/ci/rollback_config_transform.py`.
+  seeded by `scripts/ci/rollback-fixture.py`, with a setting and a credential changed in the stored configuration
+  (`scripts/ci/rollback-edit-config.py`, `asm config`) and the file that `asm config prepare-rollback` writes.
+  `scripts/ci/upgrade-check.sh` starts this version on the data of 1.8.0 by changing only the image, on a read-only
+  file and on an empty volume.
 - Access returns stored grants in Unicode code-point order. With no valid
   explicit default the first available grant wins. Admins keep config order.
   New usernames and new file role names saved through the web API are limited
@@ -463,13 +486,13 @@ call it and translate its error.
   `asm_test_` database. The `db_engine` job clears its data between tests and
   creates separate temporary databases for schema and lock checks.
   Mark pure and SQLite-specific cases in those files with `sqlite_only`.
-- Tables: `users`, `user_roles` (junction), `bans` (FK → users with CASCADE), `api_tokens` (FK CASCADE → users; stores SHA-256 hash of plaintext token, `is_read_only`, `max_read_bytes`, `revoked_at`), `user_identities`, `oidc_login_transactions`, `oauth_grants` (1.8.0, FK CASCADE → users; MCP apps connected through OAuth, refresh tokens stored only as SHA-256 hashes; never copied by `asm db copy`), `app_config` (dormant: the control row id=0 only, the document row id=1 is written by tests until the database mode is selectable; `config.json` stays the configuration authority)
+- Tables: `users`, `user_roles` (junction), `bans` (FK → users with CASCADE), `api_tokens` (FK CASCADE → users; stores SHA-256 hash of plaintext token, `is_read_only`, `max_read_bytes`, `revoked_at`), `user_identities`, `oidc_login_transactions`, `oauth_grants` (1.8.0, FK CASCADE → users; MCP apps connected through OAuth, refresh tokens stored only as SHA-256 hashes; never copied by `asm db copy`), `app_config` (the control row id=0: mode, origin, imported source, downgrade mark; the document row id=1 in database mode only)
 - Users additionally store `auth_source`, `is_disabled`, `auth_generation`, `session_epoch`, nullable `sso_authz_valid_until` and nullable `mapping_mode_applied` (`sync`/`initial`). Applied-sync freshness and login-applied mode transitions are enforced by Access.
 - Generation storage stays nullable for N-1-shaped inserts. New users get a random generation; a legacy NULL is materialized atomically before a Principal is returned.
 - Identity links have unique issuer/subject and user/issuer constraints with user-delete cascade. The login ledger stores only SHA-256 hashes of consumed states and timestamps. Under the writer lock, consumption rechecks expiry, purges at most 100 expired hashes, and accepts a state once by updating an unconsumed legacy row or inserting an absent hash. Starts write no row.
 - Access uses `write_scope()` for dependent writes, including token creation, edits and revocation, grant pruning and the lazy admin seed (hash first, recheck emptiness under lock). `touch_last_used` remains a single conditional update. The login window lock covers only in-memory changes. `ban_user` checks the current account and admin exemption under the writer lock. It and `unban_user` remove expired rows. `load_bans` and `check_ban` only read active bans. Bulk `save_bans` is for compatibility callers.
 - Migration `c200a001` follows `c180a001` and adds `app_config` with its control row (`control_record.py` owns the format: mode, upgrade origin, downgrade mark). The origin (`fresh`, `legacy-database`, `legacy-sqlite-files`) is classified by `schema.py` before migrating, passed as the Alembic attribute `app_config_origin`, committed before the revision row moves and never overwritten. Without the attribute the revision refuses a database with accounts or a leftover table and records `fresh` otherwise. A leftover `app_config` (MySQL commits each DDL) is reused only with the exact shape and no document, else refused and never dropped.
-- Leaving `c200a001` is a protocol in `schema._leave_app_config`, each step its own commit: check the export and mark the control row with the target under the common writer lock, move revision by revision (`app_config` kept), check the catalog, drop `app_config` last. Every start, `asm db status` and `asm db migrate` refuse a marked table; rerunning the downgrade resumes it. A missing `oauth_grants` at `c180a001` is recoverable only with the mark `c131a001`; otherwise it is damage. A new downgrade target belongs in `control_record.DOWNGRADE_TARGETS`. With stored configuration (or managed mode) every run, a resumed one too, first needs `--config-file`: `Console.require_rollback_export` compares it as JSON with the 1.8 form of what the database holds, read through the downgrade's own connection. Startup refuses stored configuration (settings still come from `config.json`), while `asm db status`, `asm db migrate` and `asm db copy` work.
+- Leaving `c200a001` is a protocol in `schema._leave_app_config`, each step its own commit: check the export and mark the control row with the target under the common writer lock, move revision by revision (`app_config` kept), check the catalog, drop `app_config` last. Every start, `asm db status` and `asm db migrate` refuse a marked table; rerunning the downgrade resumes it. A missing `oauth_grants` at `c180a001` is recoverable only with the mark `c131a001`; otherwise it is damage. A new downgrade target belongs in `control_record.DOWNGRADE_TARGETS`. With stored configuration (or managed mode) every run, a resumed one too, first needs `--config-file`: `Console.require_rollback_export` compares it as JSON with the 1.8 form of what the database holds, read through the downgrade's own connection.
 - Migration `c180a001` follows `c131a001` and only adds `oauth_grants`; its downgrade drops that table and nothing else (`asm db downgrade --to c131a001`, required before starting 1.7.x on the same data).
 - Migration `c131a001` follows `35173f08b83b`. Downgrade is test/dev-only and loses the new security fields, identities and ledger. Both 1.5.0 and 1.4.2 use `c131a001` on SQLite. Rolling back between these images needs no schema downgrade. After serving users on a server database, restoring old SQLite can restore revoked access. Keep ASM closed to users until access is reviewed.
 - Module: `database.py` (engine + `session_scope()`), `models.py` (ORM)
@@ -509,8 +532,8 @@ out of shell history. The source must be at this version's revision.
 Confirm the destination and counts interactively or pass `--yes` (required
 without a TTY). A nonempty target requires `--replace`, which deletes the
 six data tables' rows in the same transaction as the verified copy. The
-`app_config` rows travel with the data, byte for byte: a target holding only its own
-dormant control row counts as empty. Stored configuration is copied only with a key that
+`app_config` rows travel with the data, byte for byte: a target holding only an
+uninitialized control row counts as empty. Stored configuration is copied only with a key that
 opens it (it may hold roles nobody can use: warnings), and a replaced one is named by mode
 and generation in the confirmation. Schema
 creation is separate, so a failed copy can leave an empty schema.
@@ -519,8 +542,7 @@ Start ASM with the target database selected. Keep the JWT secret, `DATA_DIR`,
 See [database setup](docs/database.md) for the `docker/docker-compose.postgres.yml`
 and `docker/docker-compose.mysql.yml` overlays, secret files and recovery steps.
 
-Configuration commands (2.0.0). They work on an initialized database; before that only `status`,
-`validate` and `export` do anything. Same exit codes; 2 also for a missing `--yes` without a TTY.
+Configuration commands. Before the first start of 2.0 only `status`, `validate` and `export` do anything. Same exit codes; 2 also for a missing `--yes` without a TTY.
 The first six are safe while ASM runs, the others need it stopped.
 
 ```bash
@@ -664,23 +686,10 @@ locally, start an extra MinIO sidecar alongside the app:
 # Bring up app + MinIO + auto-seeded e2e-test bucket
 docker compose -f docker-compose.yml -f docker/docker-compose.minio.yml up --build -d
 
-# One-time: register the MinIO-e2e role in data/config.json (or via the admin UI)
-docker compose exec -T app python -c "
-import json
-from another_s3_manager.config import load_config, save_config
-cfg = load_config(force_reload=True)
-if not any(r['name'] == 'MinIO-e2e' for r in cfg.get('roles', [])):
-    cfg.setdefault('roles', []).append({
-        'name': 'MinIO-e2e',
-        'type': 's3_compatible',
-        'access_key_id': 'minioadmin',
-        'secret_access_key': 'minioadmin',
-        'endpoint_url': 'http://minio:9000',
-        'addressing_style': 'path',
-        'allowed_buckets': ['e2e-test'],
-    })
-    save_config(cfg)
-"
+# One-time: add the role in Admin → Roles. MinIO has a private address, so a new
+# installation needs ASM_ALLOWED_STORAGE_ORIGINS=http://minio:9000 in .env first.
+#   name MinIO-e2e, type S3-compatible, endpoint http://minio:9000, path addressing,
+#   access key minioadmin / minioadmin, selected bucket e2e-test
 
 # Run the two specs
 cd frontend && npx playwright test upload-delete.spec.ts special-chars.spec.ts
@@ -739,7 +748,7 @@ Version is derived from git tag via `APP_VERSION` env var. In local development 
 
 Release playbook: the PR rollback job tests the previous release automatically.
 A release that adds stored state adds its rows to `scripts/ci/rollback-fixture.py`
-(and extends the config transform if old releases refuse new keys). A release
+(and extends `asm config prepare-rollback` if old releases refuse new keys). A release
 that adds a revision sets `ROLLBACK_DB_REVISION` (the rollback step's env in
 `ci.yml`) to the previous release's schema head; the job downgrades to it with
 the current image before starting the previous one. A release
@@ -756,42 +765,48 @@ a release's docs, run the Docs workflow manually with its tag.
 
 ## Environment Variables
 
-| Variable                          | Required | Default                                 | Description                                                                                                                                                                                             |
-| --------------------------------- | -------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `JWT_SECRET_KEY`                  | No       | generated                               | JWT signing secret. Unset: generated once into `<DATA_DIR>/jwt_secret` (0600, WARNING names the file); an explicit value always wins                                                                    |
-| `PORT`                            | No       | `8080`                                  | Server port                                                                                                                                                                                             |
-| `UVICORN_HOST`                    | No       | `0.0.0.0`                               | Server bind address                                                                                                                                                                                     |
-| `LOG_LEVEL`                       | No       | `info`                                  | Logging level                                                                                                                                                                                           |
-| `ADMIN_PASSWORD`                  | No       | `change_me_pls`                         | Admin password — seeds `admin` on first boot, re-applied on every restart while the env still governs it (see README "Admin password lifecycle")                                                        |
-| `ADMIN_PASSWORD_FORCE`            | No       | unset                                   | One-shot override: `1`/`true`/`yes` forces `ADMIN_PASSWORD` to overwrite the admin password (even if set via UI/CLI) and hands governance back to the env. Remove after use                             |
-| `JWT_ACCESS_TOKEN_EXPIRE_MINUTES` | No       | `180`                                   | JWT expiration (minutes)                                                                                                                                                                                |
-| `DISABLE_DELETION`                | No       | `false`                                 | Disable file deletion                                                                                                                                                                                   |
-| `MAX_FILE_SIZE`                   | No       | `104857600`                             | Max upload file size (bytes, 100MB)                                                                                                                                                                     |
-| `MOVE_MAX_OBJECTS`                | No       | `50000`                                 | Maximum unique objects per move; config `move_max_objects` overrides the environment. Enumeration stops immediately above this limit.                                                                   |
-| `PRESIGNED_URL_DEFAULT_TTL`       | No       | `3600`                                  | Default presigned-URL lifetime (seconds). Overridable per link up to the max.                                                                                                                           |
-| `PRESIGNED_URL_MAX_TTL`           | No       | `604800`                                | Max presigned-URL lifetime (seconds; 7-day SigV4 ceiling). Requests above this are rejected (400).                                                                                                      |
-| `ENABLE_LAZY_LOADING`             | No       | `true`                                  | Enable lazy loading for file lists                                                                                                                                                                      |
-| `AWS_REGION`                      | No       | from env                                | Default AWS region                                                                                                                                                                                      |
-| `S3_FILE_MANAGER_CONFIG`          | No       | `./data/config.json`                    | Path to config file (under DATA_DIR by convention)                                                                                                                                                      |
-| `DATA_DIR`                        | No       | `./data` (native), `/app/data` (Docker) | Data dir (SQLite DB + runtime data)                                                                                                                                                                     |
-| `DATABASE_URL`                    | No       | unset                                   | SQLite file, PostgreSQL 15+ or MySQL 8.4+ URL. Unset or empty uses SQLite at `<DATA_DIR>/another_s3_manager.db`. An invalid URL stops startup.                                                          |
-| `DATABASE_URL_FILE`               | No       | unset                                   | Path of a file holding the URL (Docker/Kubernetes secret). Wins over `DATABASE_URL`. Trailing newline removed. An empty or unreadable file stops startup.                                               |
-| `ASM_DB_MIGRATE_ON_START`         | No       | `true`                                  | `false`: startup never creates or upgrades the schema, on any engine. It checks the schema and refuses to start unless it is up to date. Only `true` and `false` are accepted.                          |
-| `SQLITE_JOURNAL_MODE`             | No       | `wal`                                   | SQLite journal mode (`wal`/`delete`). WAL removes reader/writer blocking but needs real POSIX locking + mmap; set `delete` if `DATA_DIR` is on NFS/SMB or a Docker Desktop bind mount on Windows/macOS  |
-| `COOKIE_SECURE`                   | No       | `true`                                  | `Secure` flag on auth cookie. MUST be `false` on local HTTP, else browser drops the cookie                                                                                                              |
-| `LOG_FORMAT`                      | No       | `text`                                  | Log output format: `text` or `json` (structured, for log aggregators)                                                                                                                                   |
-| `ACCESS_LOG_EXCLUDE_PATHS`        | No       | `/,/health,/metrics`                    | Comma-separated paths whose successful (status < 400) `uvicorn.access` lines are dropped — silences health-check / uptime-monitor / Prometheus-scrape noise. Errors always logged; empty value logs all |
-| `METRICS_PASSWORD`                | No       | —                                       | Optional basic-auth password for `/metrics` (username `metrics`). If unset, endpoint is open                                                                                                            |
-| `S3MANAGER_COMPAT`                | No       | `auto`                                  | `auto` reads cloudlena/s3manager variables as read-only roles when an s3manager-specific one is set; `off` ignores them. Any other value stops startup                                                  |
-| `BASE_PATH`                       | No       | unset (root)                            | Serve under this path prefix, stripped or not by the proxy (`/teamx`). s3manager `ROOT_URL` is an alias while compat is active; both set and different, or an invalid value, stops startup              |
-| `MCP_OAUTH_ENABLED`               | No       | unset (file `mcp_oauth.enabled`)        | `true`/`false` only; overrides `mcp_oauth.enabled` in `config.json`. Enabled needs `PUBLIC_URL` (https, plain http only on loopback)                                                                    |
-| `ASM_ALLOWED_STORAGE_ORIGINS`     | No       | unset                                   | Unset or empty keeps compatible mode. Comma-separated origins or `none` enable strict checks on save and use. Proxied requests need a listed origin in strict mode.                                     |
-| `ASM_SSE_KEY_<ROLE>`              | No       | —                                       | SSE-C key (exactly 32 bytes) of the config.json role whose upper-cased name, other characters as `_`, is `<ROLE>`. Never stored or logged; renaming the role changes the variable                       |
+| Variable                          | Required | Default                                 | Description                                                                                                                                                                                                                             |
+| --------------------------------- | -------- | --------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `JWT_SECRET_KEY`                  | No       | generated                               | JWT signing secret. Unset: generated once into `<DATA_DIR>/jwt_secret` (0600, WARNING names the file); an explicit value always wins                                                                                                    |
+| `PORT`                            | No       | `8080`                                  | Server port                                                                                                                                                                                                                             |
+| `UVICORN_HOST`                    | No       | `0.0.0.0`                               | Server bind address                                                                                                                                                                                                                     |
+| `LOG_LEVEL`                       | No       | `info`                                  | Logging level                                                                                                                                                                                                                           |
+| `ADMIN_PASSWORD`                  | No       | `change_me_pls`                         | Admin password — seeds `admin` on first boot, re-applied on every restart while the env still governs it (see README "Admin password lifecycle")                                                                                        |
+| `ADMIN_PASSWORD_FORCE`            | No       | unset                                   | One-shot override: `1`/`true`/`yes` forces `ADMIN_PASSWORD` to overwrite the admin password (even if set via UI/CLI) and hands governance back to the env. Remove after use                                                             |
+| `JWT_ACCESS_TOKEN_EXPIRE_MINUTES` | No       | `180`                                   | JWT expiration (minutes)                                                                                                                                                                                                                |
+| `DISABLE_DELETION`                | No       | `false`                                 | Disable file deletion                                                                                                                                                                                                                   |
+| `MAX_FILE_SIZE`                   | No       | `104857600`                             | Max upload file size (bytes, 100MB)                                                                                                                                                                                                     |
+| `MOVE_MAX_OBJECTS`                | No       | `50000`                                 | Maximum unique objects per move; config `move_max_objects` overrides the environment. Enumeration stops immediately above this limit.                                                                                                   |
+| `PRESIGNED_URL_DEFAULT_TTL`       | No       | `3600`                                  | Default presigned-URL lifetime (seconds). Overridable per link up to the max.                                                                                                                                                           |
+| `PRESIGNED_URL_MAX_TTL`           | No       | `604800`                                | Max presigned-URL lifetime (seconds; 7-day SigV4 ceiling). Requests above this are rejected (400).                                                                                                                                      |
+| `ENABLE_LAZY_LOADING`             | No       | `true`                                  | Enable lazy loading for file lists                                                                                                                                                                                                      |
+| `AWS_REGION`                      | No       | from env                                | Default AWS region                                                                                                                                                                                                                      |
+| `ASM_CONFIG_MODE`                 | No       | `auto`                                  | `auto` follows the recorded mode; on the first start a read-only file means `managed`, anything else `database`. A value other than the recorded mode stops startup (`asm config switch-mode`)                                          |
+| `ASM_CONFIG_KEY`                  | No       | generated when needed                   | Fernet key(s) for stored credentials, the first one encrypts. Unset: `<DATA_DIR>/config.key` (0600). Back it up with the database                                                                                                       |
+| `ASM_CONFIG_KEY_FILE`             | No       | unset                                   | Path of a file holding the key(s). Wins over `ASM_CONFIG_KEY`. An unusable value or file stops startup in database mode                                                                                                                 |
+| `S3_FILE_MANAGER_CONFIG`          | No       | `./data/config.json`                    | Path to the configuration file: the source of the first import, or the authority in managed mode                                                                                                                                        |
+| `DATA_DIR`                        | No       | `./data` (native), `/app/data` (Docker) | Data dir (SQLite DB + runtime data)                                                                                                                                                                                                     |
+| `DATABASE_URL`                    | No       | unset                                   | SQLite file, PostgreSQL 15+ or MySQL 8.4+ URL. Unset or empty uses SQLite at `<DATA_DIR>/another_s3_manager.db`. An invalid URL stops startup.                                                                                          |
+| `DATABASE_URL_FILE`               | No       | unset                                   | Path of a file holding the URL (Docker/Kubernetes secret). Wins over `DATABASE_URL`. Trailing newline removed. An empty or unreadable file stops startup.                                                                               |
+| `ASM_DB_MIGRATE_ON_START`         | No       | `true`                                  | `false`: startup never creates or upgrades the schema, on any engine. It checks the schema and refuses to start unless it is up to date. Only `true` and `false` are accepted.                                                          |
+| `SQLITE_JOURNAL_MODE`             | No       | `wal`                                   | SQLite journal mode (`wal`/`delete`). WAL removes reader/writer blocking but needs real POSIX locking + mmap; set `delete` if `DATA_DIR` is on NFS/SMB or a Docker Desktop bind mount on Windows/macOS                                  |
+| `COOKIE_SECURE`                   | No       | `true`                                  | `Secure` flag on auth cookie. MUST be `false` on local HTTP, else browser drops the cookie                                                                                                                                              |
+| `LOG_FORMAT`                      | No       | `text`                                  | Log output format: `text` or `json` (structured, for log aggregators)                                                                                                                                                                   |
+| `ACCESS_LOG_EXCLUDE_PATHS`        | No       | `/,/health,/metrics`                    | Comma-separated paths whose successful (status < 400) `uvicorn.access` lines are dropped — silences health-check / uptime-monitor / Prometheus-scrape noise. Errors always logged; empty value logs all                                 |
+| `METRICS_PASSWORD`                | No       | —                                       | Optional basic-auth password for `/metrics` (username `metrics`). If unset, endpoint is open                                                                                                                                            |
+| `S3MANAGER_COMPAT`                | No       | `auto`                                  | `auto` reads cloudlena/s3manager variables as read-only roles when an s3manager-specific one is set; `off` ignores them. Any other value stops startup                                                                                  |
+| `BASE_PATH`                       | No       | unset (root)                            | Serve under this path prefix, stripped or not by the proxy (`/teamx`). s3manager `ROOT_URL` is an alias while compat is active; both set and different, or an invalid value, stops startup                                              |
+| `MCP_OAUTH_ENABLED`               | No       | unset (setting `mcp_oauth.enabled`)     | `true`/`false` only; overrides the `mcp_oauth.enabled` setting. Enabled needs `PUBLIC_URL` (https, plain http only on loopback)                                                                                                         |
+| `ASM_ALLOWED_STORAGE_ORIGINS`     | No       | unset                                   | Comma-separated origins or `none`: strict checks on save and use. Unset or empty: strict on a new installation, private addresses stay allowed with a warning on an upgraded one. Proxied requests need a listed origin in strict mode. |
+| `ASM_SSE_KEY_<ROLE>`              | No       | —                                       | SSE-C key (exactly 32 bytes) of the configured role whose upper-cased name, other characters as `_`, is `<ROLE>`. Never stored or logged; renaming the role changes the variable                                                        |
 
 ## Features
 
-The [storage endpoint policy](docs/endpoint-policy.md) covers file roles with
-`endpoint_url` even on read-only mounts. Environment roles are exempt.
+The [storage endpoint policy](docs/endpoint-policy.md) covers configured roles with
+`endpoint_url` in both modes. Environment roles are exempt. Without an explicit list a new
+installation is strict. An upgrade keeps private addresses through a signed exception in the
+stored document, until an `asm config apply` with `--endpoint-default strict`. In managed mode the recorded origin
+keeps them, and only `ASM_ALLOWED_STORAGE_ORIGINS` ends it.
 Accounts owns the rules. Config validates changes without DNS. The S3 client
 checks direct peers before TLS or request bytes and checks presigned hosts
 before returning links. Proxy and browser DNS decisions are outside ASM.
@@ -805,17 +820,17 @@ before returning links. Proxy and browser DNS decisions are outside ASM.
 - Logout always clears the ASM cookie. It does not revoke copied cookies, bump the epoch or sign out of the IdP.
 - Automatic refresh of expired credentials
 - Granular per-role, per-bucket access control
-- Role-level delete permission: a role with `"allow_delete": false` in `config.json` blocks deleting (file, folder, move, move cleanup, MCP `delete_file` / `copy_object(delete_source)`) for everyone using it, admins included; before every destructive S3 HTTP attempt (including SDK retries), Storage reloads config and the current user by id and rechecks role grants, bucket access and the deletion gate through Access (every other S3 request has the same recheck without the deletion gate, see Contexts). Absent = allowed; any non-boolean value = denied. Overwriting a key by upload/copy is not covered. `POST /api/config` keeps the flag when the body omits it
+- Role-level delete permission: a role with `"allow_delete": false` blocks deleting (file, folder, move, move cleanup, MCP `delete_file` / `copy_object(delete_source)`) for everyone using it, admins included; before every destructive S3 HTTP attempt (including SDK retries), Storage reloads config and the current user by id and rechecks role grants, bucket access and the deletion gate through Access (every other S3 request has the same recheck without the deletion gate, see Contexts). Absent = allowed; any non-boolean value = denied. Overwriting a key by upload/copy is not covered. `POST /api/config` keeps the flag when the body omits it
 - Brute-force defense: per-username ban (3 failed attempts → 1h ban). **Admins exempt** to avoid DoS on the predictable `admin` username — admin protection must come from deployment layer (see "Production deployment" in README). A ban answers exactly like a wrong password (401, same body, same hashing work via `passwords.verify_dummy_password`); only `as3m_auth_logins_total{result="banned"}` and the log tell them apart. `_login_attempts` is an LRU bounded at `MAX_TRACKED_LOGIN_USERNAMES`.
 - `must_change_password` is enforced server-side: `access.require_password_current` (one home) refuses the account with `PASSWORD_CHANGE_REQUIRED`; the web adapter (`auth.require_password_current`) opens only `GET /api/me` and `PUT /api/me/password` (logout needs no session), MCP bearer auth refuses existing tokens until the change (they are not revoked). `/api/me` carries `password_policy` for the change page.
 - `POST /api/login` and `POST /api/logout` depend on `auth.require_same_origin`: `Sec-Fetch-Site` decides when present (`same-origin`/`none`); else `Origin`/`Referer` must match the `Host` header (either scheme) or the `PUBLIC_URL` origin; no such header passes (non-browser clients). 403 `CROSS_SITE_REQUEST`.
 - No application-level IP rate limit. Production exposure expects an authenticated reverse proxy (Cloudflare Access, Tunnel, WAF) — that's the right layer for IP-based throttling.
 - Request bodies are bounded before any route parses them, with one routing table in `main.py` (`_has_dedicated_body_guard`): upload, `/mcp` POST and the move/folder/cleanup routes keep their own guards; `_RequestBodyLimit` caps every other body at 1 MiB (413). HTTP metrics label route-less requests `/mcp` or `<unmatched>`, never the concrete path.
 - React SPA at `/`: collapsible sidebar with role/bucket tree, file browser (table+grid toggle, sortable columns — name/size/modified, both views — hover actions, bulk delete, drag-drop upload, preview modal, New folder, Move to… with an optional new name, multi-select and drag-and-drop moves reported in one move tray — there is no separate Rename action by design, since a move is copy + delete); sorting by size/date on a large (truncated) folder loads the whole level first so the order is exact.
-- React admin pages on `/admin/*`: separate AdminLayout with grouped sidebar (ACCOUNTS: Users / Bans, INFRASTRUCTURE: Roles / Settings) reachable from "Admin Console" in UserMenu. Users page (CRUD + reset password + self-protect for delete/demote/reset). Bans page (view + unban). Roles page (table + create wizard with type-conditional credential fields + edit form, secret_access_key preserve-on-blank). Settings page (typed global settings with read-only k8s ConfigMap mode, MB↔bytes conversion preserves byte-precision when MB field unchanged). Backend endpoints unchanged from Phase 1; React pages reuse them via TanStack Query plus a small `update_user` self-demote guard.
+- React admin pages on `/admin/*`: separate AdminLayout with grouped sidebar (ACCOUNTS: Users / Bans, INFRASTRUCTURE: Roles / Settings) reachable from "Admin Console" in UserMenu. Users page (CRUD + reset password + self-protect for delete/demote/reset). Bans page (view + unban). Roles page (table + create wizard with type-conditional credential fields + edit form, secret_access_key preserve-on-blank). Settings page (typed global settings, read-only in managed mode, MB↔bytes conversion preserves byte-precision when MB field unchanged). Backend endpoints unchanged from Phase 1; React pages reuse them via TanStack Query plus a small `update_user` self-demote guard.
 - Self-service password change at `/change-password`: any authenticated user changes their own password via UserMenu → "Change password". Requires the current password (defence against stolen-cookie attacks) and rejects identical new password. Client-side validation: 8+ chars, confirm matches, current required.
 - **Admin password provenance**: `users.password_set_via` (`env`/`ui`/`cli`/`unknown`) tracks who last set the `admin` password. A startup hook (`sync_admin_password_from_env` in `users.py`) re-applies `ADMIN_PASSWORD` on every restart while the environment still governs it, but never overwrites a password set via the UI or the CLI. `ADMIN_PASSWORD_FORCE=1` is the one-shot override back to environment management. Break-glass reset: `docker compose exec app python -m another_s3_manager.reset_admin_password` (interactive prompt, or `--yes` + positional password for non-TTY use). See README "Admin password lifecycle".
-- **MCP server at `/mcp`** for AI agents (Claude Desktop, Cursor, Codex). Bearer auth via per-user MCP tokens; same role/permission model as web UI. `bucket_summary` tool gives agents a one-call bounded digest of any bucket (honest partial coverage on huge buckets); `list_files` page sizes are operator-bounded via `mcp_list_page_size`/`mcp_list_max_page_size`, the summary walk via `mcp_summary_max_keys`/`mcp_summary_prefix_scan_pages`; server-level instructions orient agents on connect (REST API is cookie-auth only — not usable with MCP tokens). `mcp_oauth.personal_tokens` (`all`/`admins`/`off`, default `all`; `access.pat_allowed` with `access.personal_tokens_policy`, the one rule) is checked on every PAT use (`PAT_NOT_ALLOWED`, HTTP 401 like every refused bearer: `mcp_server._BearerChallengeMiddleware` authenticates each `/mcp` request once through `access.authenticate_mcp_bearer` and answers `WWW-Authenticate`, with `resource_metadata` when `mcp_oauth.enabled`; the OAuth rules live in `access/oauth/`) and on create (403, owner of an admin issuance in the writer transaction); tokens are never revoked by it. `mcp_oauth` is file-managed: web saves keep it and refuse a change (422 `Set mcp_oauth in config.json`); a bad value is `ConfigInvalid`. Every HTML response sends `Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options: DENY` (one home: the `_anti_framing` middleware in `main.py`); `/login`, `/oauth/consent` and `/oauth/error` also `no-store` and `no-referrer`. Self-serve token management at `/api-tokens` (UI labels them "MCP tokens"; URL kept for backwards compatibility). User can edit token metadata (name, read-only flag, max read bytes) without revoke + recreate. Admin can issue tokens on behalf of users. See `docs/mcp-setup.md`.
+- **MCP server at `/mcp`** for AI agents (Claude Desktop, Cursor, Codex). Bearer auth via per-user MCP tokens; same role/permission model as web UI. `bucket_summary` tool gives agents a one-call bounded digest of any bucket (honest partial coverage on huge buckets); `list_files` page sizes are operator-bounded via `mcp_list_page_size`/`mcp_list_max_page_size`, the summary walk via `mcp_summary_max_keys`/`mcp_summary_prefix_scan_pages`; server-level instructions orient agents on connect (REST API is cookie-auth only — not usable with MCP tokens). `mcp_oauth.personal_tokens` (`all`/`admins`/`off`, default `all`; `access.pat_allowed` with `access.personal_tokens_policy`, the one rule) is checked on every PAT use (`PAT_NOT_ALLOWED`, HTTP 401 like every refused bearer: `mcp_server._BearerChallengeMiddleware` authenticates each `/mcp` request once through `access.authenticate_mcp_bearer` and answers `WWW-Authenticate`, with `resource_metadata` when `mcp_oauth.enabled`; the OAuth rules live in `access/oauth/`) and on create (403, owner of an admin issuance in the writer transaction); tokens are never revoked by it. `mcp_oauth` is operator-only: web saves keep it and refuse a change (`CONFIG_OPERATOR_ONLY`); `asm config set mcp_oauth…` or the managed file changes it. Every HTML response sends `Content-Security-Policy: frame-ancestors 'none'` and `X-Frame-Options: DENY` (one home: the `_anti_framing` middleware in `main.py`); `/login`, `/oauth/consent` and `/oauth/error` also `no-store` and `no-referrer`. Self-serve token management at `/api-tokens` (UI labels them "MCP tokens"; URL kept for backwards compatibility). User can edit token metadata (name, read-only flag, max read bytes) without revoke + recreate. Admin can issue tokens on behalf of users. See `docs/mcp-setup.md`.
 - **Prometheus metrics** at `/metrics` (optional basic auth via `METRICS_PASSWORD`). All application metrics are namespaced `as3m_`; runtime metrics (`process_*`, `python_info`) keep their standard names. Covers HTTP, auth, S3 ops/objects/bytes/errors, STS + credential refresh, MCP tool calls and guard denials, DB timings. Metric inventory + scrape config: `docs/observability.md`. Ships a ready-made Grafana dashboard (`docs/grafana-dashboard.json`) + a one-command local Prometheus/Grafana stack (`docker compose -f docker-compose.yml -f docker/docker-compose.observability.yml up`); dashboard invariants are guarded by `tests/test_grafana_dashboard.py`.
 
 ### React API surface
@@ -836,7 +851,7 @@ The React SPA consumes existing backend endpoints plus a small set added for SPA
 - `POST /api/buckets/{b}/upload` — single-file multipart upload (already existed)
 - `DELETE /api/buckets/{b}/files?path=...&role=...` — file or folder delete (already existed)
 - `GET /api/buckets/{b}/download?path=...&role=...` — streamed download (already existed; cookie-auth proxy used by Download button)
-- `GET /api/buckets/{b}/presigned?path=...&role=...&op=get[&expires_in=<seconds>]` — boto3 presigned GET URL. Lifetime defaults to `presigned_url_default_ttl` (config/env, default 1h); `expires_in` overrides it within `[60, presigned_url_max_ttl]` (else 400 `INVALID_EXPIRES_IN`). Returns `{url, expires_at, expires_in, warning?}` — `expires_in` echoes the granted TTL; `warning` is present for STS-backed roles (assume_role/profile) when the link outlives ~1h (it may expire when the role's session ends). Auto-applies a `; charset=utf-8` Content-Type override for known text extensions. Used by Copy URL (single + bulk, with a per-link "Valid for" override) and grid thumbnails. SSE-C roles get 409 `{code: "PRESIGN_UNAVAILABLE", message}`; the SPA disables Copy URL and shows thumbnails through the download route. `GET /api/config` never returns a role's `sse_kms_key_id`; it marks a stored one with `sse_kms_key_id_set: true`, and a blank or omitted key ID on save keeps the stored one; the write-only `sse_kms_key_id_clear: true` drops it (bucket default key). Roles whose SSE-C key is set in the environment carry the response-only `sse_key_from_env: true`; `toWritableConfig` strips both markers.
+- `GET /api/buckets/{b}/presigned?path=...&role=...&op=get[&expires_in=<seconds>]` — boto3 presigned GET URL. Lifetime defaults to `presigned_url_default_ttl` (config/env, default 1h); `expires_in` overrides it within `[60, presigned_url_max_ttl]` (else 400 `INVALID_EXPIRES_IN`). Returns `{url, expires_at, expires_in, warning?}` — `expires_in` echoes the granted TTL; `warning` is present for STS-backed roles (assume_role/profile) when the link outlives ~1h (it may expire when the role's session ends). Auto-applies a `; charset=utf-8` Content-Type override for known text extensions. Used by Copy URL (single + bulk, with a per-link "Valid for" override) and grid thumbnails. SSE-C roles get 409 `{code: "PRESIGN_UNAVAILABLE", message}`; the SPA disables Copy URL and shows thumbnails through the download route. `GET /api/config` never returns a role's `sse_kms_key_id`; it marks a stored one with `sse_kms_key_id_set: true`, and a blank or omitted key ID on save keeps the stored one; the write-only `sse_kms_key_id_clear: true` drops it (bucket default key). `toWritableConfig` strips the marker.
 - `GET /api/admin/users` — list users with available roles (returns `{users, available_roles}`); each user's `allowed_roles` holds only roles present in config, grants to removed roles are listed in `missing_roles`
 - `POST /api/admin/users` — create user (multipart Form); 400 `Unknown role(s): …` for role names not in config
 - `PUT /api/admin/users/{u}` — update user (multipart Form, blocks self-demote); same unknown-role 400 when `allowed_roles` is sent
@@ -845,12 +860,12 @@ The React SPA consumes existing backend endpoints plus a small set added for SPA
 - `PUT /api/me/password` — self-service password change (JSON `{current_password, new_password}`); requires current password, rejects identical new password
 - `GET /api/admin/bans` — list active bans (returns `{bans}`)
 - `DELETE /api/admin/bans/{u}` — unban user
-- `GET /api/config` — read whole config including derived `data_dir` / `current_role` / `is_read_only` and per-role `managed_by_env` (response-only; the SPA's `toWritableConfig` drops those roles from saves). A role without a bucket restriction shows `allowed_buckets: null`, also when the file says `[]`
+- `GET /api/config` — read whole config including derived `data_dir` / `current_role` / `is_read_only` and per-role `managed_by_env` (response-only; the SPA's `toWritableConfig` drops those roles from saves). A role without a bucket restriction shows `allowed_buckets: null`, also when a 1.x file says `[]`
 - `GET /api/config/export` — `config.redacted.json` in the schema-2 form with `"redacted": true`: no credentials, `sse_kms_key_id_set` marks a left-out KMS key ID, roles set by environment variables are left out. Not a backup
 - `GET /api/app-info` — public; includes `cookie_secure` so the sign-in page can explain a dropped cookie over plain HTTP
-- `POST /api/config` — write config; React strips derived fields via `toWritableConfig()` to avoid persisting runtime values. New role names must be unique, without commas or surrounding whitespace. Grants (`user_roles`, `default_role`) for added names are pruned before saving and for removed names after saving, so a re-created name never inherits old grants. Everywhere else a non-admin's grants are filtered by the current config (`users.effective_allowed_roles`); startup only logs dangling grants
-- With a stored configuration (dormant, tests only) both `/api/config` routes are versioned. GET adds `schema_version: 2`, `generation` (a string), `ETag: "asm-config-<generation>"`, per-role `available` / `unavailable_code`, and for admins `unavailable_reason`, `sse_approved` and `configuration` (`mode`, `endpoint_policy`, `key_state`, `warnings`); an unusable role is shown to admins as stored and goes back unchanged. POST takes an optional `If-Match`: another current version is 412 `CONFIG_CONFLICT` with `current_generation`; without the header the save applies over whatever is stored. It answers with the new `generation`, the ETag and `config`: the GET answer (`main._config_view`) for the snapshot it has just published (`Publication.snapshot`), not a second read. Errors are `{code, message}` with fixed texts, statuses in `main._CONFIG_ERROR_STATUS`. A POST without `schema_version` that would leave a No buckets role unrestricted (`allowed_buckets` omitted, `null` or `[]`) is `CONFIG_VERSION_REQUIRED`, while an explicit list of buckets is accepted; with `config.json` any `schema_version` is refused (`CONFIG_VERSION_UNSUPPORTED`)
-- SPA side: `features/admin/configState.ts` reads that state, `useConfigEditor` is the only way Settings and Roles save. It keeps the document a draft started from, sends its generation and blocks further saves after a conflict until the admin reloads. After a successful save the page installs `config` from the answer as it is; never rebuild it in TypeScript, or the next save restores what the server pruned; `CONFIG_*` load errors hide or lock the form and keep the draft. Without `schema_version: 2` the pages behave as in 1.x
+- `POST /api/config` — write config; React strips derived fields via `toWritableConfig()` to avoid persisting runtime values. New role names must be unique, without commas or surrounding whitespace. Grants (`user_roles`, `default_role`) for added and removed names are pruned in the same transaction, so a re-created name never inherits old grants. Everywhere else a non-admin's grants are filtered by the current config (`users.effective_allowed_roles`); startup only logs dangling grants
+- Both `/api/config` routes are versioned. GET answers `schema_version: 2`, `generation` (a string; null for a managed file), in database mode `ETag: "asm-config-<generation>"`, per-role `available` / `unavailable_code`, and for admins `configuration` (`mode`, `endpoint_policy`, `key_state`, `warnings`: `ENDPOINT_COMPATIBILITY`, `SOURCE_IGNORED`, `PLAINTEXT_BACKUP`), with stored settings also `unavailable_reason` and `sse_approved`; an unusable role is shown to admins as stored and goes back unchanged. POST takes an optional `If-Match`: another current version is 412 `CONFIG_CONFLICT` with `current_generation`; without the header the save applies over whatever is stored. It answers with the new `generation`, the ETag and `config`: the GET answer (`main._config_view`) for the snapshot it has just published (`Publication.snapshot`), not a second read. Errors are `{code, message}` with fixed texts, statuses in `main._CONFIG_ERROR_STATUS`; in managed mode every save is 403 `CONFIG_MANAGED`. A POST without `schema_version` that would leave a No buckets role unrestricted (`allowed_buckets` omitted, `null` or `[]`) is `CONFIG_VERSION_REQUIRED`, while an explicit list of buckets is accepted
+- SPA side: `features/admin/configState.ts` reads that state, `useConfigEditor` is the only way Settings and Roles save. It keeps the document a draft started from, sends its generation and blocks further saves after a conflict until the admin reloads. After a successful save the page installs `config` from the answer as it is; never rebuild it in TypeScript, or the next save restores what the server pruned; `CONFIG_*` load errors hide or lock the form and keep the draft
 - `GET /api/me/tokens` — list authenticated user's active MCP tokens (table `api_tokens` kept for backwards compatibility)
 - `POST /api/me/tokens` — create MCP token (returns plaintext token once; stored as SHA-256 hash)
 - `PUT /api/me/tokens/{id}` — update editable metadata (`name`, `is_read_only`, `max_read_bytes`); 400 on empty body / out-of-range, 404 on missing/revoked, 409 on name collision
@@ -875,7 +890,7 @@ cp .env.example .env
 docker compose up --build
 ```
 
-`docker-compose.yml` bind-mounts `./data` so SQLite DB, config, and uploads stay
+`docker-compose.yml` bind-mounts `./data` so the SQLite DB and the configuration key stay
 visible in your IDE. An `init-data` sidecar fixes ownership for the non-root app
 container before startup — no manual `chown` needed.
 
@@ -895,8 +910,9 @@ Copy to a server, set `JWT_SECRET_KEY`, run.
 
 ### Kubernetes
 
-Container is k8s-ready: read-only `config.json` mount via ConfigMap is supported
-(`config.py:is_config_writable()` handles RO gracefully). Keep a PVC at `DATA_DIR`
+Container is k8s-ready: a `config.json` mounted read-only (ConfigMap or Secret) selects managed mode
+on the first start, and replacements of the mount are followed without a restart. Credentials may be
+`${NAME}` references there. Keep a PVC at `DATA_DIR`
 on all engines and run one replica. Use a mounted Secret for `DATABASE_URL_FILE`.
 s3manager env roles work unchanged with a read-only ConfigMap
 (they live in memory only). Helm charts for kruchenburger services live in a separate

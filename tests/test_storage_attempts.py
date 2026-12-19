@@ -433,7 +433,9 @@ def narrow(store):
 
 
 def close(store):
-    store.change(roles=[{**TEAM, "allowed_buckets": []}, OTHER])
+    # In a file without schema_version an empty list is every bucket.
+    version = {"schema_version": 2} if isinstance(store, FileStore) else {}
+    store.change(**version, roles=[{**TEAM, "allowed_buckets": []}, OTHER])
 
 
 async def list_in_web(user):
@@ -451,10 +453,7 @@ async def list_in_mcp(_user):
     return error.value.code
 
 
-# In config.json an empty list is every bucket, so only a stored role can be closed.
-@pytest.mark.parametrize(
-    "store,change", [("file", narrow), ("database", narrow), ("database", close)], indirect=["store"]
-)
+@pytest.mark.parametrize("change", [narrow, close])
 @pytest.mark.parametrize("moment", ["cached client", "before the probe", "during the probe"])
 @pytest.mark.parametrize("listing", [list_in_web, list_in_mcp])
 async def test_all_bucket_names_need_a_role_that_still_allows_every_bucket(
@@ -781,7 +780,7 @@ def test_a_check_costs_one_small_read_of_each_source(store, alice, job, monkeypa
         with monkeypatch.context() as patch:
             for module in (service, document):
                 patch.setattr(module, "deepcopy", expensive)
-            patch.setattr(service, "load_file", expensive)
+            patch.setattr(service, "managed_settings", expensive)
             patch.setattr(service.DatabaseConfiguration, "_open", expensive)
             with pytest.raises(AssertionError):
                 config.load_config()  # the guards are in place

@@ -178,9 +178,10 @@ class EndpointPolicy:
         )
 
 
-def parse_endpoint_policy(value: str | None) -> EndpointPolicy:
+def parse_endpoint_policy(value: str | None, *, compatible: bool = False) -> EndpointPolicy:
+    """The operator's explicit list. `compatible` decides only when there is none: strict otherwise."""
     if not value:
-        return EndpointPolicy(None)
+        return EndpointPolicy(None if compatible else frozenset())
     if value.strip() == "none":
         return EndpointPolicy(frozenset())
     origins = set()

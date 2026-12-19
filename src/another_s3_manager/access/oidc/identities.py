@@ -45,8 +45,7 @@ def commit_login(claims, config, settings, expected, seed_hash=None, *, now=None
         return None, "no_access", result
     refusal = None
     token = None
-    with users.write_scope() as session:
-        users.confirm_configuration(session, config)
+    with users.write_scope(config) as session:
         # Time checks run after the writer lock is taken.
         now = now or datetime.now(UTC)
         identity = session.scalar(

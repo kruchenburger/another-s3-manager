@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 
 from another_s3_manager import config, storage
+from tests.settings_store import save_config
 from tests.test_main import login
 
 
@@ -95,7 +96,7 @@ def test_web_upload_disposition(app_client, moto_s3, mocker, key, expected):
 
     cfg = config.load_config()
     cfg["upload_inline_extensions"] = ["md"]
-    config.save_config(cfg)
+    save_config(cfg)
     _, headers = login(app_client)
     moto_s3.create_bucket(Bucket="bucket")
     rule = mocker.spy(storage, "upload_content_disposition")
@@ -253,7 +254,7 @@ def test_web_download_sse_c_object_without_key_is_a_409(app_client, mocker):
     assert response.json()["detail"]["code"] == "SSE_C_KEY_REQUIRED"
 
 
-def test_web_never_echoes_an_unparseable_storage_response(app_client):
+def test_web_never_echoes_an_unparseable_storage_response(app_client, stored_settings):
     """C-01: a role endpoint answering non-XML (IMDS JSON) must not come back in the API answer."""
     import http.server
     import threading

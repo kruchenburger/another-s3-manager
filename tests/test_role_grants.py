@@ -5,16 +5,21 @@ import logging
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy.exc import SQLAlchemyError
 
-from another_s3_manager import config, users
+from another_s3_manager import access, config, users
+from another_s3_manager.configuration import service
+from tests.settings_store import save_config
 from tests.test_default_role import _login_as, _test_password_hash
 from tests.test_main import login
+
+PRUNE = "prune_role_grants_in_transaction"
 
 
 def set_roles(*names):
     cfg = config.load_config(force_reload=True)
     cfg["roles"] = [{"name": name, "type": "default"} for name in names]
-    config.save_config(cfg)
+    save_config(cfg)
     return cfg
 
 
@@ -155,12 +160,12 @@ def test_empty_prune_does_not_open_transaction(monkeypatch):
 
 
 @pytest.mark.parametrize("external", [False, True])
-def test_recreate_never_restores_old_grants(app_client, external):
+def test_recreate_never_restores_old_grants(app_client, stored_settings, external):
     set_roles("Default", "A", "B")
     member()
     _, headers = login(app_client)
     if external:
-        external_roles("Default", "B")
+        set_roles("Default", "B")  # stored without pruning
     else:
         cfg = config.load_config(force_reload=True)
         cfg["roles"] = [r for r in cfg["roles"] if r["name"] != "A"]
@@ -176,9 +181,9 @@ def test_recreate_never_restores_old_grants(app_client, external):
 
 
 @pytest.mark.parametrize("names", [["A,B"], [" A"], ["A "], ["A", "A"], [""], [None], [[]]])
-def test_new_role_name_hygiene_before_pruning(app_client, monkeypatch, names):
+def test_new_role_name_hygiene_before_pruning(app_client, stored_settings, monkeypatch, names):
     _, headers = login(app_client)
-    monkeypatch.setattr(users, "prune_role_grants", lambda *a: pytest.fail("Invalid names must not prune"))
+    monkeypatch.setattr(access, PRUNE, lambda *a: pytest.fail("Invalid names must not prune"))
     cfg = config.load_config(force_reload=True)
     cfg["roles"].extend({"name": name, "type": "default"} for name in names)
     response = app_client.post("/api/config", json=cfg, headers=headers)
@@ -186,7 +191,7 @@ def test_new_role_name_hygiene_before_pruning(app_client, monkeypatch, names):
     assert "role" in response.json()["detail"].lower()
 
 
-def test_case_distinct_names_allowed(app_client):
+def test_case_distinct_names_allowed(app_client, stored_settings):
     _, headers = login(app_client)
     cfg = config.load_config(force_reload=True)
     cfg["roles"].extend({"name": name, "type": "default"} for name in ["a", "A"])
@@ -236,66 +241,36 @@ async def test_mcp_filters_identity_and_denies_deleted_presign(app_client, monke
     assert error.value.details["allowed_roles"] == ["B"]
 
 
-@pytest.mark.parametrize("failure", [RuntimeError, PermissionError])
-def test_pre_prune_failure_prevents_publication(app_client, monkeypatch, failure):
-    _, headers = login(app_client)
-    old = config.load_config(force_reload=True)
-    new = {**old, "roles": old["roles"] + [{"name": "A", "type": "default"}]}
-
-    def fail(names):
-        raise failure("prune failed")
-
-    monkeypatch.setattr(users, "prune_role_grants", fail)
-    assert app_client.post("/api/config", json=new, headers=headers).status_code == 500
-    assert config.load_config(force_reload=True)["roles"] == old["roles"]
-
-
-def test_post_prune_failure_is_success_and_hidden(app_client, monkeypatch, main_log):
+@pytest.mark.parametrize("failing", [PRUNE, "_write"], ids=["prune", "store"])
+@pytest.mark.parametrize("names", [["Default", "A", "B"], ["Default"]], ids=["added", "removed"])
+def test_a_failed_save_keeps_the_settings_and_the_grants(app_client, stored_settings, monkeypatch, names, failing):
+    """Settings and grants are one transaction: neither a failed prune nor a failed write leaves half of it."""
     set_roles("Default", "A")
     member(("A",))
     _, headers = login(app_client)
+    old = config.load_config(force_reload=True)
+    new = {**old, "roles": [{"name": name, "type": "default"} for name in names]}
 
-    def fail(names):
-        raise RuntimeError("prune failed")
+    def fail(*args):
+        raise SQLAlchemyError("failed")
 
-    monkeypatch.setattr(users, "prune_role_grants", fail)
-    cfg = config.load_config(force_reload=True)
-    cfg["roles"] = [cfg["roles"][0]]
-    with main_log.at_level(logging.ERROR):
-        assert app_client.post("/api/config", json=cfg, headers=headers).status_code == 200
-    assert "Failed to prune grants after role removal" in main_log.text
+    monkeypatch.setattr(access if failing == PRUNE else service, failing, fail)
+    assert app_client.post("/api/config", json=new, headers=headers).status_code == 500
+    assert config.load_config(force_reload=True)["roles"] == old["roles"]
     assert users.count_grants_by_role() == {"A": 1}
-    _login_as(app_client, "member")
-    assert app_client.get("/api/me").json()["allowed_roles"] == []
+    assert users.get_user_by_username("member")["default_role"] == "A"
 
 
-def test_unchanged_names_do_not_prune_and_legacy_names_survive(app_client, monkeypatch):
+def test_unchanged_names_do_not_prune_and_legacy_names_survive(app_client, stored_settings, monkeypatch):
     set_roles("Default", "old,bad")
     member(("old,bad",))
     _, headers = login(app_client)
-    monkeypatch.setattr(users, "prune_role_grants", lambda *a: pytest.fail("No changed names"))
+    pruned = []
+    monkeypatch.setattr(access, PRUNE, lambda session, names: pruned.extend(names) or {})
     cfg = config.load_config(force_reload=True)
     cfg["roles"].reverse()
     assert app_client.post("/api/config", json=cfg, headers=headers).status_code == 200
-    assert users.count_grants_by_role() == {"old,bad": 1}
-
-
-def test_save_failure_does_not_remove_old_grants(app_client, monkeypatch):
-    from another_s3_manager import main
-
-    set_roles("Default", "A")
-    member(("A",))
-    _, headers = login(app_client)
-    cfg = config.load_config(force_reload=True)
-    cfg["roles"] = [cfg["roles"][0]]
-
-    def fail(cfg):
-        raise OSError("save failed")
-
-    monkeypatch.setattr(main, "save_config", fail)
-    assert app_client.post("/api/config", json=cfg, headers=headers).status_code == 500
-    assert users.count_grants_by_role() == {"A": 1}
-    assert users.get_user_by_username("member")["default_role"] == "A"
+    assert pruned == [] and users.count_grants_by_role() == {"old,bad": 1}
 
 
 def test_prune_rolls_back_deleted_grants_if_default_update_fails(app_client, monkeypatch):
@@ -378,37 +353,35 @@ def test_grant_validation_and_write_hold_same_lock(app_client, monkeypatch, meth
     assert calls == ["validate", "write"]
 
 
-def test_config_lock_covers_old_snapshot_preprune_save_postprune(app_client, monkeypatch):
-    from another_s3_manager import main
-
+def test_the_grants_lock_covers_the_old_settings_the_pruning_and_the_write(app_client, stored_settings, monkeypatch):
     set_roles("Default", "A")
     _, headers = login(app_client)
     cfg = config.load_config(force_reload=True)
     cfg["roles"] = [{"name": n, "type": "default"} for n in ["Default", "B"]]
     lock = users.role_grants_lock
-    original_load, original_save = main.load_config, main.save_config
+    original_read, original_write = service._read_stored, service._write
     calls = []
 
-    def load(*args, **kwargs):
-        assert lock._is_owned()
-        calls.append("old")
-        return original_load(*args, **kwargs)
+    def read(session):
+        if lock._is_owned():
+            calls.append("old")
+        return original_read(session)
 
-    def prune(names):
+    def prune(session, names):
         assert lock._is_owned()
         calls.append(sorted(names))
         return {}
 
-    def save(value):
+    def write(*args):
         assert lock._is_owned()
         calls.append("save")
-        return original_save(value)
+        return original_write(*args)
 
-    monkeypatch.setattr(main, "load_config", load)
-    monkeypatch.setattr(main, "save_config", save)
-    monkeypatch.setattr(users, "prune_role_grants", prune)
+    monkeypatch.setattr(service, "_read_stored", read)
+    monkeypatch.setattr(service, "_write", write)
+    monkeypatch.setattr(access, PRUNE, prune)
     assert app_client.post("/api/config", json=cfg, headers=headers).status_code == 200
-    assert calls == ["old", ["B"], "save", ["A"]]
+    assert calls == ["old", ["A", "B"], "save"]
 
 
 def test_put_without_roles_preserves_dangling_grants(app_client):

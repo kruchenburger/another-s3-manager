@@ -1,6 +1,7 @@
 import asyncio
 
 import pytest
+from tests.settings_store import save_config
 from tests.test_oidc_login_integration import begin
 
 from another_s3_manager import access, config
@@ -82,7 +83,7 @@ def test_collision_preserves_case_insensitive_local_admin(oidc):
 def test_initial_denial_preserves_manual_access_bumps_epoch_and_keeps_pat(oidc):
     cfg = config.load_config()
     cfg["auth"]["oidc"]["role_mapping"]["mode"] = "initial"
-    config.save_config(cfg)
+    save_config(cfg)
     # Discovery settings change with the mode; preserve the injected outbound fixture.
     from another_s3_manager.access.oidc import discovery
 
@@ -94,7 +95,7 @@ def test_initial_denial_preserves_manual_access_bumps_epoch_and_keeps_pat(oidc):
 
     _, pat = tokens.create_token(before["id"], "initial-pat", True, 1024)
     cfg["auth"]["oidc"]["role_mapping"]["rules"] = []
-    config.save_config(cfg)
+    save_config(cfg)
     q, cookies = begin(oidc)
     assert asyncio.run(access.complete_oidc_login(q, cookies)).code == "no_access"
     after = users.get_user_by_username("reader")

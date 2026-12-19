@@ -1,6 +1,9 @@
 import importlib
+import json
 import os
 from pathlib import Path
+
+import pytest
 
 
 def reload_constants():
@@ -18,33 +21,49 @@ def test_get_data_dir_uses_environment_variable():
     assert result.exists()
 
 
-def test_get_data_dir_falls_back_to_config(monkeypatch, tmp_path):
+def test_a_file_that_names_another_data_dir_is_refused(monkeypatch, tmp_path):
+    """Following it silently was 1.x; another directory would start an empty ASM beside the real one."""
     monkeypatch.delenv("DATA_DIR", raising=False)
-
-    import another_s3_manager.config as config_module
-
-    config_data = config_module.load_config(force_reload=True)
-    custom_dir = tmp_path / "custom-data"
-    config_data["data_dir"] = str(custom_dir)
-    config_module.save_config(config_data)
+    configured = Path(os.environ["S3_FILE_MANAGER_CONFIG"])
+    named = tmp_path / "custom-data"
+    configured.write_text(json.dumps({"roles": [], "data_dir": str(named)}))
 
     constants = reload_constants()
-    result = constants.get_data_dir()
-    assert result == custom_dir
-    assert result.exists()
+    with pytest.raises(constants.LocationError) as caught:
+        constants.get_data_dir()
+    assert str(caught.value).splitlines()[-1] == f"DATA_DIR={named}"
+    assert not named.exists()
+    # The printed line is the whole repair.
+    monkeypatch.setenv("DATA_DIR", str(named))
+    assert constants.get_data_dir() == named and named.is_dir()
+
+
+def test_a_file_that_names_the_resolved_data_dir_is_accepted(monkeypatch):
+    monkeypatch.delenv("DATA_DIR", raising=False)
+    configured = Path(os.environ["S3_FILE_MANAGER_CONFIG"])
+    configured.write_text(json.dumps({"roles": [], "data_dir": str(configured.parent)}))
+    assert reload_constants().get_data_dir() == configured.parent
+
+
+def test_the_data_dir_stays_for_the_life_of_the_process(monkeypatch, tmp_path):
+    """An edit of the managed file, or its retirement, never moves the database."""
+    monkeypatch.delenv("DATA_DIR", raising=False)
+    configured = Path(os.environ["S3_FILE_MANAGER_CONFIG"])
+    configured.write_text(json.dumps({"roles": []}))
+    constants = reload_constants()
+    first = constants.get_data_dir()
+    configured.write_text(json.dumps({"roles": [], "data_dir": str(tmp_path / "elsewhere")}))
+    assert constants.get_data_dir() == first
+    configured.unlink()
+    assert constants.get_data_dir() == first
 
 
 def test_get_data_dir_defaults_to_base_dir(monkeypatch, tmp_path):
     monkeypatch.delenv("DATA_DIR", raising=False)
-
-    import another_s3_manager.config as config_module
-
-    config_data = config_module.load_config(force_reload=True)
-    config_data.pop("data_dir", None)
-    config_module.save_config(config_data)
     monkeypatch.delenv("S3_FILE_MANAGER_CONFIG", raising=False)
 
     constants = reload_constants()
+    monkeypatch.setattr(constants, "CONFIG_FILE", tmp_path / "absent.json")
     result = constants.get_data_dir()
     assert result == constants.BASE_DIR
     assert result.exists()
@@ -56,19 +75,9 @@ def test_get_data_dir_follows_explicit_config_location(monkeypatch, tmp_path):
     cfg_dir = tmp_path / "mounted"
     monkeypatch.setenv("S3_FILE_MANAGER_CONFIG", str(cfg_dir / "config.json"))
     constants = reload_constants()
-    monkeypatch.setattr("another_s3_manager.config.load_config", lambda force_reload=False: {})
+    monkeypatch.setattr(constants, "CONFIG_FILE", cfg_dir / "config.json")
     assert constants.get_data_dir() == cfg_dir
     assert cfg_dir.is_dir()
-
-
-def test_config_data_dir_still_wins_over_config_location(monkeypatch, tmp_path):
-    # A ConfigMap-mounted config with "data_dir" pointing at a PVC keeps working.
-    monkeypatch.delenv("DATA_DIR", raising=False)
-    monkeypatch.setenv("S3_FILE_MANAGER_CONFIG", str(tmp_path / "etc" / "config.json"))
-    constants = reload_constants()
-    pvc = tmp_path / "pvc"
-    monkeypatch.setattr("another_s3_manager.config.load_config", lambda force_reload=False: {"data_dir": str(pvc)})
-    assert constants.get_data_dir() == pvc
 
 
 def test_get_users_file(monkeypatch, tmp_path):
@@ -91,19 +100,19 @@ def test_get_bans_file(monkeypatch, tmp_path):
     assert bans_file == custom_data / "bans.json"
 
 
-def test_get_data_dir_handles_load_config_error(monkeypatch):
-    constants = reload_constants()
-    import another_s3_manager.config as config_module
-
-    def boom(*args, **kwargs):
-        raise RuntimeError("load_config failed")
-
-    monkeypatch.setattr(config_module, "load_config", boom)
+def test_an_unreadable_file_settles_nothing_until_data_is_found(monkeypatch, tmp_path):
+    """Nothing new is created in a directory that may be the wrong one."""
     monkeypatch.delenv("DATA_DIR", raising=False)
-    # Without an explicit config location the fallback is the package dir.
-    monkeypatch.delenv("S3_FILE_MANAGER_CONFIG", raising=False)
-    result = constants.get_data_dir()
-    assert result == constants.BASE_DIR
+    configured = tmp_path / "broken" / "config.json"
+    configured.parent.mkdir()
+    configured.write_text("{broken")
+    monkeypatch.setenv("S3_FILE_MANAGER_CONFIG", str(configured))
+    constants = reload_constants()
+    assert constants.resolve_data_dir() == configured.parent
+    with pytest.raises(constants.LocationError, match="set DATA_DIR"):
+        constants.require_certain_data_dir()
+    (configured.parent / "another_s3_manager.db").touch()
+    constants.require_certain_data_dir()
 
 
 def test_invalid_jwt_expire_env_resets_to_default(monkeypatch):
@@ -282,7 +291,34 @@ def test_read_only_config_dir_falls_back_to_image_data_dir(monkeypatch, tmp_path
     constants = reload_constants()
     image_dir = tmp_path / "image-data"
     monkeypatch.setattr(constants, "IMAGE_DATA_DIR", image_dir)
-    real_usable = constants._usable_dir
-    monkeypatch.setattr(constants, "_usable_dir", lambda p: p != ro_dir and real_usable(p))
+    for check in ("_can_use_dir", "_usable_dir"):  # resolving creates nothing, using the result does
+        real = getattr(constants, check)
+        monkeypatch.setattr(constants, check, lambda p, real=real: p != ro_dir and real(p))
     monkeypatch.setattr("another_s3_manager.config.load_config", lambda force_reload=False: {})
     assert constants.get_data_dir() == image_dir
+
+
+@pytest.mark.parametrize("found", ["another_s3_manager.db", "jwt_secret", "config.key"])
+@pytest.mark.parametrize("place", ["config", "image"])
+def test_a_directory_with_an_installation_is_never_passed_over(monkeypatch, tmp_path, found, place):
+    """The next directory would be an empty ASM beside the real one."""
+    monkeypatch.delenv("DATA_DIR", raising=False)
+    directories = {"config": tmp_path / "etc", "image": tmp_path / "image-data"}
+    monkeypatch.setenv("S3_FILE_MANAGER_CONFIG", str(directories["config"] / "config.json"))
+    constants = reload_constants()
+    monkeypatch.setattr(constants, "IMAGE_DATA_DIR", directories["image"])
+    monkeypatch.setattr(constants, "_can_use_dir", lambda path: path not in directories.values())
+    directories[place].mkdir()
+    (directories[place] / found).touch()
+    with pytest.raises(constants.LocationError) as error:
+        constants.resolve_data_dir()
+    assert str(directories[place]) in str(error.value) and "DATA_DIR" in str(error.value)
+    monkeypatch.setenv("DATA_DIR", str(tmp_path / "chosen"))
+    assert constants.resolve_data_dir() == tmp_path / "chosen"
+
+
+def test_the_key_file_has_one_name():
+    from another_s3_manager import constants
+    from another_s3_manager.configuration import protection
+
+    assert constants.CONFIG_KEY_FILE_NAME == protection.DEFAULT_KEY_FILE_NAME

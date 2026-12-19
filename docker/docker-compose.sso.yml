@@ -151,6 +151,7 @@ services:
       ADMIN_PASSWORD: ${SSO_DEMO_PASSWORD:?local-only demo user password required}
       DATA_DIR: /app/data
       S3_FILE_MANAGER_CONFIG: /fixture/config.json
+      ASM_ALLOWED_STORAGE_ORIGINS: http://minio:9000
       COOKIE_SECURE: "false"
       PUBLIC_URL: ${PUBLIC_URL:-http://localhost:8080}
       OIDC_ISSUER: ${OIDC_ISSUER:-http://keycloak.sso.test:8180/realms/asm-smoke}

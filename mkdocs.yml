@@ -86,6 +86,7 @@ nav:
       - ASM vs mc and the AWS CLI: comparisons/cli.md
       - From s3manager to ASM in 2 minutes: migrating-from-s3manager.md
   - Operate:
+      - Configuration: configuration.md
       - Use PostgreSQL or MySQL: database.md
       - Storage endpoint policy: endpoint-policy.md
       - Path prefix behind a proxy: path-prefix.md

@@ -7,13 +7,85 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking changes
+
+- **Settings move from `config.json` into the database.** The first start imports a
+  writable `config.json` and renames it to `config.json.migrated.bak`. Editing the
+  file afterwards changes nothing: use the admin pages or `asm config`. Accounts and
+  role grants stay as they are. A file that can't be imported, or a configuration key that
+  can't be read or created, stops the start before the database changes, so 1.8 still starts
+  on the same data. If the first start stops after the database was upgraded, the message names
+  the commands that go back to 1.8.
+- **A read-only `config.json` stays in charge** (managed mode), for example a mounted
+  ConfigMap. ASM follows its changes without a restart and never writes it; the admin
+  pages only show it. A file that becomes invalid or disappears is never replaced by
+  defaults or by older settings: ASM answers 503 with the reason until it is fixed. What happens to the
+  grants of removed roles does not change. `ASM_CONFIG_MODE=database` or `managed`
+  chooses explicitly.
+- **New installations refuse storage on private addresses** until
+  `ASM_ALLOWED_STORAGE_ORIGINS` lists them, for example `http://minio:9000`.
+- **Upgraded installations keep access to private addresses**, with a warning in the
+  log and on the Settings page. To end it, set `ASM_ALLOWED_STORAGE_ORIGINS`, or run
+  `asm config apply --from FILE --if-generation N --endpoint-default strict` (`--force` instead of
+  `--if-generation N` skips the check for newer changes). In managed mode only
+  `ASM_ALLOWED_STORAGE_ORIGINS` ends it. Switching to managed mode, or going back to 1.8 and
+  upgrading again, allows private addresses again on an upgraded installation.
+- **An empty `allowed_buckets` list means No buckets** in settings with
+  `"schema_version": 2`. In a `config.json` without it `[]` still means every bucket, and the
+  import keeps that meaning. A script that saves settings without `schema_version` is refused
+  when it would open a No buckets role.
+- **An SSE-C role in the database needs the operator's approval** before ASM sends its key:
+  `asm config approve-sse ROLE --endpoint URL`. The import approves the roles whose key
+  is set at that moment. Changing the connection of a role needs a new approval. Roles in a
+  managed file need none.
+- **Back up the configuration key together with the database.** Stored credentials are
+  encrypted with `config.key` in `DATA_DIR`, or with `ASM_CONFIG_KEY` /
+  `ASM_CONFIG_KEY_FILE`. Without the key, only the roles that hold a credential stop working.
+- **Downloads of the settings in the browser contain no credentials.** A complete copy is
+  `asm config export --include-secrets`.
+- **Without `DATA_DIR`, a `data_dir` in `config.json` that names another directory stops the
+  start.** Set `DATA_DIR` to the line that the message shows before you upgrade.
+- **ASM stops when its data directory can't be written to any more.** Without `DATA_DIR` it
+  used to continue in another directory, with an empty database. Restore the access or set
+  `DATA_DIR`.
+- **A `config.json` inside the application package is used for the first start only.** If
+  `S3_FILE_MANAGER_CONFIG` names a file that later disappears, the one in the package no longer
+  replaces it. The exception is an installation whose first start took the package file in
+  managed mode: it keeps following that file until there is a usable one at the configured path.
+- **Scripts that call `/api/config`:** the `detail` of a `CONFIG_INVALID` answer is now an object
+  with `code` and `message`, not a text. A body that is not valid JSON answers 400
+  `CONFIG_INVALID_JSON` instead of 422. A change of a setting that only the operator may change
+  answers 422 `CONFIG_OPERATOR_ONLY`, and every save in managed mode 403 `CONFIG_MANAGED`.
+- **Changing the mode and maintenance of the key need downtime**: stop ASM for
+  `asm config switch-mode`, `rekey` and `recover`.
+- **Going back to 1.8** needs a current plaintext export and a schema downgrade, both
+  with the new image and ASM stopped: `asm config prepare-rollback --to 1.8 --output FILE`, then
+  `asm db downgrade --to c180a001 --config-file FILE`. Start 1.8 with the
+  `S3_FILE_MANAGER_CONFIG` and `DATA_DIR` that `prepare-rollback` prints (without `DATA_DIR`, 1.8
+  looks for its data beside the new file), and with `ASM_ALLOWED_STORAGE_ORIGINS` as
+  `prepare-rollback` prints it (`none`, or your list) if private addresses were refused: 1.8
+  allows them by default. See [Going back](docs/database.md#going-back).
+
+### Added
+
+- **`asm config`**: `status`, `validate`, `export`, `apply`, `set`, `approve-sse`,
+  `switch-mode`, `rekey`, `recover` and `prepare-rollback`.
+- **Two admins no longer overwrite each other.** A save over settings that somebody else has
+  changed is refused, and the page says so.
+- **No buckets** is a choice of its own in the role form, next to All buckets and
+  Selected buckets.
+- A managed file can take credentials from the environment: write `${NAME}` as the
+  value of `access_key_id`, `secret_access_key` or `sse_kms_key_id`.
+- The plaintext `config.json.migrated.bak` is private (0600), and the Settings page warns until
+  you secure or remove it.
+
 ### Changed
 
 - **Database schema `c200a001`.** The upgrade adds one internal table on SQLite,
-  PostgreSQL and MySQL. Settings stay in `config.json` and nothing else changes.
-  To go back to 1.8.x, stop ASM and run `asm db downgrade --to c180a001` with the
-  new image first; accounts, tokens and connected MCP apps stay. See
-  [Going back](docs/database.md#going-back).
+  PostgreSQL and MySQL. Accounts, tokens and connected MCP apps are untouched, also when you go back.
+- One damaged or incomplete role makes only itself unavailable; the others keep working.
+- Settings that only the operator may change (`mcp_oauth`, `auth.oidc.email_linking`) are
+  changed with `asm config set`, or in the managed file.
 - ASM no longer starts when `users.json` or `bans.json` of a pre-1.0 installation
   is waiting to be imported and cannot be read. It used to log a warning and start
   with a new default admin instead of your accounts.
@@ -37,14 +109,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Every MCP tool reports `ROLE_CHANGED` and `ACCESS_DENIED` by name, and
   `read_file` reports access lost between its requests as `ROLE_NOT_ALLOWED` or
   `BUCKET_NOT_ALLOWED` instead of `INTERNAL_ERROR`.
-- Any edit of `config.json`, such as a new secret key for a role, reconnects the
+- Any change of the settings, such as a new secret key for a role, reconnects the
   roles on their next use. After an edit by hand of the secret key alone, ASM could
   keep using the old key until a restart.
 
 - **Settings → Download redacted config** replaces "Download config (JSON)". The
   file `config.redacted.json` leaves out every credential: secret access keys are
-  omitted and a KMS key ID is only marked as set. It is not a backup: to back up
-  your settings, copy `config.json` itself.
+  omitted and a KMS key ID is only marked as set. It is not a backup.
 - The Roles table scrolls sideways on narrow screens.
 
 ### Fixed

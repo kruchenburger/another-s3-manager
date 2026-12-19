@@ -148,6 +148,7 @@ def test_status_preserves_installation(sqlite_path, monkeypatch, capsys, mode):
     config = sqlite_path.parent / "config.json"
     config.write_text(json.dumps({"data_dir": str(sqlite_path.parent), "roles": []}), encoding="utf-8")
     monkeypatch.setattr(constants, "CONFIG_FILE", config)
+    monkeypatch.setenv("S3_FILE_MANAGER_CONFIG", str(config))
     monkeypatch.delenv("DATA_DIR")
     monkeypatch.setattr(database, "create_engine", lambda *a, **kw: pytest.fail("status opened a SQLite engine"))
     before = snapshot(sqlite_path.parent)

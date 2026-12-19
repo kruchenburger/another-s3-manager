@@ -169,13 +169,13 @@ export async function getConfig(): Promise<AppConfig> {
 }
 
 export interface SaveConfigResponse {
-  /** What GET answers for the saved version; absent for config.json. */
+  /** What GET answers for the saved version. */
   config?: AppConfig;
 }
 
 /**
  * Save the configuration. `generation` is the version the page was loaded with: the
- * server answers 412 CONFIG_CONFLICT when another one is current. config.json has none.
+ * server answers 412 CONFIG_CONFLICT when another one is current.
  */
 export async function saveConfig(
   config: AppConfig,
