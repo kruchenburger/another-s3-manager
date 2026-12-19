@@ -22,7 +22,8 @@ per bucket; users need no AWS credentials.
 - [MCP server](mcp.md) for AI agents, with per-user tokens.
 - [Prometheus metrics](observability.md).
 - Keep users in SQLite or [use PostgreSQL or MySQL](database.md).
-- [Restrict private storage endpoints](endpoint-policy.md) for file roles.
+- Keep [settings](configuration.md) in the database, or in a file you manage.
+- [Restrict private storage endpoints](endpoint-policy.md).
 
 ## What it doesn't
 

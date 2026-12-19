@@ -1,4 +1,5 @@
 # Use with docker-compose.yml. Prepare the secrets in docs/database.md first.
+# Keep the app's data volume: it holds config.key, which decrypts the credentials in this database.
 services:
   app:
     environment:

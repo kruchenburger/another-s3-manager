@@ -43,10 +43,13 @@ docker compose -f docker-compose.yml -f docker/docker-compose.ministack.yml up -
 JWT_SECRET_KEY=x uv run python scripts/ci/seed_ministack.py \
   --config-out data/config.json \
   --aws-credentials-out data/aws-credentials   # writes config + the profile role's AWS credentials file
+# the first start on an empty ./data imports that file; after a later seed, run
+#   uv run asm config apply --legacy --force --from data/config.json
 # start the backend with:
 #   AWS_ENDPOINT_URL_STS=http://localhost:4566 AWS_REGION=us-east-1 \
 #   AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test \
-#   AWS_SHARED_CREDENTIALS_FILE=$PWD/data/aws-credentials
+#   AWS_SHARED_CREDENTIALS_FILE=$PWD/data/aws-credentials \
+#   ASM_ALLOWED_STORAGE_ORIGINS=http://localhost:4566
 cd frontend && npx playwright test ministack.spec.ts
 ```
 

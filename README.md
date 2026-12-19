@@ -28,7 +28,7 @@ docker run -d -p 8080:8080 \
 The image is about 59 MB compressed (amd64 and arm64).
 
 Open `http://localhost:8080` and log in with `admin` / `change_me_pls`. Persistent state
-(SQLite DB, `config.json`, etc.) lives in the `s3m-data` named Docker volume — works out
+(the SQLite database with your settings, and the generated keys) lives in the `s3m-data` named Docker volume — works out
 of the box on Linux/macOS/Windows because Docker initializes named volumes with the
 image's user ownership (the container runs as non-root `app` / uid 1001).
 
@@ -48,7 +48,7 @@ For a `docker compose` setup see [`docker-compose.example.yml`](docker-compose.e
 - **Bulk operations** — multi-select with bulk delete and bulk link copying
 - **File preview** — images, video, PDF and text inline (text extensions are admin-configurable)
 - **Share links** — presigned URLs with a configurable lifetime, per-link override up to 7 days
-- **Encryption per role** — SSE-S3, SSE-KMS or SSE-C on everything ASM writes; SSE-C keys come from environment variables, never from the config file
+- **Encryption per role** — SSE-S3, SSE-KMS or SSE-C on everything ASM writes; SSE-C keys come from environment variables and are never stored
 - **Server-side search** — prefix search inside folders too large to load client-side
 - **User management** — users are granted roles, and each role can be limited to a list of buckets; configurable password policy, forced first-login password change
 - **MCP server** — AI agents (Claude Code, Claude Desktop, VS Code, ChatGPT, Cursor) browse the same storage with the person's roles and buckets; apps connect by signing in through ASM (SSO or password, approved in the browser, read-only by default) or with a personal token for CI
@@ -88,7 +88,12 @@ Coming from [cloudlena/s3manager](https://github.com/cloudlena/s3manager)? Keep 
 variables become read-only roles. See [From s3manager to ASM in 2 minutes](https://kruchenburger.github.io/another-s3-manager/migrating-from-s3manager/).
 
 Configure roles through the web UI (**Admin console → Roles**; global settings live under
-**Admin console → Settings**) or by editing `config.json`:
+**Admin console → Settings**) or with `asm config`. Settings live in the database; a
+`config.json` mounted read-only, such as a ConfigMap, stays in charge instead.
+[Configuration](docs/configuration.md) explains both, the upgrade from 1.x, and the key
+you must back up.
+
+Roles in a settings file look like this:
 
 ```json
 {
@@ -106,7 +111,7 @@ Configure roles through the web UI (**Admin console → Roles**; global settings
     },
     {
       "name": "Local MinIO",
-      "type": "credentials",
+      "type": "s3_compatible",
       "access_key_id": "minioadmin",
       "secret_access_key": "minioadmin",
       "endpoint_url": "http://minio:9000",
@@ -116,7 +121,7 @@ Configure roles through the web UI (**Admin console → Roles**; global settings
 }
 ```
 
-Role types: `default`, `profile`, `assume_role`, `credentials`. Any role can include `endpoint_url`, `use_ssl`, `verify_ssl`, `path_style` for S3-compatible services.
+Role types: `default`, `profile`, `assume_role`, `credentials`, `s3_compatible`. Any role can include `endpoint_url`, `use_ssl`, `verify_ssl`, `path_style` for S3-compatible services.
 
 Any role may set `"allow_delete": false` to block deleting files and folders
 through ASM, including moves and cleanup of partial copies. It defaults to
@@ -127,7 +132,7 @@ Omitting the field when saving an existing role preserves its current value.
 
 ### Upload limits
 
-The maximum upload size is the admin-editable `max_file_size` config field
+The maximum upload size is the admin-editable `max_file_size` setting
 (Settings → General), falling back to the `MAX_FILE_SIZE` env var (default
 100 MB). Uploads are guarded **before the request body is read**:
 
@@ -154,11 +159,15 @@ Every other request body (JSON and form routes, sign-in included) is capped at
 | `ADMIN_PASSWORD_FORCE`            | One-shot override: `1`/`true`/`yes` makes the next start apply `ADMIN_PASSWORD` even over a UI- or CLI-set password. Remove it afterwards                        | unset                |
 | `PORT`                            | Server port                                                                                                                                                      | `8080`               |
 | `AWS_REGION`                      | Default AWS region                                                                                                                                               | from env             |
-| `DATA_DIR`                        | Persistent directory for configuration, the generated signing key and the default SQLite database                                                                | `/app/data`          |
+| `DATA_DIR`                        | Persistent directory for the SQLite database and the generated signing and configuration keys. Needed with a server database too                                 | `/app/data`          |
+| `ASM_CONFIG_MODE`                 | Where [settings](docs/configuration.md) live: `auto`, `database` or `managed`                                                                                    | `auto`               |
+| `S3_FILE_MANAGER_CONFIG`          | Settings file: imported once at the first start, or followed in managed mode                                                                                     | `/app/data/config.json` |
+| `ASM_CONFIG_KEY_FILE`             | File with the [key](docs/configuration.md#the-configuration-key) that encrypts stored credentials. Wins over `ASM_CONFIG_KEY`                                    | unset                |
+| `ASM_CONFIG_KEY`                  | The key itself. With neither set, one is generated into `<DATA_DIR>/config.key`. Back it up                                                                      | generated            |
 | `DATABASE_URL`                    | [Database URL](docs/database.md). Unset or empty uses SQLite at `<DATA_DIR>/another_s3_manager.db`                                                               | unset                |
 | `DATABASE_URL_FILE`               | File containing the URL. Takes precedence over `DATABASE_URL`. Empty or unreadable files stop startup                                                            | unset                |
 | `ASM_DB_MIGRATE_ON_START`         | `true` creates or upgrades the schema. `false` requires an up-to-date database at startup                                                                        | `true`               |
-| `ASM_ALLOWED_STORAGE_ORIGINS`     | [Storage endpoint policy](docs/endpoint-policy.md). Unset or empty keeps compatible mode. Use comma-separated origins or `none` for strict mode                  | unset                |
+| `ASM_ALLOWED_STORAGE_ORIGINS`     | Private storage origins that roles may use, comma-separated, or `none`. [Unset](docs/endpoint-policy.md): none on a new installation, any on an upgraded one     | unset                |
 | `MAX_FILE_SIZE`                   | Max upload size in bytes                                                                                                                                         | `104857600` (100 MB) |
 | `DISABLE_DELETION`                | Disable delete operations                                                                                                                                        | `false`              |
 | `COOKIE_SECURE`                   | Auth cookie `Secure` flag — set to `false` for local HTTP, `true` for HTTPS prod                                                                                 | `true`               |
@@ -192,8 +201,8 @@ IdPs need this permission even in HTTP development mode. Discovery, JWKS and
 code exchange use verified TLS, no redirects/proxy environment, validated DNS
 and pinned connections, a 5-second timeout and a 1 MiB streamed response cap.
 
-Policy is stored in `config.json` under `auth`. Omitted nested fields are
-preserved on update; invalid startup/reload/save candidates are refused.
+The policy is part of the [settings](docs/configuration.md), under `auth`. Change it with
+`asm config apply` or in a managed file; an invalid policy is refused.
 The admin UI displays SSO settings read-only and never exports environment secrets.
 
 ```json
@@ -350,8 +359,10 @@ User accounts, grants, bans, tokens and SSO identities live in SQLite by
 default (`<DATA_DIR>/another_s3_manager.db`). SQLite alone imports legacy
 `users.json` and `bans.json` files and renames them to `*.migrated.bak`.
 
-Configuration (`config.json`) remains a file — it's admin-edited
-infrequently and benefits from human readability.
+Roles and settings live in the same database, with storage credentials encrypted, or in
+a file you manage: [Configuration](docs/configuration.md). Before you upgrade to 2.0, read
+[Upgrade from 1.x](docs/configuration.md#upgrade-from-1x). Back up the
+[key with the database](docs/database.md#backups).
 
 ASM manages the schema at startup by default. `asm db status` reports the
 current revision. To move existing users to PostgreSQL or MySQL, follow the
@@ -382,8 +393,8 @@ copy [`docker-compose.override.example.yml`](docker-compose.override.example.yml
 
 ## Kubernetes
 
-Run one replica and mount a PVC at `DATA_DIR`. A read-only `config.json`
-ConfigMap is supported. For a server database, [mount the URL as a Secret](docs/database.md#kubernetes).
+Run one replica and mount a PVC at `DATA_DIR`. Settings can stay in a read-only
+[ConfigMap](docs/configuration.md#kubernetes). For a server database, [mount the URL as a Secret](docs/database.md#kubernetes).
 No Helm chart is published yet.
 
 ## Development
@@ -399,7 +410,7 @@ Local server (no Docker):
 
 ```bash
 JWT_SECRET_KEY=dev-secret uv run python -m another_s3_manager.main
-# Persists SQLite + config.json under ./data (per .env.example)
+# Persists the SQLite database and the generated keys under ./data (per .env.example)
 ```
 
 **Accessibility:** see [`docs/accessibility.md`](docs/accessibility.md) for the
@@ -453,8 +464,8 @@ another-s3-manager exposes an MCP (Model Context Protocol) server at `/mcp`,
 allowing AI agents (Claude Desktop, Cursor, Codex) to interact with your S3
 storage using the same roles and bucket access as the token's owner in the web UI.
 
-Quick start with sign-in: set the `PUBLIC_URL` environment variable and
-`"mcp_oauth": {"enabled": true}` in `config.json`, add `https://your-asm/mcp` to the app and approve it in the
+Quick start with sign-in: set the environment variables `PUBLIC_URL` and
+`MCP_OAUTH_ENABLED=true`, add `https://your-asm/mcp` to the app and approve it in the
 browser. Quick start with a token: log in → User menu → MCP tokens → create.
 Copy the plaintext token once, paste into your AI agent's MCP config.
 
