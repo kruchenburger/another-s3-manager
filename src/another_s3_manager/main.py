@@ -49,7 +49,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel, Field, ValidationError, field_validator
 from starlette.concurrency import run_in_threadpool
-from starlette.datastructures import Headers
+from starlette.datastructures import FormData, Headers
 
 import another_s3_manager.config as config_module
 from another_s3_manager import control_record, move_jobs, schema, storage, web_base
@@ -762,7 +762,7 @@ async def _upload_body_guard(request: Request, call_next):
 
         # 3. Bound the declared size (413). The handler re-checks the true
         #    spooled size as defense-in-depth against under-reported values.
-        max_file_size = resolve_max_file_size()
+        max_file_size = await run_in_threadpool(resolve_max_file_size)
         try:
             storage.check_upload_size(declared_size, max_file_size)
         except storage.UploadTooLarge:
@@ -833,7 +833,7 @@ async def _mcp_body_guard(request: Request, call_next):
                 content={"detail": "Content-Length header is required for /mcp requests"},
             )
 
-        max_body_bytes = resolve_mcp_body_max_bytes()
+        max_body_bytes = await run_in_threadpool(resolve_mcp_body_max_bytes)
         if declared_size > max_body_bytes:
             # Same counter/reason the web upload guard uses — both are
             # "an upload was refused before reaching S3", just via different
@@ -1096,7 +1096,7 @@ async def _mcp_kill_switch(request: Request, call_next):
     """
     path = request.url.path
     if path == "/mcp" or path.startswith("/mcp/"):
-        cfg = config_module.load_config(force_reload=False)
+        cfg = await run_in_threadpool(config_module.load_config, force_reload=False)
         if not cfg.get("mcp_enabled", True):
             return JSONResponse(
                 {"error": "MCP_DISABLED", "message": "MCP API is disabled"},
@@ -1191,13 +1191,14 @@ _seed_zero_series()
 
 
 @app.get("/metrics")
-async def metrics_endpoint(request: Request):
+def metrics_endpoint(request: Request):
     """Prometheus metrics exposition endpoint. Optional METRICS_PASSWORD basic auth."""
     _check_metrics_auth(request)
     return Response(content=generate_latest(REGISTRY), media_type=CONTENT_TYPE_LATEST)
 
 
-# Health endpoint (no auth required)
+# Health endpoint (no auth required). It stays on the event loop: it must answer while every worker
+# thread waits for the database.
 @app.get("/health")
 async def health():
     return {"status": "ok", "version": APP_VERSION}
@@ -1256,6 +1257,10 @@ def _enforce_password_policy(password: str, config: dict | None = None) -> None:
 
 # ============================================================================
 # Routes
+#
+# Nothing on the event loop may read the configuration or an account: both can wait for the
+# database. A route is a plain `def`, which FastAPI runs in a worker thread, unless it awaits
+# something; what an `async def` reads goes through run_in_threadpool.
 # ============================================================================
 
 
@@ -1310,7 +1315,7 @@ async def oidc_callback(request: Request):
 
 
 @app.post("/api/login")
-async def login(
+def login(
     request: Request,
     response: Response,
     username: str = Form(...),
@@ -1352,14 +1357,14 @@ async def login(
 
 
 @app.post("/api/logout")
-async def logout(response: Response, _same_origin: None = Depends(require_same_origin)):
+def logout(response: Response, _same_origin: None = Depends(require_same_origin)):
     """Clear the auth cookie. No session required, but only from ASM's own pages (no logout CSRF)."""
     clear_session_cookie(response)
     return {"ok": True}
 
 
 @app.get("/api/me")
-async def get_current_user_info(current_user: Dict[str, Any] = Depends(get_current_user)):
+def get_current_user_info(current_user: Dict[str, Any] = Depends(get_current_user)):
     """Get current user information"""
     is_admin = current_user.get("is_admin", False)
     config = load_config()
@@ -1432,7 +1437,7 @@ def _role_presign_allowed(config: Dict[str, Any], role: str) -> bool:
 
 
 @app.get("/api/app-info")
-async def get_app_info():
+def get_app_info():
     """Get application information (public endpoint)"""
     return {
         "auth": access_service.oidc_runtime(load_config(), public=True),
@@ -1448,7 +1453,7 @@ _NO_STORE = {"Cache-Control": "no-store"}
 
 
 @app.get("/api/admin/users")
-async def list_users(current_user: Dict[str, Any] = Depends(get_current_admin_user)):
+def list_users(current_user: Dict[str, Any] = Depends(get_current_admin_user)):
     """List all users (admin only)"""
     # Always reload config to get latest roles
     config = load_config(force_reload=True)
@@ -1476,6 +1481,7 @@ _INVALID_JSON = {"code": "INVALID_JSON", "message": "The request body must be a 
 
 
 async def _sso_link_body(request: Request) -> Dict[str, Any]:
+    """Declared last in a route, so an unauthorized request learns nothing about its body."""
     try:
         body = await request.json()
     except (ValueError, UnicodeDecodeError):
@@ -1493,27 +1499,26 @@ def _sso_link_call(function, *args, **kwargs):
 
 
 @app.get("/api/admin/users/by-id/{user_id}/sso-link")
-async def sso_link_preview(user_id: int, current_user: Dict[str, Any] = Depends(get_current_admin_user)):
+def sso_link_preview(user_id: int, current_user: Dict[str, Any] = Depends(get_current_admin_user)):
     """Preview an account's SSO link: state, consequences, allowed actions and confirm tokens."""
     return JSONResponse(_sso_link_call(access_service.sso_link_preview, current_user, user_id), headers=_NO_STORE)
 
 
 @app.get("/api/admin/users/by-id/{user_id}/sso-link/candidates")
-async def sso_link_candidates(user_id: int, current_user: Dict[str, Any] = Depends(get_current_admin_user)):
+def sso_link_candidates(user_id: int, current_user: Dict[str, Any] = Depends(get_current_admin_user)):
     """SSO accounts that can be merged into this local account."""
     return JSONResponse(_sso_link_call(access_service.sso_link_candidates, current_user, user_id), headers=_NO_STORE)
 
 
 @app.post("/api/admin/users/by-id/{user_id}/sso-link")
-async def create_sso_link(
-    request: Request,
+def create_sso_link(
     user_id: int,
     current_user: Dict[str, Any] = Depends(get_current_admin_user),
     csrf_verified: bool = Depends(verify_csrf_token),
     _same_origin: None = Depends(require_same_origin),
+    body: Dict[str, Any] = Depends(_sso_link_body),
 ):
     """Link a local account: merge an SSO duplicate (L1) or wait for the first SSO sign-in (L2)."""
-    body = await _sso_link_body(request)
     mode = body.get("mode")
     if mode == "merge":
         result = _sso_link_call(
@@ -1541,15 +1546,14 @@ async def create_sso_link(
 
 
 @app.delete("/api/admin/users/by-id/{user_id}/sso-link")
-async def delete_sso_link(
-    request: Request,
+def delete_sso_link(
     user_id: int,
     current_user: Dict[str, Any] = Depends(get_current_admin_user),
     csrf_verified: bool = Depends(verify_csrf_token),
     _same_origin: None = Depends(require_same_origin),
+    body: Dict[str, Any] = Depends(_sso_link_body),
 ):
     """Cancel a pending link, remove a retained link, or unlink an SSO account back to local."""
-    body = await _sso_link_body(request)
     password = password_hash = None
     if "password" in body:
         password = body["password"]
@@ -1585,7 +1589,7 @@ def _validate_role_grants(roles: list[str]) -> dict:
 
 
 @app.post("/api/admin/users")
-async def create_user(
+def create_user(
     request: Request,
     username: str = Form(...),
     password: str = Form(...),
@@ -1659,7 +1663,7 @@ class AdminResetPasswordResponse(BaseModel):
 
 
 @app.put("/api/admin/users/{username}/password", response_model=AdminResetPasswordResponse)
-async def update_user_password(
+def update_user_password(
     request: Request,
     username: str,
     payload: AdminResetPasswordRequest,
@@ -1747,7 +1751,7 @@ class UpdateTokenRequest(BaseModel):
 
 
 @app.put("/api/me/password")
-async def change_my_password(
+def change_my_password(
     payload: ChangePasswordRequest,
     current_user: Dict[str, Any] = Depends(get_current_user),
     csrf_verified: bool = Depends(verify_csrf_token),
@@ -1779,7 +1783,7 @@ class UpdateDefaultRoleResponse(BaseModel):
 
 
 @app.put("/api/me/default-role", response_model=UpdateDefaultRoleResponse)
-async def update_my_default_role(
+def update_my_default_role(
     payload: UpdateDefaultRolePayload,
     current_user: Dict[str, Any] = Depends(get_current_user),
     csrf_verified: bool = Depends(verify_csrf_token),
@@ -1854,7 +1858,7 @@ def _serialize_token(t, owner_username: Optional[str] = None) -> dict:
 
 
 @app.get("/api/me/tokens")
-async def get_my_tokens(current_user: Dict[str, Any] = Depends(get_current_user)):
+def get_my_tokens(current_user: Dict[str, Any] = Depends(get_current_user)):
     """List active API tokens for the authenticated user.
 
     Returns tokens, used count, and per-user limit. Never returns token_plaintext.
@@ -1869,7 +1873,7 @@ async def get_my_tokens(current_user: Dict[str, Any] = Depends(get_current_user)
 
 
 @app.post("/api/me/tokens")
-async def create_my_token(
+def create_my_token(
     payload: CreateTokenRequest,
     current_user: Dict[str, Any] = Depends(get_current_user),
     csrf_verified: bool = Depends(verify_csrf_token),
@@ -1889,7 +1893,7 @@ async def create_my_token(
 
 
 @app.delete("/api/me/tokens/{token_id}")
-async def delete_my_token(
+def delete_my_token(
     token_id: int,
     current_user: Dict[str, Any] = Depends(get_current_user),
     csrf_verified: bool = Depends(verify_csrf_token),
@@ -1908,7 +1912,7 @@ async def delete_my_token(
 
 
 @app.put("/api/me/tokens/{token_id}")
-async def update_my_token(
+def update_my_token(
     token_id: int,
     payload: UpdateTokenRequest,
     current_user: Dict[str, Any] = Depends(get_current_user),
@@ -1934,7 +1938,7 @@ async def update_my_token(
 
 
 @app.get("/api/admin/tokens")
-async def admin_list_tokens(current_user: Dict[str, Any] = Depends(get_current_user)):
+def admin_list_tokens(current_user: Dict[str, Any] = Depends(get_current_user)):
     """List all active API tokens across all users (admin only).
 
     Each entry includes owner_username for display in the admin panel.
@@ -1949,7 +1953,7 @@ async def admin_list_tokens(current_user: Dict[str, Any] = Depends(get_current_u
 
 
 @app.post("/api/admin/tokens")
-async def admin_create_token(
+def admin_create_token(
     payload: AdminCreateTokenRequest,
     current_user: Dict[str, Any] = Depends(get_current_user),
     csrf_verified: bool = Depends(verify_csrf_token),
@@ -1974,7 +1978,7 @@ async def admin_create_token(
 
 
 @app.delete("/api/admin/tokens/{token_id}")
-async def admin_delete_token(
+def admin_delete_token(
     token_id: int,
     current_user: Dict[str, Any] = Depends(get_current_user),
     csrf_verified: bool = Depends(verify_csrf_token),
@@ -1990,7 +1994,7 @@ async def admin_delete_token(
 
 
 @app.put("/api/admin/tokens/{token_id}")
-async def admin_update_token(
+def admin_update_token(
     token_id: int,
     payload: UpdateTokenRequest,
     current_user: Dict[str, Any] = Depends(get_current_user),
@@ -2013,12 +2017,16 @@ async def admin_update_token(
     return _serialize_token(updated, owner_username=owner_username)
 
 
+async def _request_form(request: Request) -> FormData:
+    return await request.form()
+
+
 @app.put("/api/admin/users/{username}")
-async def update_user(
-    request: Request,
+def update_user(
     username: str,
     current_user: Dict[str, Any] = Depends(get_current_admin_user),
     csrf_verified: bool = Depends(verify_csrf_token),
+    form: FormData = Depends(_request_form),
 ):
     """Update user permissions (admin only).
 
@@ -2029,8 +2037,6 @@ async def update_user(
     "clear all roles for a user" (the empty string fell through the
     `if allowed_roles is not None` guard and the row never updated).
     """
-    form = await request.form()
-
     is_admin_raw = form.get("is_admin")
     allowed_roles_raw = form.get("allowed_roles")
 
@@ -2078,7 +2084,7 @@ async def update_user(
 
 
 @app.put("/api/user/theme")
-async def update_user_theme(
+def update_user_theme(
     request: Request,
     theme: str = Body(..., embed=True, description="Theme preference: 'light' or 'dark' (auto only for initial state)"),
     current_user: Dict[str, Any] = Depends(get_current_user),
@@ -2107,7 +2113,7 @@ async def update_user_theme(
 
 
 @app.delete("/api/admin/users/{username}")
-async def delete_user(
+def delete_user(
     request: Request,
     username: str,
     current_user: Dict[str, Any] = Depends(get_current_admin_user),
@@ -2123,7 +2129,7 @@ async def delete_user(
 
 
 @app.get("/api/admin/bans")
-async def list_bans(current_user: Dict[str, Any] = Depends(get_current_admin_user)):
+def list_bans(current_user: Dict[str, Any] = Depends(get_current_admin_user)):
     """List all banned users (admin only)"""
     bans = load_bans()
     ban_list = []
@@ -2146,14 +2152,14 @@ async def list_bans(current_user: Dict[str, Any] = Depends(get_current_admin_use
 
 
 @app.delete("/api/admin/bans/{username}")
-async def unban_user(
+def unban_user(
     request: Request,
     username: str,
     current_user: Dict[str, Any] = Depends(get_current_admin_user),
     csrf_verified: bool = Depends(verify_csrf_token),
 ):
     """Unban a user (admin only)"""
-    if not await run_in_threadpool(access_service.unban_user, username):
+    if not access_service.unban_user(username):
         raise HTTPException(status_code=404, detail="User is not banned")
     return {"message": f"User {username} unbanned successfully"}
 
@@ -2200,7 +2206,7 @@ def _config_state_fields(stored: Any, generation: int | None, *, admin: bool) ->
 
 
 @app.get("/api/config")
-async def get_config(
+def get_config(
     force_reload: bool = Query(False, description="Force reload from file"),
     current_user: Dict[str, Any] = Depends(get_current_user),
     response: Response = None,
@@ -2364,7 +2370,7 @@ def _config_view(config: Dict[str, Any], current_user: Dict[str, Any]) -> Dict[s
 
 
 @app.get("/api/config/export")
-async def export_config(current_user: Dict[str, Any] = Depends(get_current_user)):
+def export_config(current_user: Dict[str, Any] = Depends(get_current_user)):
     """Download the settings without secrets and environment roles (admin only)."""
     if not current_user.get("is_admin", False):
         raise HTTPException(
@@ -2378,16 +2384,13 @@ async def export_config(current_user: Dict[str, Any] = Depends(get_current_user)
     )
 
 
-async def _publish_config(request: Request, response: Response, actor: Dict[str, Any]) -> Dict[str, Any]:
+def _publish_config(request: Request, body: bytes, response: Response, actor: Dict[str, Any]) -> Dict[str, Any]:
     """Save the settings into the database, if they are still the ones named by `If-Match`."""
     expected = _expected_generation(request)
     # Read again from the raw body: FastAPI's parser accepts repeated keys and NaN.
-    new = config_module.parse_settings(await request.body())
+    new = config_module.parse_settings(body)
     try:
-        # Offloaded: it waits for the database writer.
-        published = await run_in_threadpool(
-            config_module.publish_web_update, new, actor=actor, expected_generation=expected
-        )
+        published = config_module.publish_web_update(new, actor=actor, expected_generation=expected)
     except config_module.ConfigUpdateError as error:
         raise HTTPException(error.status_code, detail=error.detail) from None
     except access_service.AuthenticationError as error:
@@ -2420,7 +2423,7 @@ async def update_config(
             status_code=status.HTTP_403_FORBIDDEN, detail="Admin privileges required to update configuration"
         )
 
-    return await _publish_config(request, response, current_user)
+    return await run_in_threadpool(_publish_config, request, await request.body(), response, current_user)
 
 
 def _s3_error_to_http(error: S3OperationError) -> HTTPException:
@@ -2620,7 +2623,7 @@ async def list_files(
         # list_objects_v2 calls) — run off the event loop so a slow bucket
         # listing doesn't stall every other request.
         if client_load:
-            cfg = load_config()
+            cfg = await run_in_threadpool(load_config)
             # env_fallback=False: this listing never read MAX_CLIENT_LOAD (spec D6), kept until unified.
             chunk = max_keys if max_keys is not None else config_module.resolve_max_client_load(cfg, env_fallback=False)
             page = await run_in_threadpool(
@@ -2709,8 +2712,8 @@ async def upload_file(
 
         # config is still needed below for upload_inline_extensions; the size
         # limit itself comes from the shared resolver.
-        config = load_config(force_reload=False)
-        max_file_size = resolve_max_file_size()
+        config = await run_in_threadpool(load_config, force_reload=False)
+        max_file_size = await run_in_threadpool(resolve_max_file_size)
 
         # The multipart parser already spooled the body into `file`
         # (SpooledTemporaryFile: memory under 1 MB, disk above). Starlette
@@ -2950,7 +2953,7 @@ async def get_presigned_url(
     """
     from datetime import datetime, timedelta, timezone
 
-    role = validate_role_access(role, current_user)
+    role = await run_in_threadpool(validate_role_access, role, current_user)
     if op != "get":
         raise HTTPException(
             status_code=400,
@@ -2960,7 +2963,7 @@ async def get_presigned_url(
     # Resolve configured TTL bounds (config → env → default, clamped to ceiling).
     # Validate expires_in before bucket/path sanitization so callers get a clean
     # INVALID_EXPIRES_IN error even when bucket name shorthand is used in tests.
-    config = load_config(force_reload=False)
+    config = await run_in_threadpool(load_config, force_reload=False)
     default_ttl, max_ttl = resolve_presigned_ttls(config)
 
     try:
@@ -3022,7 +3025,9 @@ async def get_presigned_url(
         "expires_at": expires_at,
         "expires_in": granted_ttl,
     }
-    if granted_ttl > PRESIGNED_STS_WARNING_THRESHOLD and role_uses_temporary_credentials(validated_role):
+    if granted_ttl > PRESIGNED_STS_WARNING_THRESHOLD and await run_in_threadpool(
+        role_uses_temporary_credentials, validated_role
+    ):
         response["warning"] = (
             "This role uses temporary credentials — the link may stop working earlier, when the role's session expires."
         )
@@ -3042,7 +3047,7 @@ async def delete_file(
     role = _require_role(role)
     # Check if deletion is disabled (from environment variable or config)
     try:
-        access_service.require_delete(None, load_config(force_reload=False))
+        access_service.require_delete(None, await run_in_threadpool(load_config, force_reload=False))
     except AccessDenied as error:
         if error.code == "DELETION_DISABLED":
             raise _delete_access_error(error, early=True) from None
@@ -3539,13 +3544,13 @@ async def mcp_no_slash_redirect():
 
 
 @app.get("/", response_class=HTMLResponse)
-async def serve_spa_root():
+def serve_spa_root():
     """Bare / → index.html."""
-    return await serve_spa("")
+    return serve_spa("")
 
 
 @app.get("/{full_path:path}")
-async def serve_spa(full_path: str):
+def serve_spa(full_path: str):
     """SPA-aware static handler (see block comment above)."""
     import mimetypes
 

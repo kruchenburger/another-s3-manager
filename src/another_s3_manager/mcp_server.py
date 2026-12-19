@@ -229,8 +229,10 @@ async def authenticate_mcp_request(request: Any) -> tuple[Any, dict]:
     result = scope.get(_AUTH_SCOPE_KEY) if isinstance(scope, dict) else None
     if result is None:
         try:
-            result = access_service.authenticate_mcp_bearer(
-                request.headers.get("authorization", ""), _config_module.load_config
+            result = await run_in_threadpool(
+                access_service.authenticate_mcp_bearer,
+                request.headers.get("authorization", ""),
+                _config_module.load_config,
             )
         except access_service.AuthenticationError as error:
             code, message, reason = _MCP_ACCESS_ERRORS["authentication"][error.code]
@@ -661,7 +663,7 @@ async def list_roles() -> dict:
     """
     with _tool_call("list_roles"):
         token, user = await authenticate_mcp_request(_get_current_request())
-        config = _config_module.load_config(force_reload=False)
+        config = await run_in_threadpool(_config_module.load_config, force_reload=False)
         visible = access_service.allowed_roles(user, config)
         logger.info("mcp.list_roles", extra={"user": user["username"], "count": len(visible)})
         return _observe_response_size("list_roles", token, {"roles": visible})
@@ -790,7 +792,7 @@ async def list_files(
     with _tool_call("list_files"):
         token, user = await authenticate_mcp_request(_get_current_request())
         with _storage_call("list_files", role, user, bucket):
-            config = _config_module.load_config(force_reload=False)
+            config = await run_in_threadpool(_config_module.load_config, force_reload=False)
             # Resolution rules (2026-07-12 design, extended 2026-07-13 to
             # bound the non-recursive branch too — see the module comment
             # above): floors of 1 on both keys; the ceiling wins over the
@@ -919,7 +921,7 @@ async def bucket_summary(
     """
     with _tool_call("bucket_summary"):
         token, user = await authenticate_mcp_request(_get_current_request())
-        config = _config_module.load_config(force_reload=False)
+        config = await run_in_threadpool(_config_module.load_config, force_reload=False)
         max_keys = int(config.get("mcp_summary_max_keys", 50_000))
         prefix_scan_pages = int(config.get("mcp_summary_prefix_scan_pages", 20))
         # Normalize path → S3 prefix, exactly like list_files recursive mode.
@@ -1014,7 +1016,7 @@ async def upload_file(
     max_file_size limit."""
     with _tool_call("upload_file"):
         token, user = await authenticate_mcp_request(_get_current_request())
-        config = _config_module.load_config(force_reload=False)
+        config = await run_in_threadpool(_config_module.load_config, force_reload=False)
         assert_write_allowed(token, "upload_file", config)
 
         # Layer 2 (defense in depth): reject an oversized upload BEFORE
@@ -1105,11 +1107,11 @@ async def delete_file(
     """
     with _tool_call("delete_file"):
         token, user = await authenticate_mcp_request(_get_current_request())
-        config = _config_module.load_config(force_reload=False)
+        config = await run_in_threadpool(_config_module.load_config, force_reload=False)
         assert_write_allowed(token, "delete_file", config)
         path = _checked_path(_storage.delete_target, path, "delete_file")
         with _storage_call("delete_file", role, user, bucket, path), _writing(token, "delete_file"):
-            _storage_service.validate_bucket_access(role, bucket, user)
+            await run_in_threadpool(_storage_service.validate_bucket_access, role, bucket, user)
             assert_write_allowed(token, "delete_file", config, role)
             await run_in_threadpool(_storage_service.delete_object_for_role, role, bucket, path, user)
         logger.info(
@@ -1162,7 +1164,7 @@ async def read_file(
     # HEAD, the sample and the read answer one request: they must see one storage.
     with _tool_call("read_file"), _storage_service.one_action():
         token, user = await authenticate_mcp_request(_get_current_request())
-        config = _config_module.load_config(force_reload=False)
+        config = await run_in_threadpool(_config_module.load_config, force_reload=False)
         effective_max = access_service.effective_read_cap(
             token.max_read_bytes, _config_module.resolve_global_read_cap(config)
         )
@@ -1345,7 +1347,7 @@ async def copy_object(
     """
     with _tool_call("copy_object") as outcome:
         token, user = await authenticate_mcp_request(_get_current_request())
-        config = _config_module.load_config(force_reload=False)
+        config = await run_in_threadpool(_config_module.load_config, force_reload=False)
         assert_write_allowed(token, "copy_object", config)
         source_path = _checked_object_key(source_path, "copy_object")
         dest_path = _checked_object_key(dest_path, "copy_object")
@@ -1486,7 +1488,7 @@ async def presigned_url(
     use read_file instead."""
     with _tool_call("presigned_url"):
         token, user = await authenticate_mcp_request(_get_current_request())
-        config = _config_module.load_config(force_reload=False)
+        config = await run_in_threadpool(_config_module.load_config, force_reload=False)
         # Same bounds and default as the web route; MCP clamps out-of-range lifetimes (documented above).
         default_ttl, max_ttl = _config_module.resolve_presigned_ttls(config)
         clamped = _storage.grant_presigned_ttl(
