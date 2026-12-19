@@ -61,6 +61,17 @@ the user work through that connection, within the storage policy.
 | Remove a role grant     | Ends access through that role, for MCP tokens and apps too. Download links already issued work until they expire.                                |
 | Delete the account      | An [OIDC](sso.md) login can create it again. Disable it to prevent that.                                                                         |
 
+The change also stops operations that are already running: ASM checks access
+before every request it sends to S3, including each page of a listing, each part
+of an upload and each retry. A request already sent is not called back, and a
+download whose data is already flowing finishes. If an upload was cut off between
+its parts, the error says that an unfinished multipart upload was left in the
+bucket; remove it with your storage provider's tools or a lifecycle rule.
+
+Changing a role's storage settings (endpoint, region, credentials type, access
+key or encryption) stops its running operations with "This role changed during the
+operation. Start the operation again."
+
 ## Users without access
 
 An account with no role grant and no admin flag can sign in but sees no

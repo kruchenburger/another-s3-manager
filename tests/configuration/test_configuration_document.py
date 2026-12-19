@@ -281,18 +281,26 @@ SETTINGS = {
 }
 
 
-def test_redacted_export_has_no_secret_field_and_can_be_read_back():
+def test_redacted_export_has_no_secret_and_can_be_read_back():
     text = document.dump_interchange(SETTINGS, redacted=True)
     assert SECRET not in text and "secret_access_key" not in text and '"sse_kms_key_id":' not in text
     assert "Архив" in text and "example-id" in text
     parsed = document.parse_interchange(text)
     assert parsed.redacted and parsed.config["roles"][0]["allowed_buckets"] == []
-    # The file says that a key ID was left out; the settings read back do not hold that note.
+    # The file says that a key ID was left out, or the role would read as one that uses the bucket's
+    # default key; the settings read back do not hold that note.
     assert json.loads(text)["roles"][0]["sse_kms_key_id_set"] is True
     assert parsed.hidden_kms_roles == ("Архив",) and "sse_kms_key_id_set" not in parsed.config["roles"][0]
-    # An unreadable stored secret is left out the same way.
-    sealed = {"roles": [{"name": "a", "secret_access_key": ENVELOPE}]}
-    assert "token" not in document.dump_interchange(sealed, redacted=True)
+    document.preserve_role_secrets(parsed.config["roles"], SETTINGS["roles"])
+    assert parsed.config["roles"] == SETTINGS["roles"]
+
+
+@pytest.mark.parametrize("stored,marked", [(ENVELOPE, True), (["damaged"], True), ("", False), (None, False)])
+def test_redacted_export_marks_a_key_id_that_is_set_whatever_is_stored(stored, marked):
+    sealed = {"roles": [{"name": "a", "secret_access_key": ENVELOPE, "sse_kms_key_id": stored}]}
+    text = document.dump_interchange(sealed, redacted=True)
+    assert "token" not in text and "damaged" not in text
+    assert json.loads(text)["roles"] == [{"name": "a", **({"sse_kms_key_id_set": True} if marked else {})}]
 
 
 def test_full_export_round_trips_and_never_contains_ciphertext():

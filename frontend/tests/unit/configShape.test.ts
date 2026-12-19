@@ -36,6 +36,50 @@ describe("toWritableConfig", () => {
   });
 });
 
+describe("toWritableConfig with versions", () => {
+  it("sends the version and drops every response-only marker", () => {
+    const writable = toWritableConfig({
+      ...config,
+      schema_version: 2,
+      generation: "7",
+      configuration: {
+        mode: "database",
+        endpoint_policy: "strict",
+        key_state: "available",
+        warnings: [],
+      },
+      roles: [
+        {
+          name: "Broken",
+          type: "azure",
+          allowed_buckets: "one",
+          future: { kept: true },
+          available: false,
+          unavailable_code: "ROLE_INVALID",
+          unavailable_reason: "unknown type",
+          sse_approved: false,
+        },
+      ],
+    } as unknown as AppConfig);
+    expect(writable.schema_version).toBe(2);
+    expect(writable).not.toHaveProperty("generation");
+    expect(writable).not.toHaveProperty("configuration");
+    // A role that can't be used goes back exactly as it was received.
+    expect(writable.roles).toEqual([
+      {
+        name: "Broken",
+        type: "azure",
+        allowed_buckets: "one",
+        future: { kept: true },
+      },
+    ]);
+  });
+
+  it("sends no version for config.json", () => {
+    expect(toWritableConfig(config)).not.toHaveProperty("schema_version");
+  });
+});
+
 describe("toWritableConfig encryption", () => {
   it("drops the response-only sse_kms_key_id_set marker", () => {
     const withMarker = {

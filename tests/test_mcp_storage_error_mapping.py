@@ -12,6 +12,7 @@ from another_s3_manager.errors import (
     MoveError,
     PartialDeleteError,
     RoleNotFoundError,
+    RoleUnavailableError,
     S3AccessDeniedError,
     S3ConfigError,
     S3CustomerKeyRequiredError,
@@ -255,3 +256,27 @@ async def test_read_only_maps_local_refusals_at_head(monkeypatch, authenticated,
         await mcp_server.read_file("r", "src", "file.txt")
     read.assert_called_once()
     assert caught.value.code == "INTERNAL_ERROR"
+
+
+@pytest.mark.parametrize(
+    "failure, code",
+    [
+        (MoveError("ROLE_CHANGED", 409), "ROLE_CHANGED"),
+        (MoveError("ACCESS_DENIED", 403), "ACCESS_DENIED"),
+        (RoleUnavailableError("ROLE_OPERATOR_APPROVAL_REQUIRED"), "ROLE_OPERATOR_APPROVAL_REQUIRED"),
+    ],
+)
+async def test_any_tool_names_a_refused_recheck(monkeypatch, authenticated, failure, code):
+    monkeypatch.setattr(storage_service, "head_object_for_role", Mock(side_effect=failure))
+    with pytest.raises(McpError) as caught:
+        await mcp_server.read_file("r", "src", "file.txt")
+    assert (caught.value.code, caught.value.message) == (code, str(failure))
+
+
+async def test_read_maps_access_lost_after_head(monkeypatch, authenticated):
+    denied = AccessDenied("bucket_not_allowed", "Access denied")
+    monkeypatch.setattr(storage_service, "head_object_for_role", Mock(return_value=10))
+    monkeypatch.setattr(storage_service, "read_object_for_role", Mock(side_effect=denied))
+    with pytest.raises(McpError) as caught:
+        await mcp_server.read_file("r", "src", "file.txt")
+    assert caught.value.code == "BUCKET_NOT_ALLOWED"

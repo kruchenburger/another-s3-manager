@@ -72,12 +72,25 @@ class Authority(NamedTuple):
     value: int
 
 
+@dataclass(frozen=True, eq=False)
+class StoredState:
+    """What the settings page shows about a stored configuration besides its settings."""
+
+    key_state: str
+    # The private-endpoint exception kept from an upgrade is stored and valid.
+    endpoint_exception: bool
+    approved_roles: frozenset[str]
+    # The unusable roles as an administrator may edit them; the snapshot itself has placeholders.
+    unavailable_definitions: dict[str, dict]
+
+
 class Snapshot(dict[str, Any]):
     """A private copy of the effective configuration that remembers which one it is.
 
     Every caller reads it as the plain dictionary it always was. `authority` and
     `unavailable_roles` (role name -> stable code and safe reason) live beside the content, so
-    nothing stored or sent back can supply them. A plain `dict(snapshot)` has neither.
+    nothing stored or sent back can supply them, and so does `stored`, which is None while
+    `config.json` is the authority. A plain `dict(snapshot)` has none of them.
     """
 
     def __init__(
@@ -86,10 +99,12 @@ class Snapshot(dict[str, Any]):
         authority: Authority,
         check: Callable[[Authority, Session], None],
         unavailable_roles: dict[str, tuple[str, str]] | None = None,
+        stored: StoredState | None = None,
     ):
         super().__init__(config)
         self.authority = authority
         self.unavailable_roles = unavailable_roles or {}
+        self.stored = stored
         self._check = check
 
     def recheck(self, session: Session) -> None:
@@ -103,13 +118,19 @@ class Snapshot(dict[str, Any]):
         self._check(self.authority, session)
 
     def __deepcopy__(self, memo: dict) -> "Snapshot":
-        return Snapshot(deepcopy(dict(self), memo), self.authority, self._check, self.unavailable_roles)
+        return Snapshot(deepcopy(dict(self), memo), self.authority, self._check, self.unavailable_roles, self.stored)
 
 
 def load(source: ConfigurationFile, force_reload: bool = False) -> Dict[str, Any]:
     """The effective configuration from the current authority."""
     stored = source._database_configuration
     return load_file(source, force_reload) if stored is None else stored.load(force_reload)
+
+
+def in_use(source: ConfigurationFile, authority: Authority) -> bool:
+    """Whether `authority` is what this process loaded last. Reads memory only and takes no lock."""
+    stored = source._database_configuration
+    return authority == (Authority("file", source._config_revision) if stored is None else stored.installed)
 
 
 # --- config.json -----------------------------------------------------------------------------
@@ -237,9 +258,14 @@ def _publish_file_content(source: ConfigurationFile, config: Dict[str, Any]) -> 
 
 
 def _effective(source: ConfigurationFile) -> Snapshot:
-    """The published file configuration with the environment roles overlaid."""
+    """The published file configuration with the environment roles overlaid.
+
+    The file keeps its 1.x form, where an empty bucket list means every bucket; callers get the
+    one meaning Access knows.
+    """
     authority = Authority("file", source._config_revision)
     config = document.with_env_roles(source._config_cache, source.env_bootstrap())
+    document.read_legacy_bucket_lists(config.get("roles") or [])
 
     def check(seen: Authority, _session: Session) -> None:
         # In memory only: reading the file here would take the configuration lock under the writer.
@@ -295,9 +321,33 @@ def save_file(source: ConfigurationFile, config: Dict[str, Any], *, authoritativ
 
 
 def file_document(source: ConfigurationFile) -> Dict[str, Any]:
-    """The file-only config (no environment roles), freshly reloaded: the export's source."""
+    """The file-only config (no environment roles), freshly reloaded."""
     source.load_config(force_reload=True)
     return deepcopy(source._config_cache)
+
+
+def redacted_export(source: ConfigurationFile) -> str:
+    """The settings as a schema-2 document without environment roles, secrets or protection data."""
+    if (stored := source._database_configuration) is not None:
+        return stored.redacted_export()
+    return _redacted_text(source, document.config_json_settings(file_document(source)))
+
+
+def _redacted_text(source: ConfigurationFile, config: dict) -> str:
+    """The one redacted export, for the web download and the console. A damaged role doesn't block it."""
+    config = _without_env_names(source, config)
+    roles = [
+        {**document.editable_role(role), **{key: role[key] for key in document.ROLE_SECRET_FIELDS if key in role}}
+        for role in config["roles"]
+    ]
+    return document.dump_interchange({**config, "roles": roles}, redacted=True)
+
+
+def _without_env_names(source: ConfigurationFile, config: dict) -> dict:
+    """Settings for an export. A role that an environment role hides would be refused when sent back."""
+    env_names = source.env_role_names()
+    roles = [role for role in config["roles"] if isinstance(role, dict) and role.get("name") not in env_names]
+    return {**config, "roles": roles}
 
 
 @contextmanager
@@ -317,7 +367,13 @@ def publish_update(
     clear_clients: Callable[[], None],
     log: logging.Logger,
 ) -> tuple[int, ...]:
-    """Serialize snapshot, validation, grant changes, publication and client invalidation."""
+    """Serialize snapshot, validation, grant changes, publication and client invalidation.
+
+    The file keeps the 1.x form. A versioned save could mean "no buckets" by an empty list, which
+    the file would read as every bucket, so it is refused.
+    """
+    if "schema_version" in new:
+        raise document.DocumentError("CONFIG_VERSION_UNSUPPORTED", "config.json has no schema version")
     with access.role_grants_lock:
         document.require_roles(new)
         candidate = document.prepare_update(new, load(force_reload=True), source)
@@ -396,6 +452,8 @@ class _Loaded:
     generation: int
     config: dict
     unavailable_roles: dict[str, tuple[str, str]]
+    document: document.StoredDocument
+    state: StoredState
 
 
 @dataclass(frozen=True, eq=False)
@@ -416,6 +474,8 @@ class Change:
 class Publication:
     generation: int
     changed: bool
+    # What this call published, whatever is stored by now. Holds secrets, so it has no repr.
+    snapshot: Snapshot = field(repr=False)
     removed_mapping_rules: tuple[int, ...] = ()
 
 
@@ -505,19 +565,38 @@ class DatabaseConfiguration:
         # One switch at a time. Always the innermost lock; `clear_clients` must not load the configuration.
         self._install_lock = threading.Lock()
 
+    @property
+    def installed(self) -> Authority | None:
+        """The generation this process works with, None while it switches to another one."""
+        current = self._current
+        return None if current is None else Authority("database", current.generation)
+
     # Reading takes no configuration lock: the stored generation is compared on every read, so
     # two racing loads cost at most one more reload.
 
     def load(self, force_reload: bool = False) -> Snapshot:
+        return self._snapshot(self._load(force_reload))
+
+    def _snapshot(self, loaded: _Loaded) -> Snapshot:
+        return Snapshot(
+            deepcopy(loaded.config),
+            Authority("database", loaded.generation),
+            self._recheck,
+            loaded.unavailable_roles,
+            loaded.state,
+        )
+
+    def redacted_export(self) -> str:
+        return _redacted_text(self._source, self._load(force_reload=True).document.config)
+
+    def _load(self, force_reload: bool) -> _Loaded:
         current = _current_operation()
         loaded = current.snapshot if current is not None and not force_reload else None
         if loaded is None:
             loaded = self._read_fresh()
             if current is not None:
                 current.snapshot = loaded
-        return Snapshot(
-            deepcopy(loaded.config), Authority("database", loaded.generation), self._recheck, loaded.unavailable_roles
-        )
+        return loaded
 
     def _read_fresh(self) -> _Loaded:
         """The cached generation when it is still the stored one, else the stored document."""
@@ -560,7 +639,7 @@ class DatabaseConfiguration:
     def _open(self, stored: _Stored) -> _Loaded:
         opened = protection.open_document(stored.document, self._key_ring())
         roles: dict[str, dict] = {}
-        unavailable = {}
+        unavailable, definitions = {}, {}
         for stored_role, role in zip(stored.document.config["roles"], opened.roles, strict=True):
             if role.name is None:
                 continue
@@ -569,13 +648,23 @@ class DatabaseConfiguration:
                 continue
             unavailable[role.name] = (role.unavailable or "", role.reason or "")
             roles[role.name] = document.unavailable_role(stored_role)
+            definitions[role.name] = document.editable_role(stored_role)
+            if stored_role.get("sse_kms_key_id") not in (None, ""):
+                definitions[role.name]["sse_kms_key_id_set"] = True
         config = {**deepcopy(stored.document.config), "roles": list(roles.values())}
         try:
             access.oidc_settings(config)
             access.mcp_oauth_settings(config)
         except ValueError as error:
             raise document.ConfigUnavailable(str(error)) from None
-        return _Loaded(stored.generation, document.with_env_roles(config, self._source.env_bootstrap()), unavailable)
+        state = StoredState(
+            opened.key_state,
+            opened.endpoint_exception == "valid",
+            frozenset(role.name for role in opened.roles if role.approved and role.name is not None),
+            definitions,
+        )
+        effective = document.with_env_roles(config, self._source.env_bootstrap())
+        return _Loaded(stored.generation, effective, unavailable, stored.document, state)
 
     def _install(self, loaded: _Loaded) -> None:
         """Switch to another generation: the old clients go first, the snapshot comes last.
@@ -602,8 +691,11 @@ class DatabaseConfiguration:
 
     # Publishing. Web saves, console commands and approvals share `publish`.
 
-    def publish_web(self, new: dict, *, actor: dict, expected_generation: int) -> Publication:
-        """Publish an administrator's save, prepared against the generation the page was loaded with."""
+    def publish_web(self, new: dict, *, actor: dict, expected_generation: int | None) -> Publication:
+        """Publish an administrator's save, prepared against the generation the page was loaded with.
+
+        None means the client didn't say: the save applies to whatever is stored now.
+        """
 
         def prepare(stored: document.StoredDocument, ring: protection.KeyRing | None) -> Change:
             opened = protection.open_document(stored, ring)
@@ -661,7 +753,7 @@ class DatabaseConfiguration:
                 added, removed = self._role_name_changes(change.document, stored.document)
                 change = _without_role_references(change, removed)
                 if not change.always and _same_document(change.document, stored.document):
-                    return Publication(stored.generation, changed=False)
+                    return Publication(stored.generation, False, self._snapshot(self._open(stored)))
                 generation = _next_generation(stored.generation)
                 # Opened before it is stored: what can't be loaded again is never committed.
                 loaded = self._open(_Stored(generation, change.document))
@@ -679,7 +771,7 @@ class DatabaseConfiguration:
             len(added),
             len(removed),
         )
-        return Publication(generation, changed=True, removed_mapping_rules=change.removed_mapping_rules)
+        return Publication(generation, True, self._snapshot(loaded), change.removed_mapping_rules)
 
     @contextmanager
     def _writing(self) -> Iterator[_Writer]:
@@ -968,12 +1060,16 @@ class Console:
     def _configured_file(self, mode: str = "managed") -> document.Interchange:
         """The file the deployment selects: the authority of managed mode, and of 1.x before the import."""
         try:
-            return document.parse_interchange(read_operator_file(self._source.CONFIG_FILE))
+            content = read_operator_file(self._source.CONFIG_FILE)
         except OSError:
             raise document.OperatorRefusal(
                 "CONFIG_UNAVAILABLE",
                 _MANAGED_SOURCE_REQUIRED if mode == "managed" else "The configuration file cannot be read.",
             ) from None
+        if mode == "managed":
+            return document.parse_interchange(content)
+        settings = document.parse_json(content, max_bytes=document.MAX_INTERCHANGE_BYTES)
+        return document.Interchange(document.config_json_settings(settings), legacy=True)
 
     def _managed_settings(self, parsed: document.Interchange) -> tuple[dict, tuple[tuple[str, str], ...]]:
         """A managed file's settings with resolved references, refused unless every role could be used."""
@@ -1115,19 +1211,18 @@ class Console:
                 )
         else:
             config = state.document.config
-        env_names = self._source.env_role_names()
-        roles = [role for role in config["roles"] if isinstance(role, dict) and role.get("name") not in env_names]
-        config = {**config, "roles": roles}
-        text = document.dump_interchange(config, redacted=not include_secrets)
+        config = _without_env_names(self._source, config)
         if include_secrets:
+            text = document.dump_interchange(config, redacted=False)
             return Export(text, state.generation, document.secret_fields(config), resolved)
         # The endpoint stays as stored: a changed one would change the role when the file is applied.
         warnings = tuple(
             f"role '{role.get('name')}': its endpoint URL contains credentials, a query or a fragment, and the export "
             "keeps it as stored. Treat the file as a secret and correct the endpoint."
-            for role in roles
+            for role in config["roles"]
             if document.endpoint_may_hold_credentials(role)
         )
+        text = _redacted_text(self._source, config)
         return Export(text, state.generation, resolved=resolved, warnings=warnings)
 
     def rollback_export(self) -> Export:

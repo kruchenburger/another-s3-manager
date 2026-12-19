@@ -311,6 +311,8 @@ export interface RolePermission {
 /** Server-side encryption of a role (ASM-85). `null` turns it off on save. */
 export type RoleEncryption = "SSE-S3" | "SSE-KMS" | "SSE-C";
 
+export type BucketAccess = "all" | "selected" | "none";
+
 export interface AppRole {
   allow_delete?: boolean;
   name: string;
@@ -326,7 +328,11 @@ export interface AppRole {
   use_ssl?: boolean;
   verify_ssl?: boolean;
   addressing_style?: "auto" | "virtual" | "path";
-  allowed_buckets?: string[];
+  // Missing or null: every bucket. An empty list: none with schema_version 2, every
+  // bucket without it.
+  allowed_buckets?: string[] | null;
+  // Form-only (schema_version 2): which of the three the admin chose.
+  bucket_access?: BucketAccess;
   // Server-side encryption, for every role type. GET /api/config never returns
   // sse_kms_key_id; a blank value on save keeps the stored one.
   sse_type?: RoleEncryption | null;
@@ -344,6 +350,20 @@ export interface AppRole {
   // Response-only (GET /api/config): the role is set by environment variables,
   // read-only in the UI and left out of save payloads.
   managed_by_env?: boolean;
+  // Response-only, with schema_version 2. unavailable_reason and sse_approved are for
+  // administrators; a role that can't be used is sent back unchanged in saves.
+  available?: boolean;
+  unavailable_code?: string;
+  unavailable_reason?: string;
+  sse_approved?: boolean;
+}
+
+// Response-only, administrators only: where the settings live and their state.
+export interface ConfigurationState {
+  mode: "database" | "managed";
+  endpoint_policy: "strict" | "compatible";
+  key_state: "not-needed" | "available" | "missing" | "mismatch";
+  warnings: string[];
 }
 
 export interface PasswordPolicy {
@@ -355,6 +375,11 @@ export interface PasswordPolicy {
 }
 
 export interface AppConfig {
+  // 2 when the configuration has versions; absent for config.json.
+  schema_version?: number;
+  // Response-only: the version a save names in If-Match. null in managed mode.
+  generation?: string | null;
+  configuration?: ConfigurationState;
   auth?: Record<string, unknown>;
   mcp_oauth?: unknown;
   auth_runtime?: {

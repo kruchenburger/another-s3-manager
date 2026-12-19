@@ -58,6 +58,7 @@ DB_ENGINE_FILES = {
     "tests/test_web_user_lifecycle.py",
     "tests/test_default_role.py",
     "tests/access/test_access_configuration_races.py",
+    "tests/test_storage_attempts.py",
     "tests/configuration/test_configuration_publisher.py",
     "tests/configuration/test_configuration_snapshot.py",
     "tests/test_cli_config.py",

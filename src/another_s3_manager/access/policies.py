@@ -41,8 +41,18 @@ def role_is_granted(role: str, user: dict, config: dict) -> bool:
 
 
 def bucket_is_allowed(role_config: dict, bucket: str) -> bool:
+    """The one rule of `allowed_buckets`: missing or null is every bucket, a list is its members only.
+
+    So an empty list allows none. In `config.json` an empty list still means every bucket; loading
+    the file turns it into null.
+    """
     allowed = role_config.get("allowed_buckets")
-    return allowed is None or (isinstance(allowed, list) and (not allowed or bucket in allowed))
+    return allowed is None or (isinstance(allowed, list) and bucket in allowed)
+
+
+def allows_no_bucket(role_config: dict) -> bool:
+    """A role with "No buckets": it keeps its grants but reaches nothing."""
+    return role_config.get("allowed_buckets") == []
 
 
 def deletion_disabled(config: dict) -> bool:

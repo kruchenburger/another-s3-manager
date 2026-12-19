@@ -263,5 +263,5 @@ def test_web_role_changed_mapping(app_client, monkeypatch):
     assert response.status_code == 409
     assert response.json()["detail"]["code"] == "ROLE_CHANGED"
     assert response.json()["detail"]["message"] == (
-        "The role's storage settings changed while this move was running. Nothing more was copied or deleted."
+        "This role changed during the operation. Start the operation again."
     )

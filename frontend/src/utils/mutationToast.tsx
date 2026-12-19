@@ -23,6 +23,7 @@ interface MutationLike<TArgs> {
  *   - green toast with `successMessage` on success (5s autoClose)
  *   - red toast with `getErrorMessage(error)` on failure (10s autoClose)
  *   - optional `onSuccess` callback (typically modal close + state cleanup)
+ *   - no toast for an error the caller shows itself (`handled`)
  *
  * Both toasts render the AutoCloseProgress bar along their bottom edge so
  * the user has a visible hint of when the toast will dismiss.
@@ -39,6 +40,8 @@ export function runWithToasts<TArgs>(
     /** Overrides the generic error text (e.g. a per-code mapping). */
     errorMessage?: (error: unknown) => string;
     onError?: (error: unknown) => void;
+    /** True when `onError` shows this error itself, so no toast is needed. */
+    handled?: (error: unknown) => boolean;
   },
 ): void {
   mutation.mutate(args, {
@@ -56,6 +59,10 @@ export function runWithToasts<TArgs>(
       onSuccess?.();
     },
     onError: (e) => {
+      if (options?.handled?.(e)) {
+        options.onError?.(e);
+        return;
+      }
       notifications.show({
         title: "Error",
         message: (

@@ -35,6 +35,7 @@ export function AppHeader({ navOpened, onNavToggle }: AppHeaderProps) {
           onClick={onNavToggle}
           hiddenFrom="sm"
           size="sm"
+          aria-label={navOpened ? "Close navigation" : "Open navigation"}
         />
         <Link
           to="/"

@@ -11,7 +11,7 @@ import logging
 import os
 import sys
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import replace
 from pathlib import Path
@@ -36,6 +36,8 @@ logger = logging.getLogger(__name__)
 ConfigInvalid = configuration.ConfigInvalid
 StoredNameInvalid = configuration.StoredNameInvalid
 ConfigUpdateError = configuration.ConfigUpdateError
+ConfigConflict = configuration.ConfigConflict
+DocumentError = configuration.DocumentError
 GrantPruningError = configuration.GrantPruningError
 ROLE_SECRET_FIELDS = configuration.ROLE_SECRET_FIELDS
 sse_key_env_for = storage.sse_key_env_for
@@ -80,6 +82,21 @@ def load_config(force_reload: bool = False) -> Dict[str, Any]:
     write that depends on it, a rebuilt plain dictionary can't be rechecked.
     """
     return configuration.load(_source, force_reload)
+
+
+def current_config() -> Dict[str, Any]:
+    """The configuration as it is now, also inside an operation: for the check before each S3 request.
+
+    The cheapest current read of either authority: a look at the file's time and size, or one
+    read of the stored generation.
+    """
+    return load_config(force_reload=_database_configuration is not None)
+
+
+def is_in_use(config: Mapping[str, Any]) -> bool:
+    """Whether this process still works with the configuration `config` was read from. In memory only."""
+    authority = getattr(config, "authority", None)
+    return authority is None or configuration.in_use(_source, authority)
 
 
 # One per HTTP request, MCP tool call and console command; see configuration/service.py.
@@ -183,8 +200,13 @@ def check_changed_endpoints(roles: list[dict], old_roles: list[dict]) -> None:
 
 
 def file_config() -> Dict[str, Any]:
-    """The file-only config (no environment roles), freshly reloaded: the export's source."""
+    """The file-only config (no environment roles), freshly reloaded."""
     return configuration.file_document(_source)
+
+
+def redacted_export() -> str:
+    """The settings as a downloadable document: no environment roles and no secrets."""
+    return configuration.redacted_export(_source)
 
 
 def role_name_changes(payload_names, old_config: Dict[str, Any]) -> tuple[set, set]:
@@ -771,6 +793,23 @@ def apply_config_update(
     return configuration.publish_update(
         new, _source, load=load, save=save, prune=prune, clear_clients=clear_clients, log=log
     )
+
+
+def is_stored_in_database() -> bool:
+    """Whether the database, not `config.json`, is the authority."""
+    return _database_configuration is not None
+
+
+def parse_settings(raw: bytes) -> dict:
+    """The settings a client sends, read strictly. Raises `DocumentError`."""
+    return configuration.parse_json(raw, max_bytes=configuration.MAX_INTERCHANGE_BYTES)
+
+
+def publish_web_update(new: dict, *, actor: dict, expected_generation: int | None) -> configuration.Publication:
+    """Publish an administrator's save of the stored configuration (`is_stored_in_database`)."""
+    if _database_configuration is None:
+        raise RuntimeError("config.json is the authority")
+    return _database_configuration.publish_web(new, actor=actor, expected_generation=expected_generation)
 
 
 def resolve_base_path() -> tuple[str, str | None]:

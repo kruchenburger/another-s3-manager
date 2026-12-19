@@ -78,14 +78,15 @@ def test_get_config_hides_kms_key_id_and_sets_flag(app_client, monkeypatch):
     assert KMS_ID not in json.dumps(body) and KEY not in json.dumps(body)
 
 
-def test_export_keeps_file_role_kms_key_id_and_has_no_customer_key(app_client, monkeypatch):
+def test_export_only_marks_a_kms_key_id_and_has_no_customer_key(app_client, monkeypatch):
     monkeypatch.setenv("ASM_SSE_KEY_DEFAULT", KEY)
     write_roles(SSE_C_ROLE, KMS_ROLE)
     _, headers = login(app_client)
     response = app_client.get("/api/config/export", headers=headers)
     assert response.status_code == 200
     roles = {role["name"]: role for role in response.json()["roles"]}
-    assert roles["kms"]["sse_kms_key_id"] == KMS_ID  # owner decision Q3: the file backup keeps it
+    assert roles["kms"]["sse_kms_key_id_set"] is True and "sse_kms_key_id" not in roles["kms"]
+    assert KMS_ID not in response.text
     assert roles["Default"]["sse_customer_key_env"] == "ASM_SSE_KEY_DEFAULT"
     assert KEY not in response.text
 

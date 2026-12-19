@@ -152,7 +152,7 @@ describe("SettingsPage", () => {
 
   it("submits the form with the correct shape (MB → bytes conversion)", async () => {
     vi.mocked(getConfig).mockResolvedValue(baseConfig);
-    vi.mocked(saveConfig).mockResolvedValue(undefined);
+    vi.mocked(saveConfig).mockResolvedValue({});
     renderPage();
 
     await waitForSaveButton();
@@ -181,7 +181,7 @@ describe("SettingsPage", () => {
       ...baseConfig,
       max_file_size: oddByteCount,
     });
-    vi.mocked(saveConfig).mockResolvedValue(undefined);
+    vi.mocked(saveConfig).mockResolvedValue({});
     renderPage();
 
     await waitForSaveButton();
@@ -217,7 +217,7 @@ describe("SettingsPage", () => {
       current_role: "Default",
       is_read_only: false,
     });
-    vi.mocked(saveConfig).mockResolvedValue(undefined);
+    vi.mocked(saveConfig).mockResolvedValue({});
     renderPage();
     await waitForSaveButton();
     // Dirty any field so Save is enabled
@@ -259,7 +259,7 @@ describe("SettingsPage", () => {
       ...baseConfig,
       password_min_uppercase: 1,
     });
-    vi.mocked(saveConfig).mockResolvedValue(undefined);
+    vi.mocked(saveConfig).mockResolvedValue({});
     renderPage();
     await waitFor(() =>
       expect(screen.getByLabelText(/minimum length/i)).toBeInTheDocument(),
@@ -335,7 +335,7 @@ describe("SettingsPage", () => {
 
   it("clears dirty state after a successful save (Save button goes back to disabled)", async () => {
     vi.mocked(getConfig).mockResolvedValue(baseConfig);
-    vi.mocked(saveConfig).mockResolvedValue(undefined);
+    vi.mocked(saveConfig).mockResolvedValue({});
     renderPage();
 
     await waitForSaveButton();
@@ -363,7 +363,7 @@ describe("SettingsPage", () => {
 
   it("persists edits from multiple tabs in a single submit (shared form)", async () => {
     vi.mocked(getConfig).mockResolvedValue(baseConfig);
-    vi.mocked(saveConfig).mockResolvedValue(undefined);
+    vi.mocked(saveConfig).mockResolvedValue({});
     renderPage();
 
     await waitFor(() =>
@@ -401,8 +401,8 @@ describe("SettingsPage", () => {
     let resolveSave!: () => void;
     vi.mocked(getConfig).mockResolvedValue(baseConfig);
     vi.mocked(saveConfig).mockReturnValue(
-      new Promise<void>((res) => {
-        resolveSave = res;
+      new Promise((res) => {
+        resolveSave = () => res({});
       }),
     );
     renderPage();
@@ -491,7 +491,7 @@ describe("SettingsPage", () => {
 
   it("shows an inline error on Max client load when value exceeds the 200000 cap", async () => {
     vi.mocked(getConfig).mockResolvedValue(baseConfig);
-    vi.mocked(saveConfig).mockResolvedValue(undefined);
+    vi.mocked(saveConfig).mockResolvedValue({});
     renderPage();
     await waitForSaveButton();
 
@@ -524,8 +524,8 @@ describe("SettingsPage", () => {
     let resolveSave!: () => void;
     vi.mocked(getConfig).mockResolvedValue(baseConfig);
     vi.mocked(saveConfig).mockReturnValue(
-      new Promise<void>((res) => {
-        resolveSave = res;
+      new Promise((res) => {
+        resolveSave = () => res({});
       }),
     );
     renderPage();
@@ -608,7 +608,7 @@ describe("SettingsPage", () => {
 
   it("includes all four big-bucket keys in the save payload (no unit conversion)", async () => {
     vi.mocked(getConfig).mockResolvedValue(baseConfig);
-    vi.mocked(saveConfig).mockResolvedValue(undefined);
+    vi.mocked(saveConfig).mockResolvedValue({});
     renderPage();
 
     await waitForSaveButton();
@@ -772,13 +772,20 @@ describe("SettingsPage Download config button", () => {
     notifications.clean();
     vi.mocked(exportConfig).mockReset();
     vi.mocked(getConfig).mockResolvedValue(baseConfig);
-    vi.mocked(saveConfig).mockResolvedValue(undefined);
+    vi.mocked(saveConfig).mockResolvedValue({});
   });
 
-  it("renders the Download config (JSON) button", async () => {
+  it("offers a redacted download and says it is not a backup", async () => {
     renderPage();
-    const btn = await screen.findByRole("button", { name: /download config/i });
+    const btn = await screen.findByRole("button", {
+      name: "Download redacted config",
+    });
     expect(btn).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Credentials are omitted. This download is not a complete backup.",
+      ),
+    ).toBeInTheDocument();
   });
 
   it("calls exportConfig and triggers a download when clicked", async () => {
@@ -786,12 +793,20 @@ describe("SettingsPage Download config button", () => {
     const revokeObjectURL = vi.fn();
     global.URL.createObjectURL = createObjectURL;
     global.URL.revokeObjectURL = revokeObjectURL;
+    const names: string[] = [];
+    const click = vi
+      .spyOn(HTMLAnchorElement.prototype, "click")
+      .mockImplementation(function (this: HTMLAnchorElement) {
+        names.push(this.download);
+      });
 
     const blob = new Blob(['{"roles":[]}'], { type: "application/json" });
     vi.mocked(exportConfig).mockResolvedValue(blob);
 
     renderPage();
-    const btn = await screen.findByRole("button", { name: /download config/i });
+    const btn = await screen.findByRole("button", {
+      name: /download redacted config/i,
+    });
     fireEvent.click(btn);
 
     await waitFor(() => {
@@ -799,18 +814,24 @@ describe("SettingsPage Download config button", () => {
       expect(createObjectURL).toHaveBeenCalledWith(blob);
       expect(revokeObjectURL).toHaveBeenCalledWith("blob:test");
     });
+    expect(names).toEqual(["config.redacted.json"]);
+    click.mockRestore();
   });
 
   it("shows an error notification when exportConfig fails", async () => {
     vi.mocked(exportConfig).mockRejectedValue(new Error("Forbidden"));
 
     renderPage();
-    const btn = await screen.findByRole("button", { name: /download config/i });
+    const btn = await screen.findByRole("button", {
+      name: /download redacted config/i,
+    });
     fireEvent.click(btn);
 
     await waitFor(() => {
       expect(
-        screen.getByText(/failed to download config/i),
+        screen.getByText(
+          "Could not download the redacted configuration. Try again.",
+        ),
       ).toBeInTheDocument();
     });
   });

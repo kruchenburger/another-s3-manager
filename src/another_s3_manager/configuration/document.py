@@ -98,11 +98,36 @@ class ConfigUpdateError(Exception):
         self.detail = detail
 
 
+# What an API client reads for each code, whatever the reason in the log says.
+_PUBLIC_MESSAGES = {
+    "CONFIG_INVALID_JSON": "Configuration must be a valid JSON object.",
+    "CONFIG_PRECONDITION_INVALID": "If-Match must contain one configuration ETag returned by this instance.",
+    "CONFIG_CONFLICT": "Configuration changed since you opened this page. Reload it before saving.",
+    "CONFIG_TOO_LARGE": "Configuration exceeds the supported size limit.",
+    "CONFIG_VERSION_UNSUPPORTED": "This configuration version is not supported by this ASM release.",
+    "CONFIG_VERSION_REQUIRED": (
+        "This configuration contains No buckets access rules. Use a client that sends schema_version 2."
+    ),
+    "CONFIG_OPERATOR_ONLY": (
+        "This setting is controlled by the operator. Use the configuration console or the managed file."
+    ),
+    "CONFIG_RUNTIME_FIELD": "Runtime and protection metadata cannot be saved as configuration.",
+    "CONFIG_KEY_UNAVAILABLE": (
+        "The configuration key is missing or does not match. "
+        "Ask the operator to restore or recover it before storing credentials."
+    ),
+    "CONFIG_SAVE_FAILED": "Failed to update configuration. See the server logs.",
+}
+
+
 class DocumentError(Exception):
     """A refused document or change: a stable `code` and a reason that names fields, never values.
 
     Not a ValueError, for the same reason as ConfigInvalid.
     """
+
+    def public_message(self) -> str:
+        return _PUBLIC_MESSAGES.get(self.code, f"Configuration is invalid and was not applied: {self.reason}.")
 
     def __init__(self, code: str, reason: str):
         super().__init__(reason)
@@ -114,9 +139,7 @@ class ConfigConflict(DocumentError):
     """The stored configuration is not the one this change was prepared against."""
 
     def __init__(self, current_generation: int):
-        super().__init__(
-            "CONFIG_CONFLICT", "Configuration changed since you opened this page. Reload it before saving."
-        )
+        super().__init__("CONFIG_CONFLICT", _PUBLIC_MESSAGES["CONFIG_CONFLICT"])
         self.current_generation = current_generation
 
 
@@ -239,13 +262,14 @@ def env_role_unchanged(sent: Dict[str, Any], synthesized: Dict[str, Any]) -> boo
     """A repeated environment role must be exactly what GET /api/config showed.
 
     GET hides every ROLE_SECRET_FIELDS value and adds managed_by_env: True (and
-    sse_kms_key_id_set when a key ID exists), so a missing, empty or redacted secret and those
-    markers are accepted; every other field (description included) must match. Any other
+    sse_kms_key_id_set when a key ID exists, and available: True with a stored configuration), so a
+    missing, empty or redacted secret and those markers are accepted; every other field (description included) must match. Any other
     secret is refused, even the real one: accepting it would confirm a guess.
     """
     sent = dict(sent)
-    if sent.get("managed_by_env") is True:
-        del sent["managed_by_env"]
+    for marker in ("managed_by_env", "available"):
+        if sent.get(marker) is True:
+            del sent[marker]
     if "sse_kms_key_id_set" in sent and sent["sse_kms_key_id_set"] is bool(synthesized.get("sse_kms_key_id")):
         del sent["sse_kms_key_id_set"]
     expected = {key: value for key, value in synthesized.items() if key not in ROLE_SECRET_FIELDS}
@@ -667,7 +691,15 @@ _RUNTIME_SETTINGS = frozenset(
     {"auth_runtime", "configuration", "current_role", "data_dir", "generation", "is_read_only"}
 )
 _RUNTIME_ROLE_FIELDS = frozenset(
-    {"available", "managed_by_env", "sse_approved", "sse_key_from_env", "sse_kms_key_id_set", "unavailable_code"}
+    {
+        "available",
+        "managed_by_env",
+        "sse_approved",
+        "sse_key_from_env",
+        "sse_kms_key_id_set",
+        "unavailable_code",
+        "unavailable_reason",
+    }
 )
 # Parts of the stored form and its control record.
 _INTERNAL_SETTINGS = frozenset({"config", "control", "protection"})
@@ -744,9 +776,20 @@ def convert_legacy(legacy: dict) -> dict:
     for role in config["roles"]:
         for key in _RUNTIME_ROLE_FIELDS & role.keys():
             del role[key]
-        if role.get("allowed_buckets") == []:
-            role["allowed_buckets"] = None
+    read_legacy_bucket_lists(config["roles"])
     return config
+
+
+def config_json_settings(content: dict) -> dict:
+    """`config.json` as schema-2 settings while it is the authority: always the 1.x form, whatever it declares."""
+    return convert_legacy({key: value for key, value in content.items() if key != "schema_version"})
+
+
+def read_legacy_bucket_lists(roles: list) -> None:
+    """Give the bucket lists of a 1.x document their schema-2 meaning, in place: `[]` is every bucket."""
+    for role in roles:
+        if isinstance(role, dict) and role.get("allowed_buckets") == []:
+            role["allowed_buckets"] = None
 
 
 def parse_interchange(raw: bytes | str) -> Interchange:
@@ -1057,13 +1100,48 @@ def enforce_web_authority(candidate: dict, stored: dict, approved_roles: Collect
     ]
 
 
+def editable_role(stored: dict) -> dict:
+    """A stored role as an administrator may see it and send it back, also one that can't be used.
+
+    Without secrets, and without what no client may send: runtime markers and misplaced envelopes.
+    """
+    return {
+        key: deepcopy(value)
+        for key, value in stored.items()
+        if key not in (*ROLE_SECRET_FIELDS, *_RUNTIME_ROLE_FIELDS, "sse_kms_key_id_clear")
+        and _envelope_path(value, key) is None
+    }
+
+
+def _as_schema_2(sent: dict, stored_roles: list[dict]) -> dict:
+    """The settings of a save (a private copy) without the version it declares.
+
+    A client that declares none speaks 1.x, where an empty bucket list means every bucket. It may
+    not save a role that allows none: it would open the role without anybody asking for that.
+    """
+    if "schema_version" in sent:
+        config = deepcopy(sent)
+        _require_schema_version(config.pop("schema_version"))
+        redacted = config.pop("redacted", False)
+        if type(redacted) is not bool:
+            raise ConfigUpdateError(400, "redacted must be true or false")
+        if redacted:
+            _take_kms_markers(config["roles"])  # an omitted key ID is kept anyway
+        return config
+    closed = {role["name"] for role in stored_roles if role.get("allowed_buckets") == []}
+    for role in sent["roles"]:
+        if role["name"] in closed and role.get("allowed_buckets") in (None, []):
+            raise DocumentError("CONFIG_VERSION_REQUIRED", f"role '{role['name']}' would allow every bucket")
+    return convert_legacy(sent)
+
+
 def prepare_web_publication(
     new: dict, stored: dict, env: UpdateEnvironment, *, unavailable: Collection[str], locked: Collection[str]
 ) -> ConfigUpdate:
     """The settings a web save publishes over the stored ones, secrets still in their envelopes.
 
-    `unavailable` names the stored roles that can't be used now. Sent back unchanged, such a role
-    is carried over exactly as stored, without validation: a lost key, a damaged definition or a
+    `new` is what the client sent, with or without a `schema_version` (`_as_schema_2`). `unavailable` names the stored roles that can't be used now. Sent back unchanged, such a role
+    is carried over exactly as stored, without validation (`editable_role` is what a client sees of it): a lost key, a damaged definition or a
     role without its secret never blocks an unrelated save. Every other role must be usable.
     The grants to prune are the publisher's own business. `locked` is
     `protection.web_locked_roles`. Raises ConfigUpdateError for invalid input and DocumentError
@@ -1071,7 +1149,7 @@ def prepare_web_publication(
     """
     require_roles(new)
     old = _with_named_roles(stored)
-    sent = _external_settings(new, old, env)
+    sent = _external_settings(new, old, env, from_client=True)
     try:
         _refuse_operator_settings(preserve_auth_fields(sent, old), old)
     except ValueError as error:
@@ -1124,8 +1202,11 @@ def _with_named_roles(stored: dict) -> dict:
     return old
 
 
-def _external_settings(new: dict, old: dict, env: UpdateEnvironment) -> dict:
-    """A private copy of sent settings without environment roles, refused when their shape is wrong."""
+def _external_settings(new: dict, old: dict, env: UpdateEnvironment, *, from_client: bool = False) -> dict:
+    """A private copy of sent settings without environment roles, refused when their shape is wrong.
+
+    `from_client`: they may still declare a version, or be in the 1.x form. A file is already read.
+    """
     try:
         _require_role_objects(new)
         names = accounts.validate_role_names(
@@ -1136,8 +1217,9 @@ def _external_settings(new: dict, old: dict, env: UpdateEnvironment) -> dict:
     except ValueError as error:
         raise ConfigUpdateError(400, str(error)) from None
     try:
+        sent = _as_schema_2(new, old["roles"]) if from_client else deepcopy(new)
         # First: an environment role comes back with the markers GET added to it.
-        sent = {**deepcopy(new), "roles": _drop_env_roles_from_update(deepcopy(new["roles"]), env.env_bootstrap())}
+        sent["roles"] = _drop_env_roles_from_update(sent["roles"], env.env_bootstrap())
     except ValueError as error:
         raise ConfigUpdateError(422, str(error)) from None
     refuse_internal_fields(sent)
@@ -1168,7 +1250,7 @@ def _prepare_publication(
         if role["name"] in unavailable
         and role["name"] in existing
         and not role.get("sse_kms_key_id_clear")
-        and not _changed_role_fields(role, existing[role["name"]], omissions_keep=omissions_keep)
+        and not _changed_role_fields(role, editable_role(existing[role["name"]]), omissions_keep=omissions_keep)
     }
     carried_names = {role["name"] for role in carried.values()}
     old_roles, kept_secrets = _hide_stored_secrets([r for r in baseline["roles"] if r["name"] not in carried_names])

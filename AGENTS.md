@@ -215,6 +215,9 @@ call it and translate its error.
   the deletion gate (instance-wide and per role: `deletion_allowed` / `require_delete`), composed by `require_destructive` (role grant, bucket allow-list, then deletion gate). `policies.py` holds pure rules over a passed-in config, `service.py`
   raises `AccessDenied(code, message)` (a `PermissionError` subclass), `__init__.py` is the
   public API. Adapters map `AccessDenied.code` to their own answer in one table each.
+  A bucket list means one thing in `policies.py`: missing or `null` is every bucket, a list is its members, `[]` is
+  none (`allows_no_bucket`). `config.json` keeps its 1.x meaning because the snapshot turns its `[]` into `null`.
+  `list_buckets_for_role` answers `[]` for a No buckets role without calling S3.
 - `storage/` — path and prefix rules (`paths.py`: object key, folder prefix, delete
   target, search prefix, exact move/folder keys) and limit checks (`limits.py`: upload
   size, presigned TTL grant and its 60 s floor). Pure: imports no config, Access, S3
@@ -281,6 +284,21 @@ call it and translate its error.
   raw body of whatever the role's `endpoint_url` returned; KMS key IDs are redacted. Both
   adapters therefore answer one failure alike (a missing bucket is `S3_NOT_FOUND` in MCP too).
   Moves still reach S3 through `move_jobs`.
+- Every S3 request is admitted (`s3_client.Attempt`). `admit` authorizes a `*_for_role` operation and
+  pins the role's connection (storage target and signing secret; the secret is only compared in memory); `run_admitted` (moves and folders: `admitted` with `s3_unit`) makes it
+  active for the block. A `before-sign.s3` handler on every client runs `Attempt.check` before each
+  signed HTTP attempt (pages, parts, SDK and credential retries, aborts, probes, presign): account by id
+  and generation, role, buckets, role availability, target, all against `config.current_config()`,
+  never the operation's pinned snapshot. A different connection is `ROLE_CHANGED`.
+  An adapter that calls several operations for one request wraps them in `storage_service.one_action()`
+  (`read_file`); a nested one joins the outer. `move_object_for_role` is one action; a move job pins the
+  target for the whole job and the secret per unit. Requests of a destructive
+  guard keep their stricter check (deletion gate too) instead. A new S3 operation needs `admit` and
+  `run_admitted`, and its worker threads must run in the caller's context (`_ContextExecutor`).
+  `REFUSALS` are final: never retried, never classified as S3 errors. A refused
+  `AbortMultipartUpload` adds a note about the parts left behind. Clients are cached per role under
+  (authority, target), built and probed under a per-key lock only, and stored only if no clients were
+  dropped meanwhile and their configuration is still in use.
 - `configuration/` — loading, updating and publishing the configuration. `document.py` holds the
   pure rules over a document: what a save may omit (`merge_update`, stored secrets and role
   security fields), what it may not change (`mcp_oauth`, `email_linking`, environment roles),
@@ -300,7 +318,7 @@ call it and translate its error.
   `config.operation()` is one operation boundary: an HTTP request (`_ConfigurationOperation`, outside
   every other middleware but the base path), an MCP tool call (`_tool_call`), a console recovery
   write. Inside it the stored configuration is read once and `force_reload=True` moves on to the
-  current generation. Outside (move jobs) every load is current. `config.json` is never pinned:
+  current generation. Outside (move jobs) every load is current. `config.current_config()` is the read for a check before an S3 request: one stat of the file, or one read of the stored generation. `config.json` is never pinned:
   an edit is visible on the next load, also inside an operation.
 - `configuration/` also holds the building blocks of the 2.0.0 database configuration. The server
   does not select them yet: `config._database_configuration` is None, `config.json` is the only
@@ -392,6 +410,7 @@ call it and translate its error.
   `tests/test_mcp_env_roles.py`; Configuration boundaries, formats, protection, publisher and snapshots in
   `tests/configuration/`, the `asm config` commands in `tests/test_cli_config.py`; what a lost race with a publication does to each Access write in
   `tests/access/test_access_configuration_races.py` (both authorities, `stored_config.before_write`);
+  changes during an S3 operation in `tests/test_storage_attempts.py` (scripted transport, no network);
   `tests/conftest.py` clears every s3manager variable.
 
 ## Database
@@ -779,7 +798,7 @@ before returning links. Proxy and browser DNS decisions are outside ASM.
 - Logout always clears the ASM cookie. It does not revoke copied cookies, bump the epoch or sign out of the IdP.
 - Automatic refresh of expired credentials
 - Granular per-role, per-bucket access control
-- Role-level delete permission: a role with `"allow_delete": false` in `config.json` blocks deleting (file, folder, move, move cleanup, MCP `delete_file` / `copy_object(delete_source)`) for everyone using it, admins included; before every destructive S3 HTTP attempt (including SDK retries), Storage reloads config and the current user by id and rechecks role grants, bucket access and the deletion gate through Access. Absent = allowed; any non-boolean value = denied. Overwriting a key by upload/copy is not covered. `POST /api/config` keeps the flag when the body omits it
+- Role-level delete permission: a role with `"allow_delete": false` in `config.json` blocks deleting (file, folder, move, move cleanup, MCP `delete_file` / `copy_object(delete_source)`) for everyone using it, admins included; before every destructive S3 HTTP attempt (including SDK retries), Storage reloads config and the current user by id and rechecks role grants, bucket access and the deletion gate through Access (every other S3 request has the same recheck without the deletion gate, see Contexts). Absent = allowed; any non-boolean value = denied. Overwriting a key by upload/copy is not covered. `POST /api/config` keeps the flag when the body omits it
 - Brute-force defense: per-username ban (3 failed attempts → 1h ban). **Admins exempt** to avoid DoS on the predictable `admin` username — admin protection must come from deployment layer (see "Production deployment" in README). A ban answers exactly like a wrong password (401, same body, same hashing work via `passwords.verify_dummy_password`); only `as3m_auth_logins_total{result="banned"}` and the log tell them apart. `_login_attempts` is an LRU bounded at `MAX_TRACKED_LOGIN_USERNAMES`.
 - `must_change_password` is enforced server-side: `access.require_password_current` (one home) refuses the account with `PASSWORD_CHANGE_REQUIRED`; the web adapter (`auth.require_password_current`) opens only `GET /api/me` and `PUT /api/me/password` (logout needs no session), MCP bearer auth refuses existing tokens until the change (they are not revoked). `/api/me` carries `password_policy` for the change page.
 - `POST /api/login` and `POST /api/logout` depend on `auth.require_same_origin`: `Sec-Fetch-Site` decides when present (`same-origin`/`none`); else `Origin`/`Referer` must match the `Host` header (either scheme) or the `PUBLIC_URL` origin; no such header passes (non-browser clients). 403 `CROSS_SITE_REQUEST`.
@@ -819,10 +838,12 @@ The React SPA consumes existing backend endpoints plus a small set added for SPA
 - `PUT /api/me/password` — self-service password change (JSON `{current_password, new_password}`); requires current password, rejects identical new password
 - `GET /api/admin/bans` — list active bans (returns `{bans}`)
 - `DELETE /api/admin/bans/{u}` — unban user
-- `GET /api/config` — read whole config including derived `data_dir` / `current_role` / `is_read_only` and per-role `managed_by_env` (response-only; the SPA's `toWritableConfig` drops those roles from saves)
-- `GET /api/config/export` — the file config only: roles set by environment variables are never exported
+- `GET /api/config` — read whole config including derived `data_dir` / `current_role` / `is_read_only` and per-role `managed_by_env` (response-only; the SPA's `toWritableConfig` drops those roles from saves). A role without a bucket restriction shows `allowed_buckets: null`, also when the file says `[]`
+- `GET /api/config/export` — `config.redacted.json` in the schema-2 form with `"redacted": true`: no credentials, `sse_kms_key_id_set` marks a left-out KMS key ID, roles set by environment variables are left out. Not a backup
 - `GET /api/app-info` — public; includes `cookie_secure` so the sign-in page can explain a dropped cookie over plain HTTP
 - `POST /api/config` — write config; React strips derived fields via `toWritableConfig()` to avoid persisting runtime values. New role names must be unique, without commas or surrounding whitespace. Grants (`user_roles`, `default_role`) for added names are pruned before saving and for removed names after saving, so a re-created name never inherits old grants. Everywhere else a non-admin's grants are filtered by the current config (`users.effective_allowed_roles`); startup only logs dangling grants
+- With a stored configuration (dormant, tests only) both `/api/config` routes are versioned. GET adds `schema_version: 2`, `generation` (a string), `ETag: "asm-config-<generation>"`, per-role `available` / `unavailable_code`, and for admins `unavailable_reason`, `sse_approved` and `configuration` (`mode`, `endpoint_policy`, `key_state`, `warnings`); an unusable role is shown to admins as stored and goes back unchanged. POST takes an optional `If-Match`: another current version is 412 `CONFIG_CONFLICT` with `current_generation`; without the header the save applies over whatever is stored. It answers with the new `generation`, the ETag and `config`: the GET answer (`main._config_view`) for the snapshot it has just published (`Publication.snapshot`), not a second read. Errors are `{code, message}` with fixed texts, statuses in `main._CONFIG_ERROR_STATUS`. A POST without `schema_version` that would leave a No buckets role unrestricted (`allowed_buckets` omitted, `null` or `[]`) is `CONFIG_VERSION_REQUIRED`, while an explicit list of buckets is accepted; with `config.json` any `schema_version` is refused (`CONFIG_VERSION_UNSUPPORTED`)
+- SPA side: `features/admin/configState.ts` reads that state, `useConfigEditor` is the only way Settings and Roles save. It keeps the document a draft started from, sends its generation and blocks further saves after a conflict until the admin reloads. After a successful save the page installs `config` from the answer as it is; never rebuild it in TypeScript, or the next save restores what the server pruned; `CONFIG_*` load errors hide or lock the form and keep the draft. Without `schema_version: 2` the pages behave as in 1.x
 - `GET /api/me/tokens` — list authenticated user's active MCP tokens (table `api_tokens` kept for backwards compatibility)
 - `POST /api/me/tokens` — create MCP token (returns plaintext token once; stored as SHA-256 hash)
 - `PUT /api/me/tokens/{id}` — update editable metadata (`name`, `is_read_only`, `max_read_bytes`); 400 on empty body / out-of-range, 404 on missing/revoked, 409 on name collision

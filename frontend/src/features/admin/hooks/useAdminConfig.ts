@@ -20,11 +20,17 @@ export function useAdminConfig() {
   });
 }
 
-export function useSaveConfig() {
+export function useSaveConfig(generation?: string | null) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (config: AppConfig) => saveConfig(config),
-    onSuccess: () => {
+    mutationFn: (config: AppConfig) => saveConfig(config, generation),
+    onSuccess: (response) => {
+      // Installed as it is, so the page leaves the previous version without the refetch
+      // below. Never rebuild it from what was sent: the server also removes and normalizes
+      // things, and the next save would bring them back.
+      if (response?.config) {
+        qc.setQueryData(adminConfigQueryKey, response.config);
+      }
       qc.invalidateQueries({ queryKey: adminConfigQueryKey });
       // /api/me surfaces config-derived flags (currently disable_deletion;
       // future flags too). Invalidate so the FileBrowser disable-Delete UX

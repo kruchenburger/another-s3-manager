@@ -135,7 +135,7 @@ describe("RolesPage", () => {
 
   it("deletes a role through ConfirmDeleteModal", async () => {
     vi.mocked(getConfig).mockResolvedValue(baseConfig);
-    vi.mocked(saveConfig).mockResolvedValue(undefined);
+    vi.mocked(saveConfig).mockResolvedValue({});
     renderPage();
 
     await waitFor(() => expect(screen.getByText("R2")).toBeInTheDocument());
@@ -259,7 +259,7 @@ describe("RolesPage", () => {
 
   it("preserves the existing secret when Save is clicked without typing one", async () => {
     vi.mocked(getConfig).mockResolvedValue(baseConfig);
-    vi.mocked(saveConfig).mockResolvedValue(undefined);
+    vi.mocked(saveConfig).mockResolvedValue({});
     renderAt("/admin/roles/R2");
 
     await waitFor(() =>
@@ -285,7 +285,7 @@ describe("RolesPage", () => {
 
   it("uses the new secret when one is typed in the edit drawer", async () => {
     vi.mocked(getConfig).mockResolvedValue(baseConfig);
-    vi.mocked(saveConfig).mockResolvedValue(undefined);
+    vi.mocked(saveConfig).mockResolvedValue({});
     renderAt("/admin/roles/R2");
 
     await waitFor(() =>
@@ -392,7 +392,7 @@ describe("RolesPage roles set by environment variables", () => {
 
   it("leaves the env role out when deleting another role", async () => {
     vi.mocked(getConfig).mockResolvedValue(envConfig);
-    vi.mocked(saveConfig).mockResolvedValue(undefined);
+    vi.mocked(saveConfig).mockResolvedValue({});
     renderPage();
     await screen.findByText("R2");
     fireEvent.click(screen.getByRole("button", { name: /delete R2/i }));

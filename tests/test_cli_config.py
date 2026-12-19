@@ -221,6 +221,32 @@ def test_looking_works_while_config_json_is_the_authority(run, tmp_path):
     assert document.parse_interchange(output.read_bytes()).config["roles"][0]["name"] == "Default"
 
 
+@pytest.mark.parametrize("version", [{}, {"schema_version": 2}], ids=["plain", "versioned"])
+def test_an_empty_bucket_list_of_config_json_is_exported_as_every_bucket(run, tmp_path, version):
+    """As the server reads that file, whatever version it declares."""
+    config.CONFIG_FILE.write_text(json.dumps({**version, "roles": [{**TEAM, "allowed_buckets": []}]}))
+    redacted, full = tmp_path / "redacted.json", tmp_path / "full.json"
+    run("config", "export", "--output", redacted)
+    run("config", "export", "--output", full, "--include-secrets", "--yes")
+    for path in (redacted, full):
+        assert json.loads(path.read_text(encoding="utf-8"))["roles"] == [{**TEAM, "allowed_buckets": None}]
+
+
+def test_the_console_and_the_web_download_write_the_same_export(run, tmp_path, monkeypatch):
+    """Also with a role that holds what no document may hold."""
+    damaged = {**TEAM, "name": "Damaged", "sse_approved": True, "region": {"encrypted": {"token": "lost"}}}
+    stored = deepcopy(PINNED)
+    stored["config"]["roles"].append(damaged)
+    DatabaseStore(monkeypatch, {"roles": [DEFAULT]})
+    write_rows(json.dumps(stored), generation=2)
+    output = tmp_path / "export.json"
+    run("config", "export", "--output", output)
+    text = output.read_text(encoding="utf-8")
+    assert text == config.redacted_export()
+    roles = {role["name"]: role for role in json.loads(text)["roles"]}
+    assert roles["Damaged"] == {**TEAM, "name": "Damaged"} and roles["Keys"]["sse_kms_key_id_set"] is True
+
+
 def test_managed_settings_change_only_in_their_file(run, write):
     write_rows(None, generation=4, control=MANAGED)
     before = table()
