@@ -11,6 +11,8 @@ from another_s3_manager.accounts.endpoints import classify_address as classify_a
 from another_s3_manager.accounts.endpoints import endpoint_origin as endpoint_origin
 from another_s3_manager.accounts.endpoints import invalid_endpoint_message as invalid_endpoint_message
 from another_s3_manager.accounts.endpoints import parse_endpoint_policy as parse_endpoint_policy
+from another_s3_manager.accounts.roles import require_connection_fields as require_connection_fields
+from another_s3_manager.accounts.roles import role_definition_problem as role_definition_problem
 from another_s3_manager.accounts.roles import validate_allowed_buckets
 from another_s3_manager.accounts.roles import validate_role_definition as validate_role_definition
 from another_s3_manager.accounts.roles import validate_role_names as validate_role_names
