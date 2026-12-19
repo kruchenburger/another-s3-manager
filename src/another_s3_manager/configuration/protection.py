@@ -159,6 +159,12 @@ def ring_for_new_values(document: StoredDocument, ring: KeyRing | None, source: 
     return _require_ring(document, ring)
 
 
+def trial_ring() -> KeyRing:
+    """A key nobody keeps: it shows what a change would store while nothing may be written yet."""
+    key = Fernet.generate_key()
+    return KeyRing(MultiFernet([Fernet(key)]), (_mac_key(base64.urlsafe_b64decode(key)),))
+
+
 def default_key_matches(document: StoredDocument, source: KeySource) -> bool:
     """Whether a configured key hides the default file that actually fits (a precedence mistake)."""
     if source.is_default:
@@ -544,7 +550,7 @@ class KeyMaintenance:
     endpoint_exception: bool
 
 
-def _open_for_maintenance(document: StoredDocument, ring: KeyRing) -> list[tuple[str, dict, tuple[str, ...]]]:
+def _open_for_maintenance(document: StoredDocument, ring: KeyRing | None) -> list[tuple[str, dict, tuple[str, ...]]]:
     """(label, role opened as far as it goes, fields that stayed closed) per stored role."""
     opened = []
     for index, role in enumerate(document.config["roles"]):
@@ -558,6 +564,13 @@ def _open_for_maintenance(document: StoredDocument, ring: KeyRing) -> list[tuple
 
 def _unreadable(opened: list[tuple[str, dict, tuple[str, ...]]]) -> tuple[tuple[str, str], ...]:
     return tuple((label, name) for label, _, closed in opened for name in closed)
+
+
+def open_settings(document: StoredDocument, ring: KeyRing | None) -> tuple[dict, tuple[tuple[str, str], ...]]:
+    """The settings with every readable secret opened, and the (role, field) of the others."""
+    opened = _open_for_maintenance(document, ring if key_state(document, ring) == "available" else None)
+    roles = [role for stored, (_, role, _) in zip(document.config["roles"], opened) if isinstance(stored, dict)]
+    return {**deepcopy(document.config), "roles": roles}, _unreadable(opened)
 
 
 def rekey(document: StoredDocument, ring: KeyRing | None) -> KeyMaintenance:
@@ -604,13 +617,13 @@ def recover(document: StoredDocument, ring: KeyRing | None) -> KeyMaintenance:
     byte: it keeps its role unavailable, while a removed `sse_kms_key_id` would silently mean
     the bucket's default key. Every approval and the endpoint exception are removed.
     """
-    if ring is None:
-        raise DocumentError("CONFIG_KEY_UNAVAILABLE", "recovery needs a new configuration key")
     state = key_state(document, ring)
     if state == "available":
         raise DocumentError("CONFIG_INVALID", "the configuration key opens this configuration; nothing to recover")
     if state == "not-needed":
         raise DocumentError("CONFIG_INVALID", "this configuration has no protected values; nothing to recover")
+    if ring is None:
+        raise DocumentError("CONFIG_KEY_UNAVAILABLE", "recovery needs a new configuration key")
     return KeyMaintenance(
         _settled(document.config, Protection(key_check=_new_key_check(ring))),
         _unreadable(_open_for_maintenance(document, ring)),
