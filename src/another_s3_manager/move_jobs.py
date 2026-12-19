@@ -278,7 +278,8 @@ def build_plan(user, role, bucket, request):
     cfg = require_access(user, role, bucket, deleting=True)
     storage_fingerprint = s3_client.role_storage_fingerprint(role, cfg)
     roots = roots_for(request)
-    with s3_client.admitted(s3_client.Attempt(role, user, (bucket,), storage_fingerprint)):
+    attempt = s3_client.Attempt(role, user, (bucket,), storage_fingerprint)
+    with s3_client.admitted(attempt):
         entries = enumerate_sources(role, bucket, roots)
     sources = {e.source for e in entries}
     destinations = set()
@@ -291,7 +292,7 @@ def build_plan(user, role, bucket, request):
         for index in range(1, len(parts)):
             if "/".join(parts[:index]) in destinations:
                 raise MoveError("PLAN_CONFLICT", 409)
-    with s3_client.admitted(s3_client.Attempt(role, user, (bucket,), storage_fingerprint)):
+    with s3_client.admitted(attempt):
         for _, target, _ in roots:
             if s3_unit(role, "head", lambda client: name_exists(client, bucket, target)):
                 raise MoveError("CONFLICT", 409)

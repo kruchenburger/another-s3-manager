@@ -1152,7 +1152,8 @@ async def read_file(
     detection and decode with errors='replace' (undecodable bytes become the
     UTF-8 replacement character).
     """
-    with _tool_call("read_file"):
+    # HEAD, the sample and the read answer one request: they must see one storage.
+    with _tool_call("read_file"), _storage_service.one_action():
         token, user = await authenticate_mcp_request(_get_current_request())
         config = _config_module.load_config(force_reload=False)
         effective_max = access_service.effective_read_cap(

@@ -282,11 +282,13 @@ call it and translate its error.
   adapters therefore answer one failure alike (a missing bucket is `S3_NOT_FOUND` in MCP too).
   Moves still reach S3 through `move_jobs`.
 - Every S3 request is admitted (`s3_client.Attempt`). `admit` authorizes a `*_for_role` operation and
-  pins the role's storage target; `run_admitted` (moves and folders: `admitted` with `s3_unit`) makes it
+  pins the role's connection (storage target and signing secret; the secret is only compared in memory); `run_admitted` (moves and folders: `admitted` with `s3_unit`) makes it
   active for the block. A `before-sign.s3` handler on every client runs `Attempt.check` before each
   signed HTTP attempt (pages, parts, SDK and credential retries, aborts, probes, presign): account by id
   and generation, role, buckets, role availability, target, all against `config.current_config()`,
-  never the operation's pinned snapshot. A different target is `ROLE_CHANGED`. Requests of a destructive
+  never the operation's pinned snapshot. A different connection is `ROLE_CHANGED`.
+  An adapter that calls several operations for one request wraps them in `storage_service.one_action()`
+  (`read_file`); a move pins the target for the whole job and the secret per unit. Requests of a destructive
   guard keep their stricter check (deletion gate too) instead. A new S3 operation needs `admit` and
   `run_admitted`, and its worker threads must run in the caller's context (`_ContextExecutor`).
   `REFUSALS` are final: never retried, never classified as S3 errors. A refused

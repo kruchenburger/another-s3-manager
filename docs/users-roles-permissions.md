@@ -68,8 +68,8 @@ download whose data is already flowing finishes. If an upload was cut off betwee
 its parts, the error says that an unfinished multipart upload was left in the
 bucket; remove it with your storage provider's tools or a lifecycle rule.
 
-Changing a role's storage settings (endpoint, region, credentials type, access key
-ID or encryption) stops its running operations with "This role changed during the
+Changing a role's storage settings (endpoint, region, credentials type, access
+key or encryption) stops its running operations with "This role changed during the
 operation. Start the operation again."
 
 ## Users without access

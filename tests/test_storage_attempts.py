@@ -8,6 +8,8 @@ import io
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlsplit
 
 import boto3
@@ -15,12 +17,14 @@ import pytest
 from botocore.awsrequest import AWSResponse
 from botocore.config import Config
 
-from another_s3_manager import access, config, s3_client, users
+from another_s3_manager import access, config, mcp_server, s3_client, users
 from another_s3_manager import move_jobs as moves
 from another_s3_manager.errors import MoveError, RoleUnavailableError, S3OperationError
+from another_s3_manager.mcp_errors import McpError
 from tests.configuration.stored_config import DatabaseStore, FileStore
 
 TEAM = {"name": "Team", "type": "default", "region": "eu-west-1", "allowed_buckets": ["bucket", "other"]}
+KEYED = {**TEAM, "type": "credentials", "access_key_id": "AKIA" + "A" * 16, "secret_access_key": "example-old"}
 OTHER = {"name": "Other", "type": "default", "region": "eu-west-1", "allowed_buckets": ["bucket"]}
 ENTRY = moves.Entry("source/file", "dest/file", '"e"', 3, None)
 PART = 8 * 1024 * 1024
@@ -269,6 +273,44 @@ def test_a_slow_build_blocks_neither_another_role_nor_a_publication(wire, alice)
     assert wire.built == ["Team", "Other"]
 
 
+def test_one_build_at_a_time_until_the_last_waiter_is_done(wire, alice):
+    """A builds and B waits; clients are dropped, so A's is not cached and B builds. C must wait for B."""
+    arrived = threading.Semaphore(0)
+    waiting = []
+
+    class Announced:
+        def __init__(self, lock):
+            self.lock = lock
+
+        def __enter__(self):
+            arrived.release()
+            self.lock.acquire()
+
+        def __exit__(self, *_):
+            self.lock.release()
+
+    with ThreadPoolExecutor(2) as pool:
+
+        def building(_role):
+            number = len(wire.built)
+            if number > 2:
+                return
+            if number == 1:
+                [build] = s3_client._client_builds.values()
+                build.lock = Announced(build.lock)
+            waiting.append(pool.submit(s3_client.get_s3_client, "Team"))
+            assert arrived.acquire(timeout=10), "the request did not wait for the build in progress"
+            if number == 1:
+                s3_client.clear_s3_clients_cache()
+
+        wire.building = building
+        first = s3_client.get_s3_client("Team")
+        second, third = (request.result(timeout=10) for request in waiting)
+    assert wire.built == ["Team", "Team"]
+    assert second is third and second is not first
+    assert s3_client._client_builds == {}
+
+
 def test_a_revoked_operation_sends_no_probe(store, wire, alice):
     """The client is built inside the operation, and access ends during its first probe."""
     wire.statuses["ListBuckets", 1] = (403, "AccessDenied")
@@ -337,6 +379,110 @@ def test_a_response_that_has_begun_is_read_to_its_end(store, ready, alice):
     assert b"".join(body) == b"abc"
     refused("role_not_allowed", s3_client.iter_object_for_role, "Team", "bucket", "file", alice)
     assert ready.sent == ["GetObject"]
+
+
+# --- One action in several operations ---
+
+
+@pytest.fixture
+def agent(alice, monkeypatch):
+    token = SimpleNamespace(is_read_only=False, max_read_bytes=100)
+    monkeypatch.setattr(mcp_server, "_get_current_request", object)
+    monkeypatch.setattr(mcp_server, "authenticate_mcp_request", AsyncMock(return_value=(token, alice)))
+
+
+async def test_read_file_reads_from_one_storage(ready, agent):
+    assert (await mcp_server.read_file("Team", "bucket", "file.unknown"))["content"] == "abc"
+    assert ready.sent == ["HeadObject", "GetObject", "GetObject"]
+
+
+@pytest.mark.parametrize("last", ["HeadObject", "GetObject"])
+async def test_read_file_never_goes_on_at_another_storage(store, ready, agent, last):
+    """The role moves after the size check, or after the sample that tells text from binary."""
+    ready.at(last, 1, lambda: move_target(store))
+    with pytest.raises(McpError) as error:
+        await mcp_server.read_file("Team", "bucket", "file.unknown")
+    assert error.value.code == "ROLE_CHANGED"
+    assert ready.sent[-1] == last and ready.sent.count(last) == 1 and ready.built == []
+
+
+def test_separate_actions_follow_the_role(store, ready, alice):
+    read(alice)
+    move_target(store)
+    read(alice)
+    assert ready.built == ["Team"]
+
+
+# --- A replaced secret ---
+
+# The rule does not depend on the authority; the stored one would only add the encryption.
+file_only = pytest.mark.parametrize("store", ["file"], indirect=True)
+
+
+@pytest.fixture
+def keyed(store, ready):
+    store.change(roles=[KEYED, OTHER])
+    s3_client.get_s3_client("Team")
+    ready.sent.clear()
+    ready.built.clear()
+    return ready
+
+
+def replace_secret(store):
+    store.change(roles=[{**KEYED, "secret_access_key": "example-new"}, OTHER])
+
+
+@file_only
+def test_a_replaced_secret_stops_the_running_operation_only(store, keyed, alice):
+    keyed.truncated = 5
+    keyed.at("ListObjectsV2", 2, lambda: replace_secret(store))
+    error = refused("ROLE_CHANGED", LISTINGS["recursive"], alice)
+    assert len(keyed.sent) == 2 and keyed.built == []
+    assert "example-" not in str(error)
+    read(alice)
+    assert keyed.built == ["Team"]
+
+
+@file_only
+def test_a_replaced_secret_stops_an_upload_in_parts(store, keyed, alice):
+    keyed.at("CreateMultipartUpload", 1, lambda: replace_secret(store))
+    error = refused("ROLE_CHANGED", upload, alice)
+    assert keyed.sent == ["CreateMultipartUpload"] and NOTE in str(error)
+
+
+@file_only
+def test_a_replaced_secret_stops_the_retry_of_a_delete(store, keyed, alice):
+    keyed.statuses["DeleteObject", 1] = (500, "InternalError")
+    keyed.at("DeleteObject", 1, lambda: replace_secret(store))
+    refused("ROLE_CHANGED", s3_client.delete_exact_key_for_role, "Team", "bucket", "file", alice)
+    assert keyed.sent.count("DeleteObject") == 1
+
+
+@file_only
+def test_changes_that_do_not_touch_the_connection_stop_nothing(store, keyed, alice):
+    keyed.truncated = 2
+    edited = {**KEYED, "description": "renamed", "allowed_buckets": ["bucket"], "allow_delete": False}
+    keyed.at("ListObjectsV2", 1, lambda: store.change(roles=[edited, {**OTHER, "region": "us-east-2"}]))
+    assert len(LISTINGS["recursive"](alice)["files"]) == 3
+
+
+@file_only
+def test_the_next_move_unit_uses_the_new_secret(store, keyed, alice):
+    job = moves.Job("job", moves.owner_identity(alice), "Team", "bucket", "op", "hash")
+    token = moves._active_job.set(job)
+    try:
+        for unit in (1, 2):
+            assert moves.s3_unit("Team", "head", lambda client: moves.head(client, "bucket", "file")) is not None
+            if unit == 1:
+                replace_secret(store)
+    finally:
+        moves._active_job.reset(token)
+    assert keyed.built == ["Team"]
+
+
+@file_only
+def test_an_attempt_never_shows_the_secret(keyed, alice):
+    assert "example-" not in repr(s3_client.admit("Team", alice, "bucket"))
 
 
 # --- Multipart uploads ---

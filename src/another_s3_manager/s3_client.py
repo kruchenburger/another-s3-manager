@@ -12,7 +12,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, BinaryIO, Callable, Dict, Iterator, Optional, Tuple, TypeVar
 from typing import Any as AnyType
@@ -115,24 +115,50 @@ def storage_target_fingerprint(role: dict) -> str:
     return hashlib.sha256(json.dumps(target, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def role_storage_fingerprint(role: str, cfg: dict) -> str:
+def _role_definition(role: str, cfg: dict) -> dict:
     role_config = next((r for r in cfg.get("roles", []) if r.get("name") == role), None)
     if role_config is None:
         raise RoleNotFoundError(f"Role '{role}' not found in configuration")
+    return role_config
+
+
+@dataclass(frozen=True)
+class _Binding:
+    """What a role's client is built from: the storage target and the secret that signs.
+
+    It lives only in running operations and on the clients themselves. The secret is compared,
+    never hashed, shown or used as a key; everything else that identifies a client is in the target.
+    """
+
+    target: str
+    secret: str | None = field(repr=False)
+
+
+def _role_binding(role_config: dict) -> _Binding:
+    return _Binding(storage_target_fingerprint(role_config), role_config.get("secret_access_key"))
+
+
+def role_storage_fingerprint(role: str, cfg: dict) -> str:
+    role_config = _role_definition(role, cfg)
     return storage_target_fingerprint(role_config)
 
 
 def require_storage_target(role: str, fingerprint: str | None, cfg: dict, client=None) -> str:
-    """Pin one operation to its first client and reject config/client target drift."""
+    """Pin one operation to its first client and reject config/client drift, secrets included."""
     actual = client.__dict__.get("_asm_storage_fingerprint") if client is not None else None
     expected = fingerprint if fingerprint is not None else actual
     if (
         not isinstance(expected, str)
         or role_storage_fingerprint(role, cfg) != expected
         or (client is not None and actual != expected)
+        or _client_binding(client) not in (None, _role_binding(_role_definition(role, cfg)))
     ):
         raise MoveError("ROLE_CHANGED", 409)
     return expected
+
+
+def _client_binding(client) -> _Binding | None:
+    return None if client is None else client.__dict__.get("_asm_binding")
 
 
 # ASM's own answer to a dispatch: final, never an S3 failure to retry or to classify.
@@ -155,19 +181,21 @@ class Attempt:
     """What one Storage operation was admitted with; `check` repeats the admission.
 
     Every request the operation sends runs it first: pages, parts, SDK and credential retries,
-    cleanups, temporary links. Nothing seen at admission is trusted later. Only the storage
-    target is remembered: the operation must never follow a role to another destination.
+    cleanups, temporary links. Nothing seen at admission is trusted later. Only the role's
+    connection is remembered: the operation must neither follow a role to another destination
+    nor go on with a secret that was replaced.
     """
 
     role: str
     user: dict
     buckets: tuple[str, ...] = ()
     fingerprint: str | None = None
+    binding: _Binding | None = field(default=None, repr=False)
     # A refused abort left the parts of a multipart upload in the bucket.
     abandoned_upload: bool = False
 
-    def check(self, target: str | None = None) -> None:
-        """Refuse unless the account, role, buckets and target (`target`: the client's) still hold now."""
+    def check(self, client=None) -> None:
+        """Refuse unless the account, role, buckets and connection (`client`'s too) still hold now."""
         from another_s3_manager import config, users
 
         cfg = config.current_config()
@@ -179,14 +207,45 @@ class Attempt:
         for bucket in self.buckets:
             access_service.require_bucket(self.role, bucket, user, cfg)
         _require_role_available(self.role, cfg)
-        current = role_storage_fingerprint(self.role, cfg)
+        self.require_connection(_role_binding(_role_definition(self.role, cfg)))
+        if client is not None:
+            self.require_client(client)
+
+    def require_connection(self, current: _Binding) -> None:
+        """Refuse a connection other than the pinned one; the first one seen is pinned."""
         if self.fingerprint is None:
-            self.fingerprint = current
-        if current != self.fingerprint or target not in (None, self.fingerprint):
+            self.fingerprint = current.target
+        if self.binding is None and current.target == self.fingerprint:
+            self.binding = current
+        if current != self.binding:
             raise MoveError("ROLE_CHANGED", 409)
+
+    def require_client(self, client) -> None:
+        """In memory only: `client` must be built from the pinned connection."""
+        if client.__dict__.get("_asm_storage_fingerprint") not in (None, self.fingerprint):
+            raise MoveError("ROLE_CHANGED", 409)
+        if (binding := _client_binding(client)) is not None:
+            self.require_connection(binding)
 
 
 _active_attempt: ContextVar[Attempt | None] = ContextVar("asm_storage_attempt", default=None)
+
+
+# Role -> connection, shared by the operations of one action.
+_action_bindings: ContextVar[Dict[str, _Binding] | None] = ContextVar("asm_action_bindings", default=None)
+
+
+@contextmanager
+def one_action():
+    """The `*_for_role` calls inside are steps of one action: all of them keep its first connection.
+
+    Every step is still authorized on its own and checked before each request.
+    """
+    token = _action_bindings.set({})
+    try:
+        yield
+    finally:
+        _action_bindings.reset(token)
 
 
 def admit(role: Optional[str], user_dict: Dict[str, Any], *buckets: str, fingerprint: str | None = None) -> Attempt:
@@ -198,12 +257,18 @@ def admit(role: Optional[str], user_dict: Dict[str, Any], *buckets: str, fingerp
     validated_role = validate_role_access(role, user_dict)
     cfg = config.load_config(force_reload=False)
     _require_role_available(validated_role, cfg)
+    try:
+        binding = _role_binding(_role_definition(validated_role, cfg))
+    except RoleNotFoundError:
+        # get_s3_client refuses it, with the same error.
+        return Attempt(validated_role, user_dict, buckets, fingerprint)
+    if (action := _action_bindings.get()) is not None:
+        binding = action.setdefault(validated_role, binding)
     if fingerprint is None:
-        try:
-            fingerprint = role_storage_fingerprint(validated_role, cfg)
-        except RoleNotFoundError:
-            pass  # get_s3_client refuses it, with the same error.
-    return Attempt(validated_role, user_dict, buckets, fingerprint)
+        fingerprint = binding.target
+    elif fingerprint != binding.target:
+        raise MoveError("ROLE_CHANGED", 409)
+    return Attempt(validated_role, user_dict, buckets, fingerprint, binding)
 
 
 @contextmanager
@@ -328,9 +393,11 @@ def _register_delete_handlers(client):
             return
         state = getattr(_delete_guard_state, "value", None)
         if state is not None and state[0] is client and operation_name in _GUARDED_OPERATIONS:
-            return  # before_sign runs the stricter check for this request.
+            # before_sign runs the stricter check against the current configuration.
+            attempt.require_client(client)
+            return
         try:
-            attempt.check(client.__dict__.get("_asm_storage_fingerprint"))
+            attempt.check(client)
         except Exception:
             if operation_name == "AbortMultipartUpload":
                 attempt.abandoned_upload = True
@@ -383,10 +450,40 @@ def delete_keys_batch(client, bucket: str, keys: list[str]) -> tuple[set[str], d
 _s3_clients_cache: Dict[tuple[str, tuple], AnyType] = {}
 # Guards the names around it, in memory only: no client is built or probed under it.
 _s3_clients_lock = threading.Lock()
+
+
+@dataclass(eq=False)
+class _ClientBuild:
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    # The builder and everyone waiting for it.
+    requests: int = 0
+
+
 # One build at a time per key: concurrent first requests share one STS call and one probe.
-_client_builds: Dict[tuple[str, tuple], threading.Lock] = {}
+_client_builds: Dict[tuple[str, tuple], _ClientBuild] = {}
 # Advances when clients are dropped: a build that was under way then is not cached.
 _s3_clients_epoch = 0
+
+
+@contextmanager
+def _exclusive_build(cache_key: tuple[str, tuple]):
+    """Hold the build of one client. The entry stays until its last waiter is done.
+
+    Otherwise a later request would make a second lock and build beside the waiters.
+    """
+    with _s3_clients_lock:
+        build = _client_builds.setdefault(cache_key, _ClientBuild())
+        build.requests += 1
+    try:
+        with build.lock:
+            yield
+    finally:
+        with _s3_clients_lock:
+            build.requests -= 1
+            if not build.requests:
+                del _client_builds[cache_key]
+
+
 T = TypeVar("T")
 
 # Set up logging
@@ -1091,6 +1188,7 @@ def _new_probed_client(role_name: Optional[str], role: dict, fingerprint: str) -
             _install_checked_upload(client)
         # Before the probe: its requests are checked against the admitted target too.
         client._asm_storage_fingerprint = fingerprint
+        client._asm_binding = _role_binding(role)
     except S3EndpointNotAllowedError:
         logger.warning("Storage endpoint refused: role=%s class=invalid", role.get("name"))
         raise
@@ -1231,29 +1329,23 @@ def get_s3_client(role_name: Optional[str] = None) -> AnyType:
 
     if (attempt := _active_attempt.get()) is not None:
         # Building may send an STS request and probes: the admission must hold now.
-        attempt.check(fingerprint)
-    with _s3_clients_lock:
-        build_lock = _client_builds.setdefault(cache_key, threading.Lock())
-    with build_lock:
+        attempt.check()
+        attempt.require_connection(_role_binding(role))
+    with _exclusive_build(cache_key):
         with _s3_clients_lock:
             cached_client = _s3_clients_cache.get(cache_key)
             epoch = _s3_clients_epoch
         if cached_client is not None:
             return cached_client
-        try:
-            client = _new_probed_client(role_name, role, fingerprint)
-            with _s3_clients_lock:
-                if epoch == _s3_clients_epoch and config_module.is_in_use(config):
-                    # Retain at most the current client of each role, without closing clients
-                    # still in use by another thread.
-                    for key in list(_s3_clients_cache):
-                        if key[0] == cache_key[0]:
-                            _s3_clients_cache.pop(key, None)
-                    _s3_clients_cache[cache_key] = client
-        finally:
-            with _s3_clients_lock:
-                if _client_builds.get(cache_key) is build_lock:
-                    del _client_builds[cache_key]
+        client = _new_probed_client(role_name, role, fingerprint)
+        with _s3_clients_lock:
+            if epoch == _s3_clients_epoch and config_module.is_in_use(config):
+                # Retain at most the current client of each role, without closing clients
+                # still in use by another thread.
+                for key in list(_s3_clients_cache):
+                    if key[0] == cache_key[0]:
+                        _s3_clients_cache.pop(key, None)
+                _s3_clients_cache[cache_key] = client
     logger.debug(f"Successfully created and probed S3 client for role '{role_name or 'default'}'")
     return client
 
