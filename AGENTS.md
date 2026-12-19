@@ -281,6 +281,18 @@ call it and translate its error.
   raw body of whatever the role's `endpoint_url` returned; KMS key IDs are redacted. Both
   adapters therefore answer one failure alike (a missing bucket is `S3_NOT_FOUND` in MCP too).
   Moves still reach S3 through `move_jobs`.
+- Every S3 request is admitted (`s3_client.Attempt`). `admit` authorizes a `*_for_role` operation and
+  pins the role's storage target; `run_admitted` (moves and folders: `admitted` with `s3_unit`) makes it
+  active for the block. A `before-sign.s3` handler on every client runs `Attempt.check` before each
+  signed HTTP attempt (pages, parts, SDK and credential retries, aborts, probes, presign): account by id
+  and generation, role, buckets, role availability, target, all against `config.current_config()`,
+  never the operation's pinned snapshot. A different target is `ROLE_CHANGED`. Requests of a destructive
+  guard keep their stricter check (deletion gate too) instead. A new S3 operation needs `admit` and
+  `run_admitted`, and its worker threads must run in the caller's context (`_ContextExecutor`).
+  `REFUSALS` are final: never retried, never classified as S3 errors. A refused
+  `AbortMultipartUpload` adds a note about the parts left behind. Clients are cached per role under
+  (authority, target), built and probed under a per-key lock only, and stored only if no clients were
+  dropped meanwhile and their configuration is still in use.
 - `configuration/` — loading, updating and publishing the configuration. `document.py` holds the
   pure rules over a document: what a save may omit (`merge_update`, stored secrets and role
   security fields), what it may not change (`mcp_oauth`, `email_linking`, environment roles),
@@ -300,7 +312,7 @@ call it and translate its error.
   `config.operation()` is one operation boundary: an HTTP request (`_ConfigurationOperation`, outside
   every other middleware but the base path), an MCP tool call (`_tool_call`), a console recovery
   write. Inside it the stored configuration is read once and `force_reload=True` moves on to the
-  current generation. Outside (move jobs) every load is current. `config.json` is never pinned:
+  current generation. Outside (move jobs) every load is current. `config.current_config()` is the read for a check before an S3 request: one stat of the file, or one read of the stored generation. `config.json` is never pinned:
   an edit is visible on the next load, also inside an operation.
 - `configuration/` also holds the building blocks of the 2.0.0 database configuration. Nothing
   selects them at runtime yet: `config._database_configuration` is None, `config.json` is the only
@@ -379,6 +391,7 @@ call it and translate its error.
   `tests/test_mcp_env_roles.py`; Configuration boundaries, formats, protection, publisher and snapshots in
   `tests/configuration/`; what a lost race with a publication does to each Access write in
   `tests/access/test_access_configuration_races.py` (both authorities, `stored_config.before_write`);
+  changes during an S3 operation in `tests/test_storage_attempts.py` (scripted transport, no network);
   `tests/conftest.py` clears every s3manager variable.
 
 ## Database
@@ -746,7 +759,7 @@ before returning links. Proxy and browser DNS decisions are outside ASM.
 - Logout always clears the ASM cookie. It does not revoke copied cookies, bump the epoch or sign out of the IdP.
 - Automatic refresh of expired credentials
 - Granular per-role, per-bucket access control
-- Role-level delete permission: a role with `"allow_delete": false` in `config.json` blocks deleting (file, folder, move, move cleanup, MCP `delete_file` / `copy_object(delete_source)`) for everyone using it, admins included; before every destructive S3 HTTP attempt (including SDK retries), Storage reloads config and the current user by id and rechecks role grants, bucket access and the deletion gate through Access. Absent = allowed; any non-boolean value = denied. Overwriting a key by upload/copy is not covered. `POST /api/config` keeps the flag when the body omits it
+- Role-level delete permission: a role with `"allow_delete": false` in `config.json` blocks deleting (file, folder, move, move cleanup, MCP `delete_file` / `copy_object(delete_source)`) for everyone using it, admins included; before every destructive S3 HTTP attempt (including SDK retries), Storage reloads config and the current user by id and rechecks role grants, bucket access and the deletion gate through Access (every other S3 request has the same recheck without the deletion gate, see Contexts). Absent = allowed; any non-boolean value = denied. Overwriting a key by upload/copy is not covered. `POST /api/config` keeps the flag when the body omits it
 - Brute-force defense: per-username ban (3 failed attempts → 1h ban). **Admins exempt** to avoid DoS on the predictable `admin` username — admin protection must come from deployment layer (see "Production deployment" in README). A ban answers exactly like a wrong password (401, same body, same hashing work via `passwords.verify_dummy_password`); only `as3m_auth_logins_total{result="banned"}` and the log tell them apart. `_login_attempts` is an LRU bounded at `MAX_TRACKED_LOGIN_USERNAMES`.
 - `must_change_password` is enforced server-side: `access.require_password_current` (one home) refuses the account with `PASSWORD_CHANGE_REQUIRED`; the web adapter (`auth.require_password_current`) opens only `GET /api/me` and `PUT /api/me/password` (logout needs no session), MCP bearer auth refuses existing tokens until the change (they are not revoked). `/api/me` carries `password_policy` for the change page.
 - `POST /api/login` and `POST /api/logout` depend on `auth.require_same_origin`: `Sec-Fetch-Site` decides when present (`same-origin`/`none`); else `Origin`/`Referer` must match the `Host` header (either scheme) or the `PUBLIC_URL` origin; no such header passes (non-browser clients). 403 `CROSS_SITE_REQUEST`.
