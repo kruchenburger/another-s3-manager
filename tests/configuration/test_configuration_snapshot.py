@@ -9,6 +9,7 @@ from threading import Event
 
 import pytest
 from tests.configuration.stored_config import DatabaseStore, FileStore, write_rows
+from tests.settings_store import save_config
 from tests.test_web_user_lifecycle import authenticate
 
 from another_s3_manager import access, config, configuration, mcp_server
@@ -176,7 +177,7 @@ def test_only_changed_file_content_is_another_configuration(filed):
 
 def test_a_save_is_another_configuration(filed):
     seen = config.load_config()
-    config.save_config({**seen, "max_file_size": 2000})
+    save_config({**seen, "max_file_size": 2000})
     with pytest.raises(access.ConfigurationChanged):
         confirm(seen)
     confirm(config.load_config())

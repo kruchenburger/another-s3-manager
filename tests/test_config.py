@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from another_s3_manager import access
+from tests.settings_store import save_config
 
 
 def reload_config():
@@ -40,8 +41,6 @@ def test_load_config_creates_default_when_missing(tmp_path):
     config.CONFIG_FILE.write_text(json.dumps({"roles": []}))
     if config.CONFIG_FILE.exists():
         config.CONFIG_FILE.unlink()
-    config._config_cache = {}
-    config._config_mtime = 0
 
     data = config.load_config(force_reload=True)
     assert "roles" in data
@@ -67,7 +66,7 @@ def test_invalid_allowlist_rejected_on_direct_save():
     candidate["roles"][0]["allowed_buckets"] = ["team-data", " team-data "]
 
     with pytest.raises(ValueError, match="Default.*allowed_buckets"):
-        config.save_config(candidate)
+        save_config(candidate)
     assert config.CONFIG_FILE.read_bytes() == before
     assert "allowed_buckets" not in config.load_config()["roles"][0]
 
@@ -84,7 +83,7 @@ def test_invalid_allowlist_rejected_on_direct_save():
 def test_an_unrestricted_allowlist_stays_unrestricted(fields, loaded):
     config = reload_config()
     role = {"name": "Reports", "type": "default"}
-    config.save_config({"roles": [{**role, **fields}]})
+    save_config({"roles": [{**role, **fields}]})
     assert config.load_config(force_reload=True)["roles"] == [{**role, **loaded}]
     assert json.loads(config.CONFIG_FILE.read_text(encoding="utf-8"))["roles"] == [{**role, **fields}]
     access.require_bucket("Reports", "any-bucket", {"is_admin": True}, config.load_config())
@@ -99,7 +98,7 @@ def test_a_schema_version_in_the_file_does_not_change_what_its_empty_list_means(
 
 def test_reading_an_empty_list_as_every_bucket_leaves_the_shared_file_content_alone():
     config = reload_config()
-    config.save_config({"roles": [{"name": "Reports", "type": "default", "allowed_buckets": []}]})
+    save_config({"roles": [{"name": "Reports", "type": "default", "allowed_buckets": []}]})
     assert config.current_config()["roles"][0]["allowed_buckets"] is None
     assert config.load_config()["roles"][0]["allowed_buckets"] is None
     assert config._config_cache["roles"][0]["allowed_buckets"] == []
@@ -111,7 +110,7 @@ def test_allowlist_normalized_on_reload_and_save():
     config.CONFIG_FILE.write_text(json.dumps({"roles": [role]}), encoding="utf-8")
     assert config.load_config(force_reload=True)["roles"][0]["allowed_buckets"] == ["team-data"]
 
-    config.save_config({"roles": [role]})
+    save_config({"roles": [role]})
     saved = json.loads(config.CONFIG_FILE.read_text(encoding="utf-8"))
     assert saved["roles"][0]["allowed_buckets"] == ["team-data"]
     assert role["allowed_buckets"] == [" Team-Data "]
@@ -137,8 +136,6 @@ def test_migrate_config_adds_missing_fields(tmp_path):
     config = reload_config()
     config.CONFIG_FILE = Path(os.environ["S3_FILE_MANAGER_CONFIG"])
     config.CONFIG_FILE.write_text(json.dumps({"roles": []}))
-    config._config_cache = {}
-    config._config_mtime = 0
 
     data = config.load_config(force_reload=True)
     assert "enable_lazy_loading" in data
@@ -158,8 +155,6 @@ def test_migrate_config_splits_legacy_auto_inline(tmp_path):
     config.CONFIG_FILE.write_text(
         json.dumps({"roles": [], "auto_inline_extensions": ["pdf", "docx", "md"], "_auto_inline_seeded": True})
     )
-    config._config_cache = {}
-    config._config_mtime = 0
 
     data = config.load_config(force_reload=True)
     # Preview keeps the legacy list exactly.
@@ -184,8 +179,6 @@ def test_migrate_config_fresh_seeds_both_defaults(tmp_path):
     config = reload_config()
     config.CONFIG_FILE = Path(os.environ["S3_FILE_MANAGER_CONFIG"])
     config.CONFIG_FILE.write_text(json.dumps({"roles": []}))
-    config._config_cache = {}
-    config._config_mtime = 0
 
     data = config.load_config(force_reload=True)
     assert data["preview_text_extensions"] == list(DEFAULT_PREVIEW_TEXT_EXTENSIONS)
@@ -199,8 +192,6 @@ def test_migrate_config_does_not_reseed_cleared_lists(tmp_path):
     config.CONFIG_FILE.write_text(
         json.dumps({"roles": [], "preview_text_extensions": [], "upload_inline_extensions": []})
     )
-    config._config_cache = {}
-    config._config_mtime = 0
 
     data = config.load_config(force_reload=True)
     assert data["preview_text_extensions"] == []
@@ -214,8 +205,6 @@ def test_load_config_tolerates_stale_items_per_page(tmp_path):
     config = reload_config()
     config.CONFIG_FILE = tmp_path / "config.json"
     config.CONFIG_FILE.write_text(json.dumps({"roles": [], "items_per_page": 200}))
-    config._config_cache = {}
-    config._config_mtime = 0
 
     loaded = config.load_config(force_reload=True)
     assert loaded["roles"] == []
@@ -258,7 +247,7 @@ def test_save_config_writes_file(tmp_path):
     config.CONFIG_FILE = tmp_path / "config.json"
 
     data = {"sample": "value"}
-    config.save_config(data)
+    save_config(data)
     saved = json.loads(config.CONFIG_FILE.read_text())
     assert saved["sample"] == "value"
 
@@ -270,14 +259,14 @@ def test_save_config_raises_when_read_only(monkeypatch, tmp_path):
 
     monkeypatch.setattr("another_s3_manager.config.is_config_writable", lambda: False)
     with pytest.raises(PermissionError):
-        config.save_config({"sample": "value"})
+        save_config({"sample": "value"})
 
 
 def test_get_config_value_returns_value():
     config = reload_config()
     data = config.load_config(force_reload=True)
     data["max_client_load"] = 123
-    config.save_config(data)
+    save_config(data)
 
     value = config.get_config_value("max_client_load", default=50)
     assert value == 123
@@ -380,8 +369,6 @@ def test_migrate_config_adds_mcp_fields_to_legacy_config(monkeypatch, tmp_path):
     legacy = tmp_path / "config.json"
     legacy.write_text(json.dumps({"roles": [], "items_per_page": 200}))
     monkeypatch.setattr(config_module, "CONFIG_FILE", legacy)
-    config_module._config_cache = {}
-    config_module._config_mtime = 0
 
     loaded = config_module.load_config(force_reload=True)
     assert "mcp_enabled" in loaded
@@ -413,8 +400,6 @@ def test_migrate_config_adds_big_bucket_mcp_fields(monkeypatch, tmp_path):
     legacy = tmp_path / "config.json"
     legacy.write_text(json.dumps({"roles": [], "mcp_enabled": True}))
     monkeypatch.setattr(config_module, "CONFIG_FILE", legacy)
-    config_module._config_cache = {}
-    config_module._config_mtime = 0
 
     loaded = config_module.load_config(force_reload=True)
     assert loaded["mcp_summary_max_keys"] == 50_000
@@ -478,8 +463,6 @@ def test_load_config_reload_never_exposes_partially_migrated_dict(monkeypatch, t
     # Deliberately missing "mcp_enabled" and friends — the migration must add them.
     legacy.write_text(json.dumps({"roles": []}))
     monkeypatch.setattr(config_module, "CONFIG_FILE", legacy)
-    config_module._config_cache = {}
-    config_module._config_mtime = 0
 
     snapshots: list[dict] = []
     last_seen_id = [None]
@@ -573,7 +556,7 @@ def test_save_serializes_with_reload(monkeypatch, tmp_path):
     module = reload_config()
     path = tmp_path / "config.json"
     monkeypatch.setattr(module, "CONFIG_FILE", path)
-    module.save_config(module._get_default_config())
+    save_config(module._get_default_config())
     old = deepcopy(module.load_config(force_reload=True))
     new = deepcopy(old)
     new["roles"][0]["endpoint_url"] = "http://new.test"
@@ -604,7 +587,7 @@ def test_save_serializes_with_reload(monkeypatch, tmp_path):
 
     def save():
         try:
-            module.save_config(new)
+            save_config(new)
         finally:
             # On the broken code save never acquires the lock.
             save_attempted.set()

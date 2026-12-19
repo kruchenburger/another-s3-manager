@@ -124,7 +124,7 @@ DB_ENGINE_REQUIRED = {
         for case in ("no-table", "c180a001", "c131a001")
     },
     *{
-        f"tests/test_schema_upgrade.py::test_stored_configuration_is_never_served[{case}]"
+        f"tests/test_schema_upgrade.py::test_the_schema_step_leaves_the_configuration_state_alone[{case}]"
         for case in ("database", "managed", "no-document", "document-without-mode")
     },
     "tests/test_cli_db_copy.py::test_control_row_travels[new]",
@@ -295,7 +295,7 @@ def _clear_engine_tables(engine):
             pytest.fail("Server test database is not at head")
         _truncate(conn, [t.name for t in reversed(Base.metadata.sorted_tables)])
         # A schema at head always has its control row.
-        schema.insert_control(conn, control_record.FRESH)
+        schema.insert_control(conn, control_record.LEGACY_DATABASE)
 
 
 def _truncate(conn, tables):
@@ -406,6 +406,10 @@ def isolated_environment(monkeypatch, tmp_path, request):
     monkeypatch.setenv("S3_FILE_MANAGER_CONFIG", str(config_path))
     monkeypatch.setenv("DATA_DIR", str(data_dir))
     monkeypatch.setenv("ADMIN_PASSWORD", "admin123")
+    # The file stays the authority unless a test chooses otherwise (`settings_store.import_settings`).
+    monkeypatch.setenv("ASM_CONFIG_MODE", "managed")
+    monkeypatch.delenv("ASM_CONFIG_KEY", raising=False)
+    monkeypatch.delenv("ASM_CONFIG_KEY_FILE", raising=False)
     # A developer or CI runner with ADMIN_PASSWORD_FORCE set in their real environment would
     # otherwise silently change the behavior of every test in the suite (several tests already
     # delenv this by hand -- this makes the whole suite hermetic, not just the ones that noticed).
@@ -478,19 +482,20 @@ def isolated_environment(monkeypatch, tmp_path, request):
     importlib.reload(users_module)
     importlib.reload(s3_client_module)
 
-    # Ensure caches are cleared
-    config_module._config_cache = {}
-    config_module._config_mtime = 0
+    # An installation that was upgraded: tests use storage on private addresses.
+    config_module._managed_compatibility = True
     s3_client_module._s3_clients_cache.clear()
 
     # Only the SQLite fixture builds a fresh schema from metadata per test.
     database_module.reset_engine_for_tests()
     from another_s3_manager.models import Base
+    from tests import settings_store
 
     if server:
         _clear_engine_tables(database_module.get_engine())
     else:
         Base.metadata.create_all(database_module.get_engine())
+        settings_store.record_origin()
 
     restore_logging()
     try:
@@ -499,6 +504,14 @@ def isolated_environment(monkeypatch, tmp_path, request):
         database_module.reset_engine_for_tests()
         restore_logging()
     # Cleanup of files is handled by tmp_path fixture automatically
+
+
+@pytest.fixture
+def stored_settings(monkeypatch, isolated_environment):
+    """Database mode: the test's config.json was imported, as the first start of 2.0 does it."""
+    from tests.settings_store import import_settings
+
+    import_settings(monkeypatch)
 
 
 @pytest.fixture
@@ -657,6 +670,7 @@ def db_session(monkeypatch, tmp_path, isolated_environment):
     from sqlalchemy import event
 
     from another_s3_manager.models import Base
+    from tests import settings_store
 
     engine = database.get_engine()
 
@@ -665,6 +679,7 @@ def db_session(monkeypatch, tmp_path, isolated_environment):
         dbapi_conn.execute("PRAGMA foreign_keys = ON")
 
     Base.metadata.create_all(engine)
+    settings_store.record_origin()
 
     # Yield a session bound to the same engine
     with database.session_scope() as session:
@@ -702,6 +717,7 @@ def oidc(monkeypatch):
     from another_s3_manager import access, config
     from another_s3_manager.access.oidc import discovery
     from tests.oidc.fake_op import FakeOP
+    from tests.settings_store import save_config
 
     monkeypatch.setenv("OIDC_ISSUER", "https://op.example")
     monkeypatch.setenv("PUBLIC_URL", "https://asm.example")
@@ -713,7 +729,7 @@ def oidc(monkeypatch):
     cfg["auth"] = {
         "oidc": {"role_mapping": {"rules": [{"claim": "groups", "value": "data-team", "roles": ["Default"]}]}}
     }
-    config.save_config(cfg)
+    save_config(cfg)
     settings = access.oidc_settings(cfg)
     client = discovery.Discovery(settings, discovery.Outbound(settings, httpx.MockTransport(op.handle)))
     client.refresh()

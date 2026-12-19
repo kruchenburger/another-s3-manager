@@ -4,6 +4,7 @@ import pytest
 from sqlalchemy import inspect
 
 from another_s3_manager.database import get_engine
+from tests.settings_store import save_config
 
 
 def _test_password_hash() -> str:
@@ -252,7 +253,7 @@ def test_startup_migration_imports_legacy_global_default_role(app_client, monkey
     cfg["default_role"] = "RoleA"
     cfg.setdefault("roles", []).append({"name": "RoleA", "type": "default"})
     cfg.setdefault("roles", []).append({"name": "RoleB", "type": "default"})
-    config_module.save_config(cfg)
+    save_config(cfg)
 
     # Trigger the startup migration manually.
     main_module._migrate_legacy_default_role()
@@ -285,7 +286,7 @@ def test_startup_migration_is_idempotent_and_skips_users_with_explicit_default(a
             {"name": "RoleB", "type": "default"},
         ]
     )
-    config_module.save_config(cfg)
+    save_config(cfg)
 
     main_module._migrate_legacy_default_role()
     main_module._migrate_legacy_default_role()  # twice — must be idempotent
@@ -430,7 +431,7 @@ def test_grant_order_on_migrated_sqlite(app_client, tmp_path, monkeypatch, inser
     schema.ensure_schema()
     cfg = config.load_config(force_reload=True)
     cfg["roles"] = [{"name": name, "type": "default"} for name in inserted]
-    config.save_config(cfg)
+    save_config(cfg)
     password_hash = _test_password_hash()
     user = users.create_user("member", password_hash, allowed_roles=inserted, must_change_password=False)
     assert user["default_role"] is None

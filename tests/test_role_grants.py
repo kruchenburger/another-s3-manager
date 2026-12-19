@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from another_s3_manager import config, users
+from tests.settings_store import save_config
 from tests.test_default_role import _login_as, _test_password_hash
 from tests.test_main import login
 
@@ -14,7 +15,7 @@ from tests.test_main import login
 def set_roles(*names):
     cfg = config.load_config(force_reload=True)
     cfg["roles"] = [{"name": name, "type": "default"} for name in names]
-    config.save_config(cfg)
+    save_config(cfg)
     return cfg
 
 

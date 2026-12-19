@@ -21,6 +21,7 @@ from another_s3_manager.mcp_server import (
     _RequestCaptureMiddleware,
 )
 from another_s3_manager.models import User, UserRole
+from tests.settings_store import save_config
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -1234,7 +1235,7 @@ async def test_mcp_copy_delete_source_rechecks_before_delete(alice_user, tool_re
             cfg["disable_deletion"] = True
         else:
             cfg["roles"][0]["allow_delete"] = False
-        config.save_config(cfg)
+        save_config(cfg)
 
     with (
         patch(
@@ -1273,7 +1274,7 @@ async def test_mcp_role_delete_denied_before_copy_but_plain_copy_allowed(alice_u
     _, plaintext = alice_user
     cfg = config.load_config()
     cfg["roles"][0]["allow_delete"] = False
-    config.save_config(cfg)
+    save_config(cfg)
     kwargs = dict(role="Default", source_bucket="b", source_path="a", dest_bucket="b", dest_path="c")
     with patch("another_s3_manager.s3_client.copy_object_for_role") as copy_mock:
         with pytest.raises(McpError) as caught:
@@ -1299,7 +1300,7 @@ async def test_delete_tools_hide_inaccessible_role_policy(alice_user, tool_regis
     else:
         cfg["roles"][0].update(allow_delete=False, allowed_buckets=["allowed-bucket"])
         role = "Default"
-    config.save_config(cfg)
+    save_config(cfg)
     kwargs = {"role": role, "bucket": "secret-bucket", "path": "file"}
     if tool == "copy_object":
         kwargs = dict(
@@ -1683,7 +1684,7 @@ async def test_mcp_move_target_change_after_copy_keeps_source(alice_user, tool_r
         result = original(**kwargs)
         cfg = deepcopy(config.load_config())
         cfg["roles"][0]["endpoint_url"] = "http://changed.test"
-        config.save_config(cfg)
+        save_config(cfg)
         return result
 
     monkeypatch.setattr(s3_client, "get_s3_client", lambda role: moto_s3)

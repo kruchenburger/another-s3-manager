@@ -1,6 +1,7 @@
 import pytest
 
 from another_s3_manager import access, config
+from tests.settings_store import merge_update, save_config
 
 
 def test_nested_auth_omission_preserves_off_short_ttl_and_rules(monkeypatch):
@@ -22,19 +23,17 @@ def test_nested_auth_omission_preserves_off_short_ttl_and_rules(monkeypatch):
             },
         },
     }
-    result = config.merge_and_validate_update({"auth": {"oidc": {"display_name": "SSO"}}}, old)
+    result = merge_update({"auth": {"oidc": {"display_name": "SSO"}}}, old)
     assert result["auth"]["local_login"] == "off"
     assert result["auth"]["oidc"]["session_max_minutes"] == 5
     assert result["auth"]["oidc"]["role_mapping"] == old["auth"]["oidc"]["role_mapping"]
     assert (
-        config.merge_and_validate_update({"auth": {"oidc": {"role_mapping": {"rules": []}}}}, old)["auth"]["oidc"][
-            "role_mapping"
-        ]["rules"]
+        merge_update({"auth": {"oidc": {"role_mapping": {"rules": []}}}}, old)["auth"]["oidc"]["role_mapping"]["rules"]
         == []
     )
     for candidate in ({"auth": None}, {"auth": {"oidc": None}}, {"auth": {"oidc": {"role_mapping": {"rules": None}}}}):
         with pytest.raises(ValueError):
-            config.merge_and_validate_update(candidate, old)
+            merge_update(candidate, old)
 
 
 @pytest.mark.parametrize(
@@ -63,7 +62,7 @@ def test_failed_disk_write_never_publishes_partial_candidate(monkeypatch):
 
     monkeypatch.setattr(config.json, "dump", fail)
     with pytest.raises(OSError):
-        config.save_config(candidate)
+        save_config(candidate)
     assert config._config_cache == previous
     assert config.CONFIG_FILE.read_bytes() == disk
 
@@ -266,7 +265,7 @@ def test_external_reload_treats_the_file_as_authoritative(force, edit, expected)
 
     path = config.CONFIG_FILE
     start = {**config.load_config(), "auth": copy.deepcopy(SECURED)}
-    config.save_config(start)
+    save_config(start)
     assert config.load_config()["auth"] == SECURED
     changed = copy.deepcopy(start)
     edit(changed["auth"])
@@ -275,14 +274,14 @@ def test_external_reload_treats_the_file_as_authoritative(force, edit, expected)
     os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
     assert config.load_config(force_reload=force)["auth"] == expected
     # The next internal save does not write the removed keys back.
-    config.save_config(config.load_config())
+    save_config(config.load_config())
     assert json.loads(path.read_text())["auth"] == expected
 
 
 def test_removing_the_auth_block_from_the_file_takes_effect_on_reload():
     import json
 
-    config.save_config({**config.load_config(), "auth": SECURED})
+    save_config({**config.load_config(), "auth": SECURED})
     raw = json.loads(config.CONFIG_FILE.read_text())
     raw.pop("auth")
     config.CONFIG_FILE.write_text(json.dumps(raw))
@@ -296,7 +295,7 @@ def test_partial_api_update_still_preserves_omitted_security_fields(app_client):
 
     actor = users.create_user("local-admin", "hash", is_admin=True, must_change_password=False)
     headers = authenticate(app_client, actor)
-    config.save_config({**config.load_config(), "auth": SECURED})
+    save_config({**config.load_config(), "auth": SECURED})
     body = config.load_config()
     body.pop("auth")
     assert app_client.post("/api/config", json=body, headers=headers).status_code == 200

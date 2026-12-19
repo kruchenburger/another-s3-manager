@@ -401,8 +401,6 @@ def test_config_has_max_client_load_default(monkeypatch, tmp_path):
     cfg_path = tmp_path / "config.json"
     monkeypatch.setenv("S3_FILE_MANAGER_CONFIG", str(cfg_path))
     importlib.reload(config_module)
-    config_module._config_cache = {}
-    config_module._config_mtime = 0
 
     config = config_module._get_default_config()
     assert config["max_client_load"] == 10000

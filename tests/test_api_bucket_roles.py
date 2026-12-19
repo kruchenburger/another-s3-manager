@@ -2,6 +2,7 @@
 
 import pytest
 
+from tests.settings_store import own_settings
 from tests.test_main import create_user, login
 
 ENDPOINTS = ["buckets", "files", "upload", "download", "presigned", "delete"]
@@ -75,7 +76,7 @@ def test_invalid_allowlist_rejected_before_save_or_grant_pruning(app_client, moc
     from another_s3_manager import config
 
     _, headers = login(app_client)
-    payload = config.file_config()
+    payload = own_settings()
     before = config.CONFIG_FILE.read_bytes()
     payload["roles"].append({"name": "Reports", "type": "default", "allowed_buckets": "team-data"})
     prune = mocker.patch("another_s3_manager.users.prune_role_grants")

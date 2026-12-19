@@ -2,6 +2,8 @@ import importlib
 import os
 from pathlib import Path
 
+from tests.settings_store import save_config
+
 
 def reload_constants():
     import another_s3_manager.constants as constants
@@ -26,7 +28,7 @@ def test_get_data_dir_falls_back_to_config(monkeypatch, tmp_path):
     config_data = config_module.load_config(force_reload=True)
     custom_dir = tmp_path / "custom-data"
     config_data["data_dir"] = str(custom_dir)
-    config_module.save_config(config_data)
+    save_config(config_data)
 
     constants = reload_constants()
     result = constants.get_data_dir()
@@ -41,7 +43,7 @@ def test_get_data_dir_defaults_to_base_dir(monkeypatch, tmp_path):
 
     config_data = config_module.load_config(force_reload=True)
     config_data.pop("data_dir", None)
-    config_module.save_config(config_data)
+    save_config(config_data)
     monkeypatch.delenv("S3_FILE_MANAGER_CONFIG", raising=False)
 
     constants = reload_constants()

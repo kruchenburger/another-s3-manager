@@ -8,6 +8,7 @@ from another_s3_manager import access, api_tokens, config
 from another_s3_manager.database import session_scope
 from another_s3_manager.mcp_server import McpError, authenticate_mcp_request
 from another_s3_manager.models import User
+from tests.settings_store import save_config
 
 
 class _FakeRequest:
@@ -17,7 +18,7 @@ class _FakeRequest:
 
 def _set_policy(policy):
     current = config.load_config(force_reload=True)
-    config.save_config({**current, "mcp_oauth": {"personal_tokens": policy}})
+    save_config({**current, "mcp_oauth": {"personal_tokens": policy}})
 
 
 @pytest.mark.asyncio
@@ -82,7 +83,7 @@ def test_me_reports_mcp_turned_off(app_client):
 
     users.create_user("viewer", access.hash_password("Viewer-pass-1"), is_admin=False, must_change_password=False)
     current = config.load_config(force_reload=True)
-    config.save_config({**current, "mcp_enabled": False})
+    save_config({**current, "mcp_enabled": False})
     response = app_client.post("/api/login", data={"username": "viewer", "password": "Viewer-pass-1"})
     assert response.status_code == 200, response.text
     mcp = app_client.get("/api/me").json()["mcp"]

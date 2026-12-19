@@ -1,6 +1,7 @@
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from tests.settings_store import save_config
 from tests.test_oidc_login_integration import begin
 
 from another_s3_manager import access
@@ -29,7 +30,7 @@ def test_only_successful_sso_renews_exact_seven_day_deadline(oidc, event):
         with pytest.raises(access.AuthenticationError):
             access.authenticate_local("reader", "!", config.load_config())
     elif event == "config":
-        config.save_config(config.load_config())
+        save_config(config.load_config())
     elif event == "enable":
         users.update_user("reader", is_disabled=True)
         access.recover_local_account("reader", enable=True)
@@ -42,7 +43,7 @@ def test_only_successful_sso_renews_exact_seven_day_deadline(oidc, event):
     elif event == "mapping_denied":
         cfg = config.load_config()
         cfg["auth"]["oidc"]["role_mapping"]["rules"] = []
-        config.save_config(cfg)
+        save_config(cfg)
         q, c = begin(oidc)
         assert asyncio.run(access.complete_oidc_login(q, c)).session is None
     after = users.get_user_by_username("reader")
@@ -138,7 +139,7 @@ def test_mode_switch_transition_table(applied, current, event):
             }
         }
     }
-    config.save_config(cfg)
+    save_config(cfg)
     cfg = config.load_config()  # a login commits under the published configuration only
     assert users.get_user_by_id(user["id"])["mapping_mode_applied"] == applied
     if event == "config":

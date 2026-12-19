@@ -8,6 +8,7 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
 from another_s3_manager import storage
+from tests.settings_store import own_settings
 from tests.test_main import login
 
 KEY = "0123456789abcdef0123456789abcdef"  # exactly 32 bytes
@@ -99,7 +100,7 @@ def test_post_file_role_naming_a_foreign_key_variable_422(app_client, config, mo
     """An admin who controls a role's endpoint can't make ASM send the operator's or another role's key there."""
     monkeypatch.setenv(variable, KEY)
     _, headers = login(app_client)
-    payload = config.file_config()
+    payload = own_settings()
     payload["roles"].append(compat_role(sse_type="SSE-C", sse_customer_key_env=variable))
     response = app_client.post("/api/config", json=payload, headers=headers)
     assert response.status_code == 422
@@ -115,7 +116,7 @@ def test_post_file_role_with_its_own_unset_variable_saves(app_client, config, mo
     """The admin chooses SSE-C first; the operator then sets ASM_SSE_KEY_MINIO and restarts."""
     monkeypatch.delenv("ASM_SSE_KEY_MINIO", raising=False)
     _, headers = login(app_client)
-    payload = config.file_config()
+    payload = own_settings()
     payload["roles"].append(compat_role(sse_type="SSE-C", sse_customer_key_env="ASM_SSE_KEY_MINIO"))
     response = app_client.post("/api/config", json=payload, headers=headers)
     assert response.status_code == 200, response.text
@@ -132,7 +133,7 @@ MANAGED = {"sse_type": "SSE-C", "sse_customer_key_env": "ASM_SSE_KEY_MINIO"}
 
 def _post_roles(app_client, config, roles):
     _, headers = login(app_client)
-    payload = config.file_config()
+    payload = own_settings()
     payload["roles"] = roles
     return app_client.post("/api/config", json=payload, headers=headers)
 
@@ -348,7 +349,7 @@ def test_missing_key_never_stops_startup(config, monkeypatch):
     write(config, [compat_role(**MANAGED)])
     config.load_config(force_reload=True)
     config.check_file_roles_encryption_at_startup()
-    assert config.missing_sse_keys(config.file_config()["roles"]) == [("minio", "ASM_SSE_KEY_MINIO")]
+    assert config.missing_sse_keys(own_settings()["roles"]) == [("minio", "ASM_SSE_KEY_MINIO")]
 
 
 @pytest.mark.parametrize(
@@ -433,7 +434,7 @@ def test_invalid_file_role_is_config_invalid(config, monkeypatch, fields, reason
 
 def test_post_invalid_role_422(app_client, config):
     _, headers = login(app_client)
-    payload = config.file_config()
+    payload = own_settings()
     payload["roles"].append(compat_role(sse_type="SSE-C", sse_customer_key_env="ASM_SSE_KEY_MINIO", use_ssl=False))
     response = app_client.post("/api/config", json=payload, headers=headers)
     assert response.status_code == 422
@@ -518,7 +519,7 @@ def test_kms_key_id_preserved_on_blank(app_client, config, blank):
 
 def test_kms_key_id_blank_on_new_role_means_default_key(app_client, config):
     _, headers = login(app_client)
-    payload = config.file_config()
+    payload = own_settings()
     payload["roles"].append(compat_role(sse_type="SSE-KMS", sse_kms_key_id=""))
     response = app_client.post("/api/config", json=payload, headers=headers)
     assert response.status_code == 200, response.text

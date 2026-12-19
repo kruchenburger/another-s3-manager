@@ -5,6 +5,8 @@ import time
 
 import pytest
 
+from tests.settings_store import save_config
+
 
 def test_migration_imports_users_and_bans(db_session, tmp_path, monkeypatch):
     """JSON files exist + DB empty → users and bans imported, JSON renamed to .migrated.bak."""
@@ -179,7 +181,7 @@ def test_import_keeps_grants_and_the_legacy_default_role(legacy):
     from another_s3_manager.migration import migrate_json_if_needed
 
     cfg = config.load_config(force_reload=True)
-    config.save_config({**cfg, "default_role": "b"})
+    save_config({**cfg, "default_role": "b"})
     migrate_json_if_needed()
     eve = users.get_user_by_username("eve")
     assert (eve["allowed_roles"], eve["default_role"], eve["theme"]) == (["a", "b"], "b", "auto")

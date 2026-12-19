@@ -14,6 +14,7 @@ from botocore.exceptions import ClientError
 from fastapi import HTTPException, status
 
 import another_s3_manager.constants as _constants_module
+from tests.settings_store import save_config
 
 
 def reload_main():
@@ -656,7 +657,7 @@ def test_list_buckets_with_allowed_list(app_client, monkeypatch):
 
     config_data = config_module.load_config(force_reload=True)
     config_data["roles"][0]["allowed_buckets"] = ["bucket-a", "bucket-b"]
-    config_module.save_config(config_data)
+    save_config(config_data)
 
     _, headers = login(app_client)
     response = app_client.get("/api/buckets?role=Default", headers=headers)
@@ -724,7 +725,7 @@ def test_upload_sets_inline_disposition_for_configured_extension(app_client, mot
 
     cfg = config_module.load_config(force_reload=True)
     cfg["upload_inline_extensions"] = ["pdf"]
-    config_module.save_config(cfg)
+    save_config(cfg)
 
     _, headers = login(app_client)
     moto_s3.create_bucket(Bucket="inline-bucket")
@@ -824,7 +825,7 @@ async def test_upload_handler_rejects_oversize_spooled_body():
     importlib.reload(main)
     cfg = config_module.load_config(force_reload=True)
     cfg["max_file_size"] = 1024
-    config_module.save_config(cfg)
+    save_config(cfg)
 
     payload = b"x" * 2048
     upload = UploadFile(
@@ -857,7 +858,7 @@ def test_upload_file_too_large(app_client, mocker):
 
     config_data = config_module.load_config(force_reload=True)
     config_data["max_file_size"] = 1
-    config_module.save_config(config_data)
+    save_config(config_data)
     _, headers = login(app_client)
     response = app_client.post(
         "/api/buckets/test-bucket/upload",
@@ -1606,7 +1607,7 @@ def test_delete_file_disabled(app_client, mocker):
 
     config_data = config_module.load_config(force_reload=True)
     config_data["disable_deletion"] = True
-    config_module.save_config(config_data)
+    save_config(config_data)
     response = app_client.delete(
         "/api/buckets/test-bucket/files",
         params={"role": "Default", "path": "path/file.txt"},
@@ -1626,7 +1627,7 @@ def test_delete_file_disabled(app_client, mocker):
     ],
 )
 def test_startup_endpoint_inventory(monkeypatch, mocker, setting, with_file_roles, warns):
-    from another_s3_manager import config, main
+    from another_s3_manager import main
 
     if setting is not None:
         monkeypatch.setenv("ASM_ALLOWED_STORAGE_ORIGINS", setting)
@@ -1639,7 +1640,7 @@ def test_startup_endpoint_inventory(monkeypatch, mocker, setting, with_file_role
                 {"name": "legacy", "type": "default", "endpoint_url": "http://user:private-value@store"},
             ]
         )
-    config.save_config({"roles": roles})
+    save_config({"roles": roles})
     monkeypatch.setenv("S3_1_NAME", "environment")
     monkeypatch.setenv("S3_1_ENDPOINT", "env-store:9000")
     monkeypatch.setenv("S3_1_ACCESS_KEY_ID", "id")
@@ -2720,7 +2721,7 @@ def test_get_config_exposes_extension_lists_for_non_admin(app_client):
     cfg = config_module.load_config(force_reload=True)
     cfg["preview_text_extensions"] = ["ts", "tsx"]
     cfg["upload_inline_extensions"] = ["pdf"]
-    config_module.save_config(cfg)
+    save_config(cfg)
 
     # Non-admin user with no allowed roles (exercises the no-allowed-roles return dict).
     create_user("noroler", is_admin=False, allowed_roles=[])

@@ -14,7 +14,10 @@ from sqlalchemy.orm import Session
 from another_s3_manager import access, api_tokens, cli, config, control_record, database, database_copy, schema, users
 from another_s3_manager.models import ApiToken, AppConfig, Ban, Base, User, UserIdentity, UserRole
 from tests.configuration.test_configuration_protection import KEY_1, KEY_2, PINNED
+from tests.settings_store import save_config
 
+MANAGED = control_record.ControlRecord("managed", control_record.LEGACY_SQLITE_FILES)
+CONFIGURED = control_record.ControlRecord("database", control_record.FRESH)
 TARGET = "postgresql://db/asm"
 
 
@@ -24,6 +27,7 @@ def source(tmp_path, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setenv("DATABASE_URL", f"sqlite:///{path}")
         schema.ensure_schema(explicit=True)
+    set_source_control(path, MANAGED)
     return path
 
 
@@ -449,7 +453,7 @@ def test_copy_and_authentication(disposable_database, source, app_client, monkey
         patch.setenv("DATABASE_URL", f"sqlite:///{source}")
         cfg = config.load_config(force_reload=True)
         cfg["roles"] = [{"name": role, "type": "default"} for role in ("z", "a", "b")]
-        config.save_config(cfg)
+        save_config(cfg)
         member = users.create_user(
             "member",
             access.hash_password("test-password-1A"),
@@ -729,27 +733,21 @@ def set_source_control(source, control, document=None):
         db.commit()
 
 
-DORMANT_LEGACY = control_record.new(control_record.LEGACY_SQLITE_FILES)
-CONFIGURED = control_record.ControlRecord("database", control_record.FRESH)
-
-
 @pytest.mark.parametrize("prepared", [False, True], ids=["new", "prepared"])
 def test_control_row_travels(disposable_database, source, capsys, prepared):
     """A target with nothing but its own control row is empty; the source's origin replaces it."""
     seed(source, 1)
-    set_source_control(source, DORMANT_LEGACY)
     if prepared:
         schema.ensure_schema(explicit=True)
         assert stored_control(disposable_database) == control_record.new(control_record.FRESH)
     assert "app_config" not in run(capsys, "--from", str(source), "--yes")
-    assert stored_control(disposable_database) == DORMANT_LEGACY
+    assert stored_control(disposable_database) == MANAGED
     # The copied database starts without further migration.
     assert schema.ensure_schema() == database.SCHEMA_HEAD
 
 
 def test_initialized_target_needs_replace(disposable_database, source, capsys):
     """A configured target without accounts is not empty."""
-    set_source_control(source, DORMANT_LEGACY)
     schema.ensure_schema(explicit=True)
     with disposable_database.begin() as conn:
         conn.execute(AppConfig.__table__.update().values(control=CONFIGURED.dump()))
@@ -765,7 +763,7 @@ def test_initialized_target_needs_replace(disposable_database, source, capsys):
     assert snapshot(disposable_database) == before
     run(capsys, "--from", str(source), "--yes", "--replace")
     assert len(snapshot(disposable_database)["app_config"]) == 1
-    assert stored_control(disposable_database) == DORMANT_LEGACY
+    assert stored_control(disposable_database) == MANAGED
 
 
 @pytest.mark.sqlite_only
@@ -791,8 +789,14 @@ def test_initialized_target_needs_replace(disposable_database, source, capsys):
             None,
             "A schema downgrade of the source database did not finish. Finish it before copying.",
         ),
+        (
+            control_record.new(control_record.FRESH),
+            None,
+            "The source database has no recorded configuration mode yet. Start this ASM version once on the SQLite "
+            "database, then run the copy again.",
+        ),
     ],
-    ids=["mode", "document", "downgrade"],
+    ids=["mode", "document", "downgrade", "uninitialized"],
 )
 def test_source_configuration_is_refused(source, capsys, monkeypatch, control, document, expected):
     set_source_control(source, control, document)

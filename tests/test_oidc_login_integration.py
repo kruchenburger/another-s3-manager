@@ -5,6 +5,7 @@ import httpx
 import pytest
 
 from another_s3_manager import access, config
+from tests.settings_store import save_config
 
 
 def begin(op):
@@ -327,7 +328,7 @@ def live_op(monkeypatch, tmp_path):
         cfg["auth"] = {
             "oidc": {"role_mapping": {"rules": [{"claim": "groups", "value": "data-team", "roles": ["Default"]}]}}
         }
-        config.save_config(cfg)
+        save_config(cfg)
         access.oidc_startup(config.load_config())
         op.secret_file = secret
         yield op

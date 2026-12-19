@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 
 from another_s3_manager import config, storage
+from tests.settings_store import save_config
 from tests.test_main import login
 
 
@@ -95,7 +96,7 @@ def test_web_upload_disposition(app_client, moto_s3, mocker, key, expected):
 
     cfg = config.load_config()
     cfg["upload_inline_extensions"] = ["md"]
-    config.save_config(cfg)
+    save_config(cfg)
     _, headers = login(app_client)
     moto_s3.create_bucket(Bucket="bucket")
     rule = mocker.spy(storage, "upload_content_disposition")

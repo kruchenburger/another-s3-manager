@@ -10,6 +10,7 @@ from botocore.config import Config
 
 from another_s3_manager import access, config, move_jobs, s3_client, users
 from another_s3_manager.errors import MoveError
+from tests.settings_store import save_config
 
 
 class Raw:
@@ -73,7 +74,7 @@ def test_sdk_retry_refreshes_access(monkeypatch, path, revoke):
         elif attempts == 1 and revoke is True:
             cfg = config.load_config()
             cfg["roles"][0]["allow_delete"] = False
-            config.save_config(cfg)
+            save_config(cfg)
 
     monkeypatch.setattr(client._endpoint.http_session, "send", send)
     monkeypatch.setattr("botocore.endpoint.time.sleep", lambda seconds: None)
@@ -329,7 +330,7 @@ def test_sdk_retry_refuses_changed_storage_target(monkeypatch, path, changed):
         else:
             cfg = deepcopy(config.load_config())
             cfg["roles"][0]["endpoint_url"] = "http://b.test"
-            config.save_config(cfg)
+            save_config(cfg)
 
     client.meta.events.register("needs-retry.s3", change)
     monkeypatch.setattr(client._endpoint.http_session, "send", send)

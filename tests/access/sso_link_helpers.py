@@ -2,6 +2,8 @@
 
 from datetime import UTC, datetime, timedelta
 
+from tests.settings_store import save_config
+
 from another_s3_manager import access, config
 from another_s3_manager.access import users
 from another_s3_manager.database import session_scope
@@ -31,7 +33,7 @@ def set_config(*, email_linking=True, mode="initial", rules=None):
     if email_linking is not None:
         oidc["email_linking"] = email_linking
     cfg["auth"] = {"oidc": oidc}
-    config.save_config(cfg)
+    save_config(cfg)
 
 
 def admin(name="boss"):

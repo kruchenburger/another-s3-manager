@@ -4,6 +4,8 @@ import time
 
 import pytest
 
+from tests.settings_store import save_config
+
 
 def test_job_owner_lookup_uses_database_identity(db_session):
     from another_s3_manager import users
@@ -325,9 +327,7 @@ def test_get_available_roles(db_session, monkeypatch):
         "max_file_size": 100,
     }
 
-    import another_s3_manager.config as config_module
-
-    config_module.save_config(config_data)
+    save_config(config_data)
 
     from another_s3_manager.users import get_available_roles
 

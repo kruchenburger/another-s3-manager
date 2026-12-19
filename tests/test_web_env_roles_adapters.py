@@ -5,6 +5,7 @@ import logging
 import pytest
 
 from another_s3_manager import config, users
+from tests.settings_store import own_settings, save_config
 from tests.test_admin_password_sync import _fresh_main
 from tests.test_main import login
 from tests.test_role_grants import member
@@ -54,7 +55,7 @@ def test_post_config_without_env_role_keeps_grants(app_client, monkeypatch):
     pruned = []
     real_prune = users.prune_role_grants
     monkeypatch.setattr(users, "prune_role_grants", lambda names: pruned.append(set(names)) or real_prune(names))
-    payload = config.file_config()  # what the SPA sends: no env role
+    payload = own_settings()  # what the SPA sends: no env role
     payload["roles"].append({"name": "Extra", "type": "default"})
     response = app_client.post("/api/config", json=payload, headers=headers)
     assert response.status_code == 200, response.text
@@ -275,9 +276,9 @@ def test_startup_warns_when_default_placeholder_yields(monkeypatch, tmp_path, ma
     member(("Default",), username="first")
     member(("Default", "Other"), username="second")
     # A fully migrated config whose only role is the untouched first-boot placeholder.
-    current = config.file_config()
+    current = own_settings()
     current["roles"] = [dict(config._DEFAULT_ROLE_PLACEHOLDER)]
-    config.save_config(current)
+    save_config(current)
     set_env(monkeypatch, {"ACCESS_KEY_ID": "AK", "SECRET_ACCESS_KEY": SECRET})
     with main_log.at_level(logging.WARNING):
         main.run_startup_tasks()
@@ -294,13 +295,13 @@ def test_startup_without_yield_has_no_default_warning(monkeypatch, tmp_path, mai
 
 
 def test_compat_off_after_saves_gives_default_and_grants_back(app_client, monkeypatch):
-    current = config.file_config()
+    current = own_settings()
     current["roles"] = [dict(config._DEFAULT_ROLE_PLACEHOLDER), {"name": "Files", "type": "default"}]
-    config.save_config(current)
+    save_config(current)
     member(("Default",))
     set_env(monkeypatch, {"ACCESS_KEY_ID": "AK", "SECRET_ACCESS_KEY": SECRET})
     _, headers = login(app_client)
-    payload = config.file_config()
+    payload = own_settings()
     payload["roles"] = [role for role in payload["roles"] if role["name"] != "Default"]  # what the SPA sends
     payload["roles"].append({"name": "Extra", "type": "default"})
     assert app_client.post("/api/config", json=payload, headers=headers).status_code == 200
@@ -328,7 +329,7 @@ def test_startup_refuses_unstorable_names_on_server(monkeypatch, tmp_path, main_
     if source == "env":
         set_env(monkeypatch, {**LOCAL, "S3_1_NAME": name})
     elif source == "file":
-        config.save_config({"roles": [{"type": "default", "name": name}]})
+        save_config({"roles": [{"type": "default", "name": name}]})
     else:
         set_env(
             monkeypatch,

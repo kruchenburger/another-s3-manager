@@ -448,8 +448,8 @@ def test_grants_table_left_by_an_interrupted_1_8_upgrade(empty_database, case):
 
 
 @pytest.mark.parametrize("case", ["database", "managed", "no-document", "document-without-mode"])
-def test_stored_configuration_is_never_served(empty_database, monkeypatch, capsys, case):
-    """This version reads config.json only: starting would silently bring back older settings."""
+def test_the_schema_step_leaves_the_configuration_state_alone(empty_database, monkeypatch, capsys, case):
+    """Whether the rows can be used is decided when the configuration is read (`config.activate`)."""
     engine = empty_database
     schema.ensure_schema()
     mode = {"managed": "managed", "document-without-mode": "uninitialized"}.get(case, "database")
@@ -458,8 +458,7 @@ def test_stored_configuration_is_never_served(empty_database, monkeypatch, capsy
     rows = count(engine, "app_config")
     for value in ("true", "false"):
         monkeypatch.setenv("ASM_DB_MIGRATE_ON_START", value)
-        assert refusal(schema.ensure_schema) == schema._STORED_CONFIGURATION
-    # Looking at the database still works, and nothing was changed.
+        assert schema.ensure_schema() == HEAD
     assert run(capsys, "status").splitlines()[1] == f"schema:    {HEAD} (up to date)"
     assert run(capsys, "migrate") == f"Schema is up to date ({HEAD})."
     assert control_of(engine) == stored and count(engine, "app_config") == rows

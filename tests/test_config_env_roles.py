@@ -5,6 +5,8 @@ import logging
 
 import pytest
 
+from tests.settings_store import merge_update, own_settings, save_config
+
 ENV = {
     "S3_1_NAME": "local",
     "S3_1_ENDPOINT": "minio:9000",
@@ -104,7 +106,7 @@ def test_save_strips_env_roles_and_warns_names_only(config, env, caplog):
     write(config, {"roles": [FILE_ROLE]})
     loaded = config.load_config(force_reload=True)
     with caplog.at_level(logging.WARNING, logger="another_s3_manager.config"):
-        config.save_config(loaded)
+        save_config(loaded)
     saved = config.CONFIG_FILE.read_text(encoding="utf-8")
     assert names(json.loads(saved)) == ["Files"]
     assert SECRET not in saved and "smokeadmin" not in saved
@@ -117,7 +119,7 @@ def test_merge_update_drops_unchanged_env_role(config, env):
     old = config.load_config(force_reload=True)
     payload_role = {k: v for k, v in old["roles"][0].items() if k != "secret_access_key"}
     payload_role["managed_by_env"] = True
-    result = config.merge_and_validate_update({"roles": [payload_role, FILE_ROLE]}, old)
+    result = merge_update({"roles": [payload_role, FILE_ROLE]}, old)
     assert names(result) == ["Files"]
 
 
@@ -128,7 +130,7 @@ def test_merge_update_accepts_env_role_as_get_shows_it(config, env, secret):
     payload_role = {k: v for k, v in old["roles"][0].items() if k != "secret_access_key"}
     if secret is not None:
         payload_role["secret_access_key"] = secret
-    result = config.merge_and_validate_update({"roles": [payload_role, FILE_ROLE]}, old)
+    result = merge_update({"roles": [payload_role, FILE_ROLE]}, old)
     assert names(result) == ["Files"]
 
 
@@ -152,7 +154,7 @@ def test_merge_update_rejects_edited_env_role(config, env, field, value):
     old = config.load_config(force_reload=True)
     edited = {**old["roles"][0], field: value}
     with pytest.raises(ValueError) as caught:
-        config.merge_and_validate_update({"roles": [edited, FILE_ROLE]}, old)
+        merge_update({"roles": [edited, FILE_ROLE]}, old)
     assert str(caught.value) == (
         "Role 'local' is set by environment variables and can't be changed here. Change S3_1_* and restart."
     )
@@ -161,7 +163,7 @@ def test_merge_update_rejects_edited_env_role(config, env, field, value):
 def test_merge_update_omitted_roles_keep_file_roles_only(config, env):
     write(config, {"roles": [FILE_ROLE]})
     old = config.load_config(force_reload=True)
-    assert names(config.merge_and_validate_update({}, old)) == ["Files"]
+    assert names(merge_update({}, old)) == ["Files"]
 
 
 def test_role_name_changes_excludes_env_names(config, env):
@@ -179,7 +181,7 @@ def test_role_name_changes_without_env_is_unchanged(config):
 
 def test_file_config_excludes_env_roles(config, env):
     write(config, {"roles": [FILE_ROLE]})
-    exported = config.file_config()
+    exported = own_settings()
     assert names(exported) == ["Files"]
     assert SECRET not in json.dumps(exported)
 
@@ -189,7 +191,7 @@ def test_readonly_config_still_overlays(config, env, monkeypatch):
     monkeypatch.setattr(config, "is_config_writable", lambda: False)
     assert names(config.load_config(force_reload=True)) == ["local", "Files"]
     with pytest.raises(PermissionError):
-        config.save_config(config.load_config())
+        save_config(config.load_config())
 
 
 def test_env_change_takes_effect_on_next_read_without_cache_reset(config, env, monkeypatch):
@@ -214,7 +216,7 @@ def test_save_keeps_untouched_placeholder_hidden_by_env_default(config, monkeypa
     assert loaded["roles"][0]["description"] == "Set by environment variables (unnumbered)"
     # The SPA sends file roles only; a load -> save round trip carries the env role.
     for payload_roles in ([FILE_ROLE, {"name": "New", "type": "default"}], loaded["roles"]):
-        config.save_config({**loaded, "roles": payload_roles})
+        save_config({**loaded, "roles": payload_roles})
         saved = json.loads(config.CONFIG_FILE.read_text(encoding="utf-8"))
         assert saved["roles"][0] == PLACEHOLDER
         assert "unnumbered-secret-value" not in config.CONFIG_FILE.read_text(encoding="utf-8")
@@ -224,5 +226,5 @@ def test_save_without_placeholder_does_not_invent_one(config, monkeypatch):
     write(config, {"roles": [FILE_ROLE]})
     for key, value in UNNUMBERED.items():
         monkeypatch.setenv(key, value)
-    config.save_config(config.load_config(force_reload=True))
+    save_config(config.load_config(force_reload=True))
     assert names(json.loads(config.CONFIG_FILE.read_text(encoding="utf-8"))) == ["Files"]
