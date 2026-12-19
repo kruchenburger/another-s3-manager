@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import threading
+import traceback
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -698,7 +699,7 @@ class DatabaseConfiguration:
         """
 
         def prepare(stored: document.StoredDocument, ring: protection.KeyRing | None) -> Change:
-            opened = protection.open_document(stored, ring)
+            opened = _with_customer_keys(self._source, protection.open_document(stored, ring))
             candidate = document.prepare_web_publication(
                 new,
                 stored.config,
@@ -713,12 +714,20 @@ class DatabaseConfiguration:
                 protection.protect_update(dict(candidate), stored, ring), tuple(candidate.removed_mapping_rules)
             )
 
-        return self.publish(
-            prepare,
-            expected_generation=expected_generation,
-            updated_by=f"user:{int(actor['id'])}",
-            check_writer=lambda session: access.require_current_admin(session, actor),
-        )
+        try:
+            return self.publish(
+                prepare,
+                expected_generation=expected_generation,
+                updated_by=f"user:{int(actor['id'])}",
+                check_writer=lambda session: access.require_current_admin(session, actor),
+            )
+        except (document.DocumentError, document.ConfigInvalid, document.ConfigUpdateError, access.AccessDenied):
+            raise
+        except Exception as error:
+            # A defect of ASM. Its text may quote the settings, so the log gets the place only.
+            at = traceback.extract_tb(error.__traceback__)[-1]
+            logger.error("The configuration could not be saved (%s in %s:%s)", type(error).__name__, at.name, at.lineno)
+            raise document.DocumentError("CONFIG_SAVE_FAILED", "an unexpected error") from None
 
     def publish(
         self,
@@ -1422,7 +1431,7 @@ class Console:
         config = self._with_defaults(parsed.config) if parsed.legacy else parsed.config
 
         def prepare(stored: document.StoredDocument, ring: protection.KeyRing | None, new_ring: _NewRing) -> Change:
-            opened = protection.open_document(stored, ring)
+            opened = _with_customer_keys(self._source, protection.open_document(stored, ring))
             unavailable = {role.name for role in opened.roles if role.unavailable and role.name is not None}
             candidate = document.prepare_console_publication(
                 config,
