@@ -1265,7 +1265,17 @@ class Console:
         """The complete configuration as the config.json ASM 1.8 reads, secrets in plain text."""
         state = self._state()
         config, resolved = self._rollback_settings(state)
-        return Export(document.dump_rollback(config), state.generation, document.secret_fields(config), resolved)
+        opened = None if state.document is None else protection.open_document(state.document, self._ring())
+        policy = self._endpoint_policy(state.control, opened)
+        warnings: tuple[str, ...] = ()
+        if policy["effective"] == "strict":
+            origins = ",".join(policy["allowed_origins"]) or "none"
+            warnings = (
+                "ASM 1.8 allows storage on private addresses unless its environment forbids it. To keep them refused, "
+                f"start it with ASM_ALLOWED_STORAGE_ORIGINS={origins}",
+            )
+        secrets = document.secret_fields(config)
+        return Export(document.dump_rollback(config), state.generation, secrets, resolved, warnings)
 
     def _rollback_settings(self, state: _State) -> tuple[dict, tuple[tuple[str, str], ...]]:
         resolved: tuple[tuple[str, str], ...] = ()

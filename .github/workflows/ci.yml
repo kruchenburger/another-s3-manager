@@ -600,7 +600,11 @@ jobs:
           expect_refusal 'Export it with asm config prepare-rollback' "${downgrade[@]}"
           expect_refusal 'does not match the current ASM 1.8 configuration export' \
             "${downgrade[@]}" --config-file /app/data/full.json
-          asm "${prepare[@]}" </dev/null
+          asm "${prepare[@]}" </dev/null 2>&1 | tee "$lists/prepare"
+          # A new 2.0 installation is strict, and ASM 1.8 is so only when it is told: the next
+          # start uses exactly what prepare-rollback prints.
+          origins=$(sed -n 's/.*\(ASM_ALLOWED_STORAGE_ORIGINS=[^ ]*\)$/\1/p' "$lists/prepare")
+          test "$origins" = ASM_ALLOWED_STORAGE_ORIGINS=none
 
           # The documented rollback (docs/database.md): with ASM stopped, the current
           # image downgrades the schema to the previous release's head first. Older
@@ -666,9 +670,20 @@ jobs:
             echo "$image accepts the 1.7 config unchanged; no downgrade transform"
           fi
 
-          start_image "$image" -e S3_FILE_MANAGER_CONFIG="$rollback_config"
+          start_image "$image" -e S3_FILE_MANAGER_CONFIG="$rollback_config" -e "$origins"
           check_grant "after $image started"
-          login admin "$ADMIN_PASSWORD" >/dev/null
+          csrf=$(login admin "$ADMIN_PASSWORD")
+          # Private storage stays refused on the base.
+          curl -fsS -b "$jar" "$base/api/config" | jq '{roles: (.roles + [{
+            name: "rollback-private", type: "s3_compatible", endpoint_url: "http://10.0.0.5:9000",
+            access_key_id: "example", secret_access_key: "example"}])}' > "$lists/private.json"
+          code=$(curl -s -o "$lists/private" -w '%{http_code}' --max-time 10 -b "$jar" -H "X-CSRF-Token: $csrf" \
+            --json "@$lists/private.json" "$base/api/config")
+          if [ "$code" != 422 ] || ! grep -Fq ASM_ALLOWED_STORAGE_ORIGINS "$lists/private"; then
+            echo "::error::$image did not refuse private storage ($code)"
+            head -c 500 "$lists/private"
+            exit 1
+          fi
           # The base runs on what was changed in the database.
           curl -fsS -b "$jar" "$base/api/config" | jq -e '
             .max_file_size == 12345678 and

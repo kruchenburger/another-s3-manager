@@ -388,6 +388,7 @@ def _prepare_rollback(args, parser) -> int:
     _require_tty(args, parser)
     configuration.refuse_existing_output(args.output)
     export = _console().rollback_export()
+    _warn(export.warnings)
     _print_exported(export)
     if not _confirmed(args, "Write a plaintext configuration for ASM 1.8? [y/N]"):
         return 1
