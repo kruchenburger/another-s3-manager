@@ -6,6 +6,7 @@ resolvers (`ConfigurationFile`).
 
 from another_s3_manager.configuration.document import (
     DEFAULT_ROLE_PLACEHOLDER,
+    MAX_INTERCHANGE_BYTES,
     ROLE_SECRET_FIELDS,
     SSE_ROLE_EDITABLE_FIELDS,
     ConfigConflict,
@@ -18,6 +19,7 @@ from another_s3_manager.configuration.document import (
     env_role_unchanged,
     merge_role_security_fields,
     merge_update,
+    parse_json,
     prepare_update,
     role_name_changes,
 )
@@ -34,12 +36,14 @@ from another_s3_manager.configuration.service import (
     load,
     operation,
     publish_update,
+    redacted_export,
     save_file,
     security_snapshot,
 )
 
 __all__ = [
     "DEFAULT_ROLE_PLACEHOLDER",
+    "MAX_INTERCHANGE_BYTES",
     "ROLE_SECRET_FIELDS",
     "SSE_ROLE_EDITABLE_FIELDS",
     "ConfigConflict",
@@ -62,8 +66,10 @@ __all__ = [
     "merge_role_security_fields",
     "merge_update",
     "operation",
+    "parse_json",
     "prepare_update",
     "publish_update",
+    "redacted_export",
     "role_name_changes",
     "save_file",
     "security_snapshot",

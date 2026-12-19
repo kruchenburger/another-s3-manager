@@ -9,10 +9,12 @@ exceptions, and still synchronous, so the adapters keep their own thread offload
 
 Two details keep the facade thin:
 
-- every call forwards ``*args``/``**kwargs`` untouched, so the callee sees exactly the
+- apart from that one, every call forwards ``*args``/``**kwargs`` untouched, so the callee sees exactly the
   call shape the adapter made (defaults are applied by ``s3_client``, never here);
 - the ``s3_client`` function is looked up at call time, so patching
   ``another_s3_manager.s3_client.<name>`` still reaches every adapter.
+
+A role with "No buckets" is answered here without S3 (``list_buckets_for_role``).
 
 One rule lives here: no raw SDK error crosses this boundary. A botocore ``ClientError``,
 ``BotoCoreError`` or response parser error is translated once by
@@ -33,7 +35,7 @@ from typing import Any
 from botocore.exceptions import BotoCoreError, ClientError
 from botocore.parsers import ResponseParserError
 
-from another_s3_manager import s3_client
+from another_s3_manager import access, config, s3_client
 from another_s3_manager.errors import classify_boto_error
 
 __all__ = [
@@ -99,9 +101,18 @@ def validate_bucket_access(*args: Any, **kwargs: Any) -> None:
 # --- Listing ---
 
 
-def list_buckets_for_role(*args: Any, **kwargs: Any) -> list:
-    """Bucket names a role exposes to the user (``s3_client.list_buckets_for_role``)."""
-    return _call("list_buckets_for_role", *args, **kwargs)
+def list_buckets_for_role(role: str | None, user_dict: dict[str, Any]) -> list:
+    """Bucket names a role exposes to the user (``s3_client.list_buckets_for_role``).
+
+    A role with "No buckets" answers an empty list without a client or a credentials probe. One
+    that can't be used now is not that case: its bucket list may be a placeholder.
+    """
+    settings = config.load_config()
+    role_config = next((item for item in settings.get("roles", []) if item.get("name") == role), None)
+    if role_config is not None and access.allows_no_bucket(role_config) and role_config.get("type") != "unavailable":
+        _call("validate_role_access", role, user_dict)
+        return []
+    return _call("list_buckets_for_role", role, user_dict)
 
 
 def list_objects_for_role(*args: Any, **kwargs: Any) -> list:

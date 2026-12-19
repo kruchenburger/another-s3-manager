@@ -67,13 +67,18 @@ export const ROLE_TYPE_META: RoleTypeMeta[] = [
   },
 ];
 
+export function isKnownRoleType(type: unknown): boolean {
+  return ROLE_TYPE_META.some((meta) => meta.value === type);
+}
+
 /** Meta for a type; unknown types degrade to the raw value + HelpCircle. */
 export function roleTypeMeta(type: RoleType): RoleTypeMeta {
   return (
     ROLE_TYPE_META.find((m) => m.value === type) ?? {
       value: type,
-      badgeLabel: type,
-      label: type,
+      // A damaged stored role may hold anything here, also something React can't render.
+      badgeLabel: typeof type === "string" ? type : "Unknown",
+      label: typeof type === "string" ? type : "Unknown",
       icon: HelpCircle,
       description: "Unknown role type.",
     }

@@ -43,6 +43,8 @@ except ImportError:
 
 from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import Body, Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile, status
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel, Field, ValidationError, field_validator
@@ -777,6 +779,45 @@ async def config_invalid_handler(
     return JSONResponse(status_code=503, content={"detail": exc.public_detail()})
 
 
+_CONFIG_ERROR_STATUS = {
+    "CONFIG_INVALID_JSON": 400,
+    "CONFIG_PRECONDITION_INVALID": 400,
+    "CONFIG_CONFLICT": 412,
+    "CONFIG_TOO_LARGE": 413,
+    "CONFIG_VERSION_UNSUPPORTED": 422,
+    "CONFIG_VERSION_REQUIRED": 422,
+    "CONFIG_OPERATOR_ONLY": 422,
+    "CONFIG_RUNTIME_FIELD": 422,
+    "CONFIG_KEY_UNAVAILABLE": 503,
+    "CONFIG_INVALID": 503,
+    "CONFIG_SAVE_FAILED": 500,
+}
+
+
+@app.exception_handler(config_module.DocumentError)
+async def config_document_handler(request: Request, exc: config_module.DocumentError):
+    """A refused configuration document or save: its stable code and the fixed text for it."""
+    detail = {"code": exc.code, "message": exc.public_message()}
+    if isinstance(exc, config_module.ConfigConflict):
+        detail["current_generation"] = str(exc.current_generation)
+    logger.info("Configuration request refused code=%s reason=%s", exc.code, exc.reason)
+    return JSONResponse(status_code=_CONFIG_ERROR_STATUS.get(exc.code, 500), content={"detail": detail})
+
+
+def _is_stored_config_save(method: str, path: str) -> bool:
+    return method == "POST" and path == "/api/config" and config_module.is_stored_in_database()
+
+
+@app.exception_handler(RequestValidationError)
+async def request_validation_handler(request: Request, exc: RequestValidationError):
+    if _is_stored_config_save(request.method, request.url.path):
+        # The only thing FastAPI checks on this route is that the body is a JSON object.
+        return await config_document_handler(
+            request, config_module.DocumentError("CONFIG_INVALID_JSON", "the body is not a JSON object")
+        )
+    return await request_validation_exception_handler(request, exc)
+
+
 class _MoveBodyGuard:
     """Bound actual ASGI body bytes before JSON decoding, including chunked bodies."""
 
@@ -858,7 +899,12 @@ class _RequestBodyLimit:
         self.app = app
         self.max_bytes = max_bytes
 
-    def _too_large(self):
+    def _too_large(self, scope):
+        if _is_stored_config_save(scope["method"], scope["path"]):
+            error = config_module.DocumentError("CONFIG_TOO_LARGE", "the request body is too large")
+            return JSONResponse(
+                status_code=413, content={"detail": {"code": error.code, "message": error.public_message()}}
+            )
         return JSONResponse(
             status_code=413,
             content={"detail": f"Request body exceeds maximum allowed size of {self.max_bytes} bytes"},
@@ -876,12 +922,12 @@ class _RequestBodyLimit:
         except ValueError:
             declared_size = 0
         if declared_size > self.max_bytes:
-            return await self._too_large()(scope, receive, send)
+            return await self._too_large(scope)(scope, receive, send)
         body = await _read_bounded_body(receive, self.max_bytes)
         if body is _BODY_DISCONNECTED:
             return
         if body is _BODY_TOO_LARGE:
-            return await self._too_large()(scope, receive, send)
+            return await self._too_large(scope)(scope, receive, send)
         await self.app(scope, _replay_body(body, receive), send)
 
 
@@ -2032,13 +2078,63 @@ async def unban_user(
     return {"message": f"User {username} unbanned successfully"}
 
 
+_CONFIG_ETAG = re.compile(r'"asm-config-(0|[1-9][0-9]{0,18})"')
+
+
+def _config_etag(generation: int) -> str:
+    return f'"asm-config-{generation}"'
+
+
+def _expected_generation(request: Request) -> int | None:
+    """The generation in `If-Match`; None without the header (a save over whatever is stored)."""
+    values = request.headers.getlist("if-match")
+    if not values:
+        return None
+    match = _CONFIG_ETAG.fullmatch(values[0].strip()) if len(values) == 1 else None
+    if match is None:
+        raise config_module.DocumentError("CONFIG_PRECONDITION_INVALID", "If-Match is not one configuration ETag")
+    return int(match[1])
+
+
+def _set_config_version(response: Response, generation: int) -> None:
+    response.headers["ETag"] = _config_etag(generation)
+    response.headers["Cache-Control"] = "no-store"
+
+
+def _stored_config_fields(config: Dict[str, Any], *, admin: bool) -> Dict[str, Any]:
+    """What GET /api/config adds when the settings are stored in the database."""
+    fields: Dict[str, Any] = {"schema_version": 2, "generation": str(config.authority.value)}
+    if admin:
+        strict = config_module.storage_endpoint_policy().strict
+        kept_private_access = config.stored.endpoint_exception and not strict
+        fields["configuration"] = {
+            "mode": "database",
+            "endpoint_policy": "strict" if strict else "compatible",
+            "key_state": config.stored.key_state,
+            "warnings": ["ENDPOINT_COMPATIBILITY"] if kept_private_access else [],
+        }
+    return fields
+
+
 @app.get("/api/config")
 async def get_config(
     force_reload: bool = Query(False, description="Force reload from file"),
     current_user: Dict[str, Any] = Depends(get_current_user),
+    response: Response = None,
 ):
     """Get current configuration (filtered by user permissions)."""
     config = load_config(force_reload=force_reload)
+    if getattr(config, "stored", None) is not None:
+        _set_config_version(response, config.authority.value)
+    return _config_view(config, current_user)
+
+
+def _config_view(config: Dict[str, Any], current_user: Dict[str, Any]) -> Dict[str, Any]:
+    """The settings as this user may see them: what GET answers, and POST for what it has just stored."""
+    is_admin = current_user.get("is_admin", False)
+    # Only a stored configuration has a version and roles that can be unavailable.
+    stored = getattr(config, "stored", None)
+    version_fields = {} if stored is None else _stored_config_fields(config, admin=is_admin)
 
     # Check if deletion is disabled (from environment variable or config)
     disable_deletion = config_module.is_deletion_disabled(config)
@@ -2064,6 +2160,10 @@ async def get_config(
     # Create a safe copy without secret credentials
     def sanitize_role(role: Dict[str, Any]) -> Dict[str, Any]:
         """Remove sensitive secret credentials from role (keep access_key_id as it's not secret)"""
+        unavailable = config.unavailable_roles.get(role.get("name")) if stored is not None else None
+        if unavailable is not None and is_admin:
+            # What is stored, to be repaired or sent back unchanged, not the placeholder others see.
+            role = stored.unavailable_definitions[role["name"]]
         sanitized = role.copy()
         # Remove every role secret completely from the API response (don't show it at all).
         for key in config_module.ROLE_SECRET_FIELDS:
@@ -2078,11 +2178,19 @@ async def get_config(
             # Response-only: the SSE-C key is in the environment, so the Roles form locks
             # the connection fields (the save rule refuses changing them anyway).
             sanitized["sse_key_from_env"] = True
+        if stored is not None:
+            sanitized["available"] = unavailable is None
+            if unavailable is not None:
+                sanitized["unavailable_code"] = unavailable[0]
+            if is_admin:
+                sanitized["sse_approved"] = role.get("name") in stored.approved_roles
+                if unavailable is not None:
+                    sanitized["unavailable_reason"] = unavailable[1]
         # Keep access_key_id, role_arn and profile_name as they're not sensitive
         return sanitized
 
     # If user is admin, return config but without credentials
-    if current_user.get("is_admin", False):
+    if is_admin:
         from another_s3_manager.config import is_config_writable
         from another_s3_manager.constants import get_data_dir
 
@@ -2093,6 +2201,7 @@ async def get_config(
         effective_role = roles_list[0].get("name", "") if roles_list else ""
 
         safe_config = {
+            **version_fields,
             "auth": config.get("auth", {}),
             "mcp_oauth": config.get("mcp_oauth", {}),
             "auth_runtime": access_service.oidc_runtime(config),
@@ -2108,7 +2217,7 @@ async def get_config(
             "preview_text_extensions": config.get("preview_text_extensions", []),
             "upload_inline_extensions": config.get("upload_inline_extensions", []),
             "data_dir": str(get_data_dir()),  # Return current DATA_DIR value (read-only)
-            "is_read_only": not is_config_writable(),
+            "is_read_only": stored is None and not is_config_writable(),
             "password_min_length": config.get("password_min_length", 0),
             "password_min_uppercase": config.get("password_min_uppercase", 0),
             "password_min_lowercase": config.get("password_min_lowercase", 0),
@@ -2138,6 +2247,7 @@ async def get_config(
     if not allowed_roles:
         # No roles allowed, return empty config with all required fields
         return {
+            **version_fields,
             "roles": [],
             "current_role": "",
             "disable_deletion": disable_deletion,
@@ -2159,6 +2269,7 @@ async def get_config(
     effective_role = allowed_roles[0] if allowed_roles else ""
 
     return {
+        **version_fields,
         "roles": filtered_roles,
         "current_role": effective_role,
         "disable_deletion": disable_deletion,
@@ -2175,24 +2286,44 @@ async def get_config(
 
 @app.get("/api/config/export")
 async def export_config(current_user: Dict[str, Any] = Depends(get_current_user)):
-    """Export full configuration as JSON (admin only)"""
+    """Download the settings without secrets and environment roles (admin only)."""
     if not current_user.get("is_admin", False):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail="Admin privileges required to export configuration"
         )
 
-    # File roles only: environment roles (and their secrets) never land in a downloaded file.
-    config = config_module.file_config()
-
-    # Return as JSON response with download headers
-    from fastapi.responses import Response
-
-    json_str = json.dumps(config, indent=2, ensure_ascii=False)
     return Response(
-        content=json_str,
+        content=config_module.redacted_export(),
         media_type="application/json",
-        headers={"Content-Disposition": "attachment; filename=config.json"},
+        headers={"Content-Disposition": "attachment; filename=config.redacted.json", "Cache-Control": "no-store"},
     )
+
+
+async def _publish_stored_config(request: Request, response: Response, actor: Dict[str, Any]) -> Dict[str, Any]:
+    """Save the settings into the database, if they are still the ones named by `If-Match`."""
+    expected = _expected_generation(request)
+    # Read again from the raw body: FastAPI's parser accepts repeated keys and NaN.
+    new = config_module.parse_settings(await request.body())
+    try:
+        # Offloaded: it waits for the database writer.
+        published = await run_in_threadpool(
+            config_module.publish_web_update, new, actor=actor, expected_generation=expected
+        )
+    except config_module.ConfigUpdateError as error:
+        raise HTTPException(error.status_code, detail=error.detail) from None
+    except access_service.AuthenticationError as error:
+        raise _token_actor_error(error) from None
+    except AccessDenied as error:
+        raise _account_error(error) from None
+    _set_config_version(response, published.generation)
+    return {
+        "message": "Configuration updated successfully",
+        "removed_mapping_rules": list(published.removed_mapping_rules),
+        "generation": str(published.generation),
+        # The page continues from this answer: a document it rebuilt itself would bring back
+        # what the publication removed.
+        "config": _config_view(published.snapshot, actor),
+    }
 
 
 @app.post("/api/config")
@@ -2201,6 +2332,7 @@ async def update_config(
     config: Dict[str, Any] = Body(...),
     current_user: Dict[str, Any] = Depends(get_current_user),
     csrf_verified: bool = Depends(verify_csrf_token),
+    response: Response = None,
 ):
     """Update configuration (admin only)"""
     # Only admins can update config
@@ -2208,6 +2340,9 @@ async def update_config(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail="Admin privileges required to update configuration"
         )
+
+    if config_module.is_stored_in_database():
+        return await _publish_stored_config(request, response, current_user)
 
     # Check if config is read-only
     from another_s3_manager.config import is_config_writable
@@ -2240,7 +2375,7 @@ async def update_config(
         ) from error
     except PermissionError as e:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
-    except HTTPException:
+    except (HTTPException, config_module.DocumentError):
         raise
     except Exception as e:
         config_module.reraise_config_invalid(e)
@@ -3416,7 +3551,7 @@ async def serve_spa(full_path: str):
 
 
 def _token_actor_error(error):
-    """S1: a stale actor on PAT management answers like a stale session."""
+    """S1: a stale actor on PAT management, or on a configuration save, answers like a stale session."""
     status_code, detail, _ = map_web_auth_error("cookie", error)
     return HTTPException(status_code=status_code, detail=detail)
 

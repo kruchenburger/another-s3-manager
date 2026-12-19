@@ -215,6 +215,9 @@ call it and translate its error.
   the deletion gate (instance-wide and per role: `deletion_allowed` / `require_delete`), composed by `require_destructive` (role grant, bucket allow-list, then deletion gate). `policies.py` holds pure rules over a passed-in config, `service.py`
   raises `AccessDenied(code, message)` (a `PermissionError` subclass), `__init__.py` is the
   public API. Adapters map `AccessDenied.code` to their own answer in one table each.
+  A bucket list means one thing in `policies.py`: missing or `null` is every bucket, a list is its members, `[]` is
+  none (`allows_no_bucket`). `config.json` keeps its 1.x meaning because the snapshot turns its `[]` into `null`.
+  `list_buckets_for_role` answers `[]` for a No buckets role without calling S3.
 - `storage/` — path and prefix rules (`paths.py`: object key, folder prefix, delete
   target, search prefix, exact move/folder keys) and limit checks (`limits.py`: upload
   size, presigned TTL grant and its 60 s floor). Pure: imports no config, Access, S3
@@ -807,10 +810,12 @@ The React SPA consumes existing backend endpoints plus a small set added for SPA
 - `PUT /api/me/password` — self-service password change (JSON `{current_password, new_password}`); requires current password, rejects identical new password
 - `GET /api/admin/bans` — list active bans (returns `{bans}`)
 - `DELETE /api/admin/bans/{u}` — unban user
-- `GET /api/config` — read whole config including derived `data_dir` / `current_role` / `is_read_only` and per-role `managed_by_env` (response-only; the SPA's `toWritableConfig` drops those roles from saves)
-- `GET /api/config/export` — the file config only: roles set by environment variables are never exported
+- `GET /api/config` — read whole config including derived `data_dir` / `current_role` / `is_read_only` and per-role `managed_by_env` (response-only; the SPA's `toWritableConfig` drops those roles from saves). A role without a bucket restriction shows `allowed_buckets: null`, also when the file says `[]`
+- `GET /api/config/export` — `config.redacted.json` in the schema-2 form with `"redacted": true`: no credentials, a stored `sse_kms_key_id` becomes a marker, roles set by environment variables are left out. Not a backup
 - `GET /api/app-info` — public; includes `cookie_secure` so the sign-in page can explain a dropped cookie over plain HTTP
 - `POST /api/config` — write config; React strips derived fields via `toWritableConfig()` to avoid persisting runtime values. New role names must be unique, without commas or surrounding whitespace. Grants (`user_roles`, `default_role`) for added names are pruned before saving and for removed names after saving, so a re-created name never inherits old grants. Everywhere else a non-admin's grants are filtered by the current config (`users.effective_allowed_roles`); startup only logs dangling grants
+- With a stored configuration (dormant, tests only) both `/api/config` routes are versioned. GET adds `schema_version: 2`, `generation` (a string), `ETag: "asm-config-<generation>"`, per-role `available` / `unavailable_code`, and for admins `unavailable_reason`, `sse_approved` and `configuration` (`mode`, `endpoint_policy`, `key_state`, `warnings`); an unusable role is shown to admins as stored and goes back unchanged. POST takes an optional `If-Match`: another current version is 412 `CONFIG_CONFLICT` with `current_generation`; without the header the save applies over whatever is stored. It answers with the new `generation`, the ETag and `config`: the GET answer (`main._config_view`) for the snapshot it has just published (`Publication.snapshot`), not a second read. Errors are `{code, message}` with fixed texts, statuses in `main._CONFIG_ERROR_STATUS`. A POST without `schema_version` that would leave a No buckets role unrestricted (`allowed_buckets` omitted, `null` or `[]`) is `CONFIG_VERSION_REQUIRED`, while an explicit list of buckets is accepted; with `config.json` any `schema_version` is refused (`CONFIG_VERSION_UNSUPPORTED`)
+- SPA side: `features/admin/configState.ts` reads that state, `useConfigEditor` is the only way Settings and Roles save. It keeps the document a draft started from, sends its generation and blocks further saves after a conflict until the admin reloads. After a successful save the page installs `config` from the answer as it is; never rebuild it in TypeScript, or the next save restores what the server pruned; `CONFIG_*` load errors hide or lock the form and keep the draft. Without `schema_version: 2` the pages behave as in 1.x
 - `GET /api/me/tokens` — list authenticated user's active MCP tokens (table `api_tokens` kept for backwards compatibility)
 - `POST /api/me/tokens` — create MCP token (returns plaintext token once; stored as SHA-256 hash)
 - `PUT /api/me/tokens/{id}` — update editable metadata (`name`, `is_read_only`, `max_read_bytes`); 400 on empty body / out-of-range, 404 on missing/revoked, 409 on name collision

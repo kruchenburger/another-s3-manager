@@ -9,6 +9,8 @@ import type { AppConfig } from "@/types/api";
  *   - `current_role`: response-only, computed per-request from per-user perms.
  *   - `is_read_only`: filesystem capability check, never config data.
  *   - roles with `managed_by_env`: synthesized from environment variables.
+ *   - with `schema_version: 2`: the state of the configuration and of each role.
+ *     The version itself is sent, so an empty bucket list means "no buckets".
  *
  * The save payload is built via explicit allowlist for the same reason
  * (a contract inherited from the pre-Phase-7 vanilla admin page).
@@ -17,12 +19,21 @@ export function toWritableConfig(config: AppConfig): AppConfig {
   return {
     // Roles set by environment variables are read-only and never persisted:
     // the server re-adds them on every read, so a save leaves them out.
-    // sse_kms_key_id_set and sse_key_from_env are response-only: the server never stores them.
+    // The markers below are response-only: the server never stores them. Everything else of
+    // a role goes back as received, also of one that can't be used now.
+    ...(config.schema_version === 2 ? { schema_version: 2 } : {}),
     roles: config.roles
       .filter((r) => !r.managed_by_env)
       .map(
-        ({ sse_kms_key_id_set: _set, sse_key_from_env: _fromEnv, ...role }) =>
-          role,
+        ({
+          sse_kms_key_id_set: _set,
+          sse_key_from_env: _fromEnv,
+          available: _available,
+          unavailable_code: _code,
+          unavailable_reason: _reason,
+          sse_approved: _approved,
+          ...role
+        }) => role,
       ),
     ...(config.auth !== undefined ? { auth: config.auth } : {}),
     ...(config.mcp_oauth !== undefined ? { mcp_oauth: config.mcp_oauth } : {}),

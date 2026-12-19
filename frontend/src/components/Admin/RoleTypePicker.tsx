@@ -102,7 +102,8 @@ export function RoleTypePicker({ value, onChange, disabled }: Props) {
                 <Group gap="xs" wrap="nowrap">
                   {opt.icon}
                   <Text fw={500}>{opt.label}</Text>
-                  <Code>{opt.value}</Code>
+                  {/* Unshrunk: a clipped Code scrolls, and the keyboard can't reach it. */}
+                  <Code style={{ flexShrink: 0 }}>{opt.value}</Code>
                   {opt.details && (
                     <Tooltip
                       label={opt.details}

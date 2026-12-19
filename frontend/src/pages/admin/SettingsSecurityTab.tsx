@@ -16,16 +16,21 @@ interface SettingsSecurityTabProps {
   form: UseFormReturnType<SettingsFormValues>;
   readOnly: boolean;
   runtime?: AppConfig["auth_runtime"];
+  /** Set when config.json is not where these settings come from. */
+  operatorHint?: string;
 }
 
 export function SettingsSecurityTab({
   form,
   readOnly,
   runtime,
+  operatorHint,
 }: SettingsSecurityTabProps) {
   return (
     <Stack gap="md" maw={520} mt="md">
-      {runtime && <SingleSignOnSummary runtime={runtime} />}
+      {runtime && (
+        <SingleSignOnSummary runtime={runtime} operatorHint={operatorHint} />
+      )}
       {runtime && <Divider />}
       <Text fw={600} size="sm">
         Password policy
@@ -97,8 +102,10 @@ const LOCAL_LOGIN_LABELS: Record<string, string> = {
 
 function SingleSignOnSummary({
   runtime,
+  operatorHint,
 }: {
   runtime: NonNullable<AppConfig["auth_runtime"]>;
+  operatorHint?: string;
 }) {
   const rows: Array<[string, string]> = runtime.oidc_enabled
     ? [
@@ -159,8 +166,8 @@ function SingleSignOnSummary({
           ))}
         </Box>
         <Text size="xs" c="dimmed">
-          Set through environment variables and config.json. Secrets are never
-          shown here.
+          {operatorHint ?? "Set through environment variables and config.json."}{" "}
+          Secrets are never shown here.
         </Text>
       </Stack>
     </Paper>

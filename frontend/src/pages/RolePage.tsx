@@ -5,8 +5,28 @@ import { Database, Settings } from "lucide-react";
 import { useBuckets } from "@/features/files/hooks/useBuckets";
 import { useMe } from "@/features/auth/hooks/useMe";
 import { EmptyState } from "@/components/EmptyState/EmptyState";
+import { useConfig } from "@/hooks/useConfig";
 import { QueryErrorState } from "@/components/QueryErrorState/QueryErrorState";
 import { ApiError, getErrorCode, getErrorMessage } from "@/utils/apiError";
+
+/** No buckets: an administrator may have chosen exactly that (schema_version 2 only). */
+function NoBuckets({ roleId }: { roleId: string }) {
+  const { data: config, isLoading } = useConfig();
+  if (isLoading) return null;
+  const role = config?.roles.find((r) => r.name === roleId);
+  const denied =
+    config?.schema_version === 2 && role?.allowed_buckets?.length === 0;
+  return (
+    <EmptyState
+      title="No buckets accessible"
+      description={
+        denied
+          ? "This role has no bucket access. Ask an administrator to change its bucket access."
+          : `Role "${roleId}" has no buckets configured. Contact your admin.`
+      }
+    />
+  );
+}
 
 export function RolePage() {
   const params = useParams<{ roleId: string }>();
@@ -112,12 +132,7 @@ export function RolePage() {
   }
 
   if (!buckets || buckets.length === 0) {
-    return (
-      <EmptyState
-        title="No buckets accessible"
-        description={`Role "${roleId}" has no buckets configured. Contact your admin.`}
-      />
-    );
+    return <NoBuckets roleId={roleId} />;
   }
 
   // Single-bucket roles auto-redirect via the effect above; render nothing in

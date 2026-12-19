@@ -4,6 +4,13 @@ export function roleAllowsDelete(role: { allow_delete?: unknown }): boolean {
   return !Object.prototype.hasOwnProperty.call(role, "allow_delete") || role.allow_delete === true;
 }
 
+/** The bucket list of a save: the choice of the three-way control when the form has one. */
+function bucketList(role: AppRole): AppRole["allowed_buckets"] {
+  if (role.bucket_access === "all") return null;
+  if (role.bucket_access === "none") return [];
+  return role.allowed_buckets;
+}
+
 /**
  * Encryption fields for every role type, keeping only what the chosen mode uses.
  * `sse_type` is always sent (null = off) so a save can turn encryption off; a
@@ -72,17 +79,22 @@ export function managedRoleEdit(initial: AppRole, values: AppRole): AppRole {
   return {
     ...initial,
     description: values.description,
-    allowed_buckets: values.allowed_buckets,
+    allowed_buckets: bucketList(values),
     allow_delete: values.allow_delete,
   };
 }
 
-function managedRolePayload(role: AppRole): AppRole {
+/** What a save sends for a role whose connection the form did not let anyone change. */
+export function managedRolePayload(role: AppRole): AppRole {
   const {
     sse_key_from_env: _fromEnv,
     sse_kms_key_id_set: _kmsSet,
     sse_kms_key_id_clear: _kmsClear,
     managed_by_env: _byEnv,
+    available: _available,
+    unavailable_code: _code,
+    unavailable_reason: _reason,
+    sse_approved: _approved,
     ...payload
   } = role;
   // GET never returns secrets; leaving them out keeps the stored ones.
@@ -102,7 +114,7 @@ export function stripIrrelevantFields(role: AppRole): AppRole {
     name: role.name,
     type: role.type,
     description: role.description,
-    allowed_buckets: role.allowed_buckets,
+    allowed_buckets: bucketList(role),
     allow_delete: role.allow_delete,
     ...encryptionFields(role),
   };

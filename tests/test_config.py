@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from another_s3_manager import access
+
 
 def reload_config():
     import another_s3_manager.config as config
@@ -70,12 +72,37 @@ def test_invalid_allowlist_rejected_on_direct_save():
     assert "allowed_buckets" not in config.load_config()["roles"][0]
 
 
-@pytest.mark.parametrize("fields", [{}, {"allowed_buckets": None}, {"allowed_buckets": []}])
-def test_unrestricted_allowlist_round_trip_preserves_field(fields):
+@pytest.mark.parametrize(
+    "fields,loaded",
+    [
+        ({}, {}),
+        ({"allowed_buckets": None}, {"allowed_buckets": None}),
+        # The file keeps the 1.x form, where [] is every bucket; callers get the one meaning Access knows.
+        ({"allowed_buckets": []}, {"allowed_buckets": None}),
+    ],
+)
+def test_an_unrestricted_allowlist_stays_unrestricted(fields, loaded):
     config = reload_config()
-    role = {"name": "Reports", "type": "default", **fields}
-    config.save_config({"roles": [role]})
-    assert config.load_config(force_reload=True)["roles"] == [role]
+    role = {"name": "Reports", "type": "default"}
+    config.save_config({"roles": [{**role, **fields}]})
+    assert config.load_config(force_reload=True)["roles"] == [{**role, **loaded}]
+    assert json.loads(config.CONFIG_FILE.read_text(encoding="utf-8"))["roles"] == [{**role, **fields}]
+    access.require_bucket("Reports", "any-bucket", {"is_admin": True}, config.load_config())
+
+
+def test_a_schema_version_in_the_file_does_not_change_what_its_empty_list_means():
+    config = reload_config()
+    role = {"name": "Reports", "type": "default", "allowed_buckets": []}
+    config.CONFIG_FILE.write_text(json.dumps({"schema_version": 2, "roles": [role]}), encoding="utf-8")
+    assert config.load_config(force_reload=True)["roles"][0]["allowed_buckets"] is None
+
+
+def test_reading_an_empty_list_as_every_bucket_leaves_the_shared_file_content_alone():
+    config = reload_config()
+    config.save_config({"roles": [{"name": "Reports", "type": "default", "allowed_buckets": []}]})
+    assert config.current_config()["roles"][0]["allowed_buckets"] is None
+    assert config.load_config()["roles"][0]["allowed_buckets"] is None
+    assert config._config_cache["roles"][0]["allowed_buckets"] == []
 
 
 def test_allowlist_normalized_on_reload_and_save():

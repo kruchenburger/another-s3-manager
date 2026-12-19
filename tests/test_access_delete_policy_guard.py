@@ -25,7 +25,7 @@ def test_deletion_flag_calls_stay_in_policy_or_serialization():
             function = getattr(ancestor, "name", "")
             if relative == "config.py" and function == "is_deletion_disabled":
                 continue
-            if relative == "main.py" and function in {"get_current_user_info", "get_config"}:
+            if relative == "main.py" and function in {"get_current_user_info", "_config_view"}:
                 continue
             violations.append(f"{relative}:{node.lineno}")
     assert violations == []

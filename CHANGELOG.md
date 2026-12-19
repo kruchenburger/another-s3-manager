@@ -40,8 +40,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   roles on their next use. After an edit by hand of the secret key alone, ASM could
   keep using the old key until a restart.
 
+- **Settings → Download redacted config** replaces "Download config (JSON)". The
+  file `config.redacted.json` leaves out every credential: secret access keys are
+  omitted and a KMS key ID is only marked as set. It is not a backup: to back up
+  your settings, copy `config.json` itself.
+- The Roles table scrolls sideways on narrow screens.
+
 ### Fixed
 
+- The Save bar of the Settings page was mostly off the screen on phones.
 - A slow or unreachable storage endpoint no longer holds up requests to other
   roles while ASM connects to it.
 - Importing the old `users.json` and `bans.json` could lose bans: if ASM stopped
