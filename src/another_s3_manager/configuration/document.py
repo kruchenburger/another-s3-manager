@@ -1305,6 +1305,12 @@ def shown_endpoint(role: dict) -> str:
     return accounts.displayed_endpoint(role["endpoint_url"]) if role.get("endpoint_url") else "aws"
 
 
+def endpoint_may_hold_credentials(role: dict) -> bool:
+    """The stored URL has a part no role can use: a user name, password, query or fragment."""
+    url = role.get("endpoint_url")
+    return isinstance(url, str) and bool(re.search("[@?#]", url)) and shown_endpoint(role) != url
+
+
 def role_settings_problem(role: dict) -> str | None:
     """Why a role with opened secrets can't be used: its connection, encryption or bucket settings."""
     if problem := accounts.role_definition_problem(role):

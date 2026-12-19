@@ -257,6 +257,7 @@ def _export(args, parser) -> int:
         _require_tty(args, parser)
     configuration.refuse_existing_output(args.output)
     export = _console().export(include_secrets=args.include_secrets, resolve_references=args.resolve_references)
+    _warn(export.warnings)
     if args.include_secrets:
         _print_exported(export)
         if not _confirmed(args, "Write the listed credentials in plaintext to the selected file? [y/N]"):

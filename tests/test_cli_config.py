@@ -10,6 +10,7 @@ from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
+from cryptography.fernet import Fernet
 from sqlalchemy import select
 
 from another_s3_manager import cli, config, control_record, database, schema, storage
@@ -660,6 +661,20 @@ def test_exports_are_private_new_files(run, tmp_path, monkeypatch):
     assert full.read_bytes() == before
 
 
+def test_a_redacted_export_warns_about_credentials_in_an_endpoint(run, tmp_path):
+    """The file keeps the stored endpoint, or applying it again would change the role."""
+    endpoint = "https://user:MARK@s3.example.com"
+    old = {"name": "Old", "type": "s3_compatible", "access_key_id": "x", "endpoint_url": endpoint}
+    store(DEFAULT, old, {**old, "name": "Fine", "endpoint_url": "https://s3.example.com/a@b"})
+    output = tmp_path / "export.json"
+    result = run("config", "export", "--output", output)
+    (warning,) = [line for line in result.err.splitlines() if line.startswith("Warning: ")]
+    assert warning.startswith("Warning: role 'Old': its endpoint URL contains credentials")
+    assert "MARK" not in result.out + result.err
+    roles = {role["name"]: role for role in json.loads(output.read_text(encoding="utf-8"))["roles"]}
+    assert roles["Old"]["endpoint_url"] == endpoint
+
+
 def test_a_full_export_without_the_key_writes_nothing(run, tmp_path, monkeypatch):
     store_pinned(monkeypatch, None)
     output = tmp_path / "full.json"
@@ -794,18 +809,27 @@ def test_rekey_moves_everything_to_the_first_key(run, monkeypatch):
     assert status["sse_roles"][0]["approved"] and status["endpoint_policy"]["retained_compatibility"] == "valid"
 
 
-def test_a_key_changed_during_the_confirmation_stops_rekey(run, monkeypatch):
-    """With fewer keys more credentials would stay behind than the operator agreed to."""
+@pytest.mark.parametrize(
+    "command,confirmed,changed,shown",
+    [
+        ("rekey", f"{KEY_1}\n{KEY_2}", KEY_1, "none"),
+        # The lost key is KEY_1. One credential is already readable with the new one.
+        ("recover", KEY_2, Fernet.generate_key().decode(), "Keys.sse_kms_key_id"),
+    ],
+    ids=["rekey", "recover"],
+)
+def test_a_key_file_changed_during_the_confirmation_stops_key_maintenance(
+    run, write, monkeypatch, command, confirmed, changed, shown
+):
+    """Otherwise more credentials would stay unreadable than the operator agreed to."""
     stored = deepcopy(PINNED)
     second = protection.read_key_ring(protection.KeySource("ASM_CONFIG_KEY", None, value=KEY_2))
     stored["config"]["roles"][0]["secret_access_key"] = protection._seal(second, "Vault", "secret_access_key", SECRET)
     write_rows(json.dumps(stored), generation=3)
-    monkeypatch.setenv("ASM_CONFIG_KEY", f"{KEY_1} {KEY_2}")
+    monkeypatch.setenv("ASM_CONFIG_KEY_FILE", str(write(confirmed, "keys")))
     before = table()
-    refused = run(
-        "config", "rekey", answer="y", before_answer=lambda: monkeypatch.setenv("ASM_CONFIG_KEY", KEY_1), code=1
-    )
-    assert "Unreadable credentials: none" in refused.lines
+    refused = run("config", command, answer="y", before_answer=lambda: write(changed, "keys"), code=1)
+    assert f"Unreadable credentials: {shown}" in refused.lines and len(refused.prompts) == 1
     assert refused.err.startswith("The configuration key changed since you confirmed,") and table() == before
 
 

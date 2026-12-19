@@ -853,6 +853,7 @@ class Export:
     # (role, field) of every credential the text holds, and of those read from the environment.
     secrets: tuple[tuple[str, str], ...] = ()
     resolved: tuple[tuple[str, str], ...] = ()
+    warnings: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, eq=False)
@@ -1118,7 +1119,16 @@ class Console:
         roles = [role for role in config["roles"] if isinstance(role, dict) and role.get("name") not in env_names]
         config = {**config, "roles": roles}
         text = document.dump_interchange(config, redacted=not include_secrets)
-        return Export(text, state.generation, document.secret_fields(config) if include_secrets else (), resolved)
+        if include_secrets:
+            return Export(text, state.generation, document.secret_fields(config), resolved)
+        # The endpoint stays as stored: a changed one would change the role when the file is applied.
+        warnings = tuple(
+            f"role '{role.get('name')}': its endpoint URL contains credentials, a query or a fragment, and the export "
+            "keeps it as stored. Treat the file as a secret and correct the endpoint."
+            for role in roles
+            if document.endpoint_may_hold_credentials(role)
+        )
+        return Export(text, state.generation, resolved=resolved, warnings=warnings)
 
     def rollback_export(self) -> Export:
         """The complete configuration as the config.json ASM 1.8 reads, secrets in plain text."""
