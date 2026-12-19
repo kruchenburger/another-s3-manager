@@ -32,7 +32,7 @@ def test_sqlite_model_schema_matches_revision_chain(tmp_path, monkeypatch):
     monkeypatch.setenv("DATA_DIR", str(tmp_path / "alembic"))
     schema.ensure_schema()
     with database.migration_connection() as connection:
-        assert connection.scalars(text("SELECT version_num FROM alembic_version")).all() == ["c180a001"]
+        assert connection.scalars(text("SELECT version_num FROM alembic_version")).all() == ["c200a001"]
         migrated = inspect(connection)
         tables = set(models.get_table_names())
         assert set(migrated.get_table_names()) == tables | {"alembic_version"}

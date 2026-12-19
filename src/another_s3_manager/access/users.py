@@ -11,13 +11,13 @@ import threading
 import time
 from collections.abc import Collection
 from contextlib import contextmanager, nullcontext
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence
 
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from another_s3_manager import database
-from another_s3_manager.access.errors import InvalidUsername
+from another_s3_manager.access.errors import AccessDenied, InvalidUsername
 from another_s3_manager.access.policies import effective_allowed_roles as effective_allowed_roles
 from another_s3_manager.constants import (
     DEFAULT_ADMIN_PASSWORD,
@@ -25,6 +25,7 @@ from another_s3_manager.constants import (
     PASSWORD_SET_VIA_ENV,
     PASSWORD_SET_VIA_UI,
     PASSWORD_SET_VIA_UNKNOWN,
+    get_users_file,
 )
 from another_s3_manager.database import begin_write, session_scope
 from another_s3_manager.models import Ban, User, UserRole, new_auth_generation
@@ -151,10 +152,28 @@ def _user_to_dict(user: User) -> Dict[str, Any]:
     }
 
 
+def _refuse_before_legacy_adoption(session) -> None:
+    """Never create an admin while users.json waits: the import runs only into an empty table.
+
+    A second process (a console command) can get here before the server imported the file.
+    Only SQLite imports it, so a leftover file next to a server database means nothing.
+    """
+    if (
+        session.get_bind().dialect.name == "sqlite"
+        and session.scalar(select(User.id).limit(1)) is None
+        and get_users_file().exists()
+    ):
+        raise AccessDenied(
+            "LEGACY_ACCOUNTS_PENDING",
+            "The accounts in users.json are not imported yet. Start ASM once to import them, then try again.",
+        )
+
+
 def _seed_default_admin_if_empty(session, password_hash: str) -> Optional[User]:
     """Recheck emptiness under the writer lock after hashing outside it."""
     if session.scalar(select(User.id).limit(1)) is not None:
         return None
+    _refuse_before_legacy_adoption(session)
     admin = User(
         username="admin",
         password_hash=password_hash,
@@ -417,6 +436,7 @@ def reset_admin_password(new_password_hash: str) -> str:
     with write_scope() as session:
         admin = session.execute(select(User).where(User.username == "admin")).scalar_one_or_none()
         if admin is None:
+            _refuse_before_legacy_adoption(session)
             session.add(
                 User(
                     username="admin",
@@ -429,8 +449,6 @@ def reset_admin_password(new_password_hash: str) -> str:
             )
             return "created"
         if admin.auth_source != "local":
-            from .errors import AccessDenied
-
             raise AccessDenied("NO_LOCAL_PASSWORD", "Use --local for an OIDC account")
         write_password(admin, new_password_hash, PASSWORD_SET_VIA_CLI)
         admin.must_change_password = False
@@ -616,6 +634,40 @@ def save_users(users_data: Dict[str, Any]) -> None:
                 for role_name in user_dict.get("allowed_roles", []):
                     user.roles.append(UserRole(role_name=role_name))
                 session.add(user)
+
+
+def adopt_legacy_accounts(
+    users: Sequence[Mapping[str, Any]], bans: Mapping[str, Mapping[str, Any]], legacy_default_role: str | None
+) -> bool:
+    """Import the validated content of users.json and bans.json into an empty user table, all or nothing.
+
+    Users, grants, default roles and bans share one transaction: an interruption leaves
+    either every account with its ban or none. Returns False, changing nothing, when the
+    table already has users.
+    """
+    with write_scope() as session:
+        if session.scalar(select(User.id).limit(1)) is not None:
+            return False
+        for account in users:
+            roles = account["allowed_roles"]
+            ban = bans.get(account["username"])
+            session.add(
+                User(
+                    username=account["username"],
+                    password_hash=account["password_hash"],
+                    is_admin=account["is_admin"],
+                    theme=account["theme"],
+                    must_change_password=account["must_change_password"],
+                    password_set_via=PASSWORD_SET_VIA_UI,
+                    default_role=legacy_default_role if legacy_default_role in roles else None,
+                    roles=[UserRole(role_name=role) for role in roles],
+                    bans=[Ban(**ban)] if ban is not None else [],
+                )
+            )
+        unknown = len(bans.keys() - {account["username"] for account in users})
+        if unknown:
+            logger.warning("Legacy import: dropped %d ban(s) of users that do not exist", unknown)
+        return True
 
 
 def id_for_username(username: str) -> int | None:

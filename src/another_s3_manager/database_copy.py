@@ -2,13 +2,15 @@
 
 import re
 import sqlite3
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from functools import lru_cache
 from itertools import batched, zip_longest
 from pathlib import Path
 
-from sqlalchemy import Boolean, DateTime, Integer, String, Table, func, select, text
+from sqlalchemy import BigInteger, Boolean, Column, DateTime, Integer, String, Table, func, select, text
+from sqlalchemy.dialects import mysql
 from sqlalchemy.orm import Session
 
 from another_s3_manager import constants, database, schema
@@ -21,9 +23,12 @@ _TABLES = tuple(
 # Never copied: live refresh-token hashes must not move between databases. A replaced
 # target loses its rows with the users they belong to; users connect their apps again.
 _NOT_COPIED = (Base.metadata.tables["oauth_grants"],)
+# The schema's own bookkeeping travels with the accounts but is not data to count or
+# confirm: every target already has a control row of its own.
+_CONFIG = Base.metadata.tables["app_config"]
 _BATCH = 500
-# MySQL TEXT holds at most 65,535 bytes; PostgreSQL text has no practical bound.
-_TEXT_BYTES = {"mysql": 65535}
+# Bytes each unbounded MySQL text type holds; PostgreSQL text has no practical bound.
+_TEXT_BYTES = {"mysql": {"TEXT": 65535, "MEDIUMTEXT": 16777215}}
 _SOURCE_CHANGED = "The SQLite database changed during the copy. Stop ASM and run asm db copy again."
 
 
@@ -43,7 +48,12 @@ def _utc(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
-def _convert(column, value, text_bytes: int | None = None):
+@lru_cache
+def _mysql_type(column: Column) -> str:
+    return column.type.compile(dialect=mysql.dialect())
+
+
+def _convert(column, value, text_bytes: Mapping[str, int] | None = None):
     if value is None:
         if not column.nullable:
             raise ValueError("unexpected NULL")
@@ -56,11 +66,14 @@ def _convert(column, value, text_bytes: int | None = None):
             raise ValueError(f"text exceeds {kind.length} characters")
         if "\0" in value:
             raise ValueError("text contains a NUL character")
-        if kind.length is None and text_bytes is not None and len(value.encode("utf-8", "surrogatepass")) > text_bytes:
-            raise ValueError(f"text exceeds {text_bytes} bytes (MySQL TEXT limit)")
+        if kind.length is None and text_bytes is not None:
+            name = _mysql_type(column)
+            if len(value.encode("utf-8", "surrogatepass")) > text_bytes[name]:
+                raise ValueError(f"text exceeds {text_bytes[name]} bytes (MySQL {name} limit)")
     elif isinstance(kind, Integer):
-        if not isinstance(value, int) or not -(2**31) <= value < 2**31:
-            raise ValueError("expected a signed 32-bit integer")
+        bits = 64 if isinstance(kind, BigInteger) else 32
+        if not isinstance(value, int) or not -(2 ** (bits - 1)) <= value < 2 ** (bits - 1):
+            raise ValueError(f"expected a signed {bits}-bit integer")
     elif isinstance(kind, Boolean):
         if value not in (0, 1):
             raise ValueError("expected 0 or 1")
@@ -78,7 +91,7 @@ def _rows(
     table: Table,
     cutoff: datetime,
     report: Callable[[str], None] | None = None,
-    text_bytes: int | None = None,
+    text_bytes: Mapping[str, int] | None = None,
 ) -> Iterator[dict]:
     # Only model identifiers enter the query. Check parents on the same snapshot.
     pk = next(iter(table.primary_key)).name
@@ -103,7 +116,7 @@ def _rows(
         yield row
 
 
-def _preflight(cursor: sqlite3.Cursor, cutoff: datetime, text_bytes: int | None = None) -> dict[str, int]:
+def _preflight(cursor: sqlite3.Cursor, cutoff: datetime, text_bytes: Mapping[str, int] | None = None) -> dict[str, int]:
     if not cursor.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='alembic_version'").fetchone():
         raise CopyError("The source must be a SQLite database file.")
     revisions = cursor.execute("SELECT version_num FROM alembic_version").fetchmany(2)
@@ -115,6 +128,10 @@ def _preflight(cursor: sqlite3.Cursor, cutoff: datetime, text_bytes: int | None 
             f"The source database is at revision {revision}; this ASM version needs {database.SCHEMA_HEAD}. "
             "Start this ASM version once on the SQLite database, then run the copy again."
         )
+    state = schema.app_config_state(lambda sql: cursor.execute(sql).fetchall())
+    if state.downgrading:
+        raise CopyError("A schema downgrade of the source database did not finish. Finish it before copying.")
+    schema.require_dormant(state, "copy")
     issues = []
     total = 0
 
@@ -125,6 +142,8 @@ def _preflight(cursor: sqlite3.Cursor, cutoff: datetime, text_bytes: int | None 
             issues.append(message)
 
     counts = {table.name: sum(1 for _ in _rows(cursor, table, cutoff, report, text_bytes)) for table in _TABLES}
+    for _ in _rows(cursor, _CONFIG, cutoff, report, text_bytes):
+        pass
     if issues:
         if total > len(issues):
             issues.append(f"… and {total - len(issues)} more")
@@ -182,38 +201,50 @@ def _restart_sequence(session: Session, table: Table):
         session.connection().exec_driver_sql(f"ALTER SEQUENCE {sequence} RESTART WITH {next_id}")
 
 
+def _verify_table(session: Session, cursor: sqlite3.Cursor, cutoff: datetime, table: Table):
+    pk = next(iter(table.primary_key))
+    # Match SQLite BINARY order for ledger hashes. MySQL already uses utf8mb4_0900_bin.
+    order = pk.collate("C") if isinstance(pk.type, String) and session.get_bind().dialect.name == "postgresql" else pk
+    query = select(table).order_by(order).execution_options(yield_per=_BATCH)
+    with session.execute(query) as result:
+        for expected, actual in zip_longest(_rows(cursor, table, cutoff), result.mappings()):
+            if expected is None or actual is None or expected[pk.name] != actual[pk.name]:
+                key = min(row[pk.name] for row in (expected, actual) if row is not None)
+                name = pk.name
+            else:
+                key = expected[pk.name]
+                for name, value in expected.items():
+                    found = actual[name]
+                    if isinstance(found, datetime):
+                        found = _utc(found)
+                    if value != found:
+                        break
+                else:
+                    continue
+            raise CopyError(
+                f"Copy verification failed for {table.name} (row {_key(key)}, column {name}). Nothing was changed."
+            )
+
+
 def _verify(session: Session, cursor: sqlite3.Cursor, cutoff: datetime):
     for table in _TABLES:
-        pk = next(iter(table.primary_key))
-        # Match SQLite BINARY order for ledger hashes. MySQL already uses utf8mb4_0900_bin.
-        order = (
-            pk.collate("C") if isinstance(pk.type, String) and session.get_bind().dialect.name == "postgresql" else pk
-        )
-        query = select(table).order_by(order).execution_options(yield_per=_BATCH)
-        with session.execute(query) as result:
-            for expected, actual in zip_longest(_rows(cursor, table, cutoff), result.mappings()):
-                if expected is None or actual is None or expected[pk.name] != actual[pk.name]:
-                    key = min(row[pk.name] for row in (expected, actual) if row is not None)
-                    name = pk.name
-                else:
-                    key = expected[pk.name]
-                    for name, value in expected.items():
-                        found = actual[name]
-                        if isinstance(found, datetime):
-                            found = _utc(found)
-                        if value != found:
-                            break
-                    else:
-                        continue
-                raise CopyError(
-                    f"Copy verification failed for {table.name} (row {_key(key)}, column {name}). Nothing was changed."
-                )
+        _verify_table(session, cursor, cutoff, table)
+
+
+def _check_target_config(session: Session, replace: bool):
+    """Only the bookkeeping row of an unused schema counts as empty. Read inside the copy transaction."""
+    state = schema.app_config_state(lambda sql: session.connection().exec_driver_sql(sql).all())
+    if state.downgrading:
+        raise CopyError("A schema downgrade of the target database did not finish. Finish it before copying.")
+    if not replace and not state.dormant:
+        raise CopyError("The target database already holds configuration. Pass --replace to delete it first.")
 
 
 def _transfer(session: Session, cursor: sqlite3.Cursor, cutoff: datetime, replace: bool, confirmed: dict[str, int]):
     database.begin_write(session)
     counts = {table.name: session.scalar(select(func.count()).select_from(table)) for table in _TABLES}
     _check_counts(counts, replace, confirmed)
+    _check_target_config(session, replace)
     if replace:
         for table in (*_NOT_COPIED, *reversed(_TABLES)):
             with _writing(table, *_bounds(session, table)):
@@ -227,11 +258,16 @@ def _transfer(session: Session, cursor: sqlite3.Cursor, cutoff: datetime, replac
         for batch in batched(_rows(cursor, table, cutoff), _BATCH):
             with _writing(table, batch[0][pk], batch[-1][pk]):
                 session.execute(table.insert(), list(batch))
+    with _writing(_CONFIG, 0, 1):
+        # The source's upgrade origin replaces the one the target got when its schema was created.
+        session.execute(_CONFIG.delete())
+        session.execute(_CONFIG.insert(), list(_rows(cursor, _CONFIG, cutoff)))
     if dialect == "postgresql":
         for table in _TABLES:
             if "id" in table.c:
                 _restart_sequence(session, table)
     _verify(session, cursor, cutoff)
+    _verify_table(session, cursor, cutoff, _CONFIG)
 
 
 def _with_note(message: str, created: bool) -> CopyError:

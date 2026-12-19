@@ -4,7 +4,7 @@ import pytest
 from sqlalchemy import DateTime, Float, String, Text, create_mock_engine
 from sqlalchemy.dialects import mysql
 
-from another_s3_manager.models import Ban, Base
+from another_s3_manager.models import AppConfig, Ban, Base
 
 
 def test_storage_types_and_mysql_options():
@@ -48,8 +48,12 @@ def test_storage_types_and_mysql_options():
         "oauth_grants.refresh_hash": 64,
         "oauth_grants.refresh_prev_hash": 64,
         "oauth_grants.revoked_reason": 32,
+        "app_config.updated_by": 64,
     }
     assert isinstance(Ban.reason.type, Text)
+    # The document can outgrow MySQL's 64 KiB TEXT.
+    assert AppConfig.document.type.compile(dialect=mysql.dialect()) == "MEDIUMTEXT"
+    assert AppConfig.generation.type.compile(dialect=mysql.dialect()) == "BIGINT"
     for column in (Ban.banned_at, Ban.banned_until):
         assert isinstance(column.type, Float)
         assert column.type.precision == 53

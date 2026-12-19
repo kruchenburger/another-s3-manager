@@ -1,9 +1,10 @@
-"""ORM models for users, grants, bans, tokens, identities, the login ledger and OAuth grants."""
+"""ORM models for users, grants, bans, tokens, identities, the login ledger, OAuth grants and app_config."""
 
 import secrets
 from datetime import UTC, datetime
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     DateTime,
@@ -213,3 +214,33 @@ class OAuthGrant(Base):
     last_used_at: Mapped[datetime | None] = mapped_column(_timestamp, nullable=True)
     revoked_at: Mapped[datetime | None] = mapped_column(_timestamp, nullable=True)
     revoked_reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
+class AppConfig(Base):
+    """Configuration storage (revision c200a001): a control row id=0 and, later, one document row id=1.
+
+    The control row says how the schema got here (`control_record.py` owns its format).
+    Nothing writes a document yet: config.json is the only configuration authority.
+    """
+
+    __tablename__ = "app_config"
+    __table_args__ = (
+        CheckConstraint("id IN (0, 1)", name="ck_app_config_id"),
+        CheckConstraint("generation >= 0", name="ck_app_config_generation"),
+        # The explicit IS NOT NULL matters: a CHECK that evaluates to NULL passes.
+        CheckConstraint(
+            "(id = 0 AND schema_version IS NULL AND document IS NULL AND control IS NOT NULL) OR "
+            "(id = 1 AND schema_version IS NOT NULL AND schema_version = 2 AND document IS NOT NULL "
+            "AND control IS NULL AND generation >= 1)",
+            name="ck_app_config_shape",
+        ),
+        _mysql_options,
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    generation: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    schema_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    document: Mapped[str | None] = mapped_column(Text().with_variant(mysql.MEDIUMTEXT(), "mysql"), nullable=True)
+    control: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(_timestamp, nullable=False, default=_utcnow)
+    updated_by: Mapped[str] = mapped_column(String(64), nullable=False)

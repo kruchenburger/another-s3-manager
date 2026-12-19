@@ -17,6 +17,10 @@ MySQL commits every DDL statement on its own, so a failed upgrade can leave the
 table (with some of its indexes) while the stamp is still c131a001. Nothing used
 that table yet, so the upgrade drops such a leftover and starts again: running
 `asm db migrate` again is safe. PostgreSQL and SQLite roll the whole step back.
+
+The published 1.8.0 did not do that on SQLite: CREATE TABLE committed on its own
+there too. The upgrade replaces the leftover of such an interrupted run when it
+is empty and has exactly this shape, and refuses any other table of that name.
 """
 
 import sqlalchemy as sa
@@ -46,14 +50,24 @@ def _bounded_waits():
         op.execute("SET LOCAL statement_timeout = '60s'")
 
 
+def _refuse_unknown_table(bind, expected):
+    def shape(columns):
+        return [(name, kind.compile(dialect=bind.dialect), nullable) for name, kind, nullable in columns]
+
+    found = [(c["name"], c["type"], c["nullable"]) for c in sa.inspect(bind).get_columns("oauth_grants")]
+    if (
+        shape(found) != shape((c.name, c.type, c.nullable) for c in expected)
+        or bind.execute(sa.text("SELECT 1 FROM oauth_grants LIMIT 1")).first() is not None
+    ):
+        raise RuntimeError(
+            "The database has a table oauth_grants that this upgrade did not create. Restore a complete ASM backup."
+        )
+
+
 def upgrade():
     _bounded_waits()
     bind = op.get_bind()
-    if bind.dialect.name == "mysql" and sa.inspect(bind).has_table("oauth_grants"):
-        # Leftover of an interrupted MySQL upgrade (see the module docstring); never holds data.
-        op.drop_table("oauth_grants")
-    op.create_table(
-        "oauth_grants",
+    columns = [
         sa.Column("id", sa.Integer(), primary_key=True, autoincrement=True),
         sa.Column("user_id", sa.Integer(), sa.ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
         sa.Column("auth_generation", sa.String(64), nullable=False),
@@ -74,9 +88,13 @@ def upgrade():
         sa.Column("last_used_at", _timestamp, nullable=True),
         sa.Column("revoked_at", _timestamp, nullable=True),
         sa.Column("revoked_reason", sa.String(32), nullable=True),
-        sa.UniqueConstraint("refresh_hash"),
-        **_mysql_options,
-    )
+    ]
+    if bind.dialect.name != "postgresql" and sa.inspect(bind).has_table("oauth_grants"):
+        # Leftover of an interrupted upgrade (see the module docstring); on MySQL it never holds data.
+        if bind.dialect.name == "sqlite":
+            _refuse_unknown_table(bind, columns)
+        op.drop_table("oauth_grants")
+    op.create_table("oauth_grants", *columns, sa.UniqueConstraint("refresh_hash"), **_mysql_options)
     # A new, empty table: plain CREATE INDEX blocks nothing that exists.
     op.create_index("ix_oauth_grants_user_id", "oauth_grants", ["user_id"])
     op.create_index("ix_oauth_grants_refresh_prev_hash", "oauth_grants", ["refresh_prev_hash"])
