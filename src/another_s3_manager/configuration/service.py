@@ -110,6 +110,12 @@ def load(source: ConfigurationFile, force_reload: bool = False) -> Dict[str, Any
     return load_file(source, force_reload) if stored is None else stored.load(force_reload)
 
 
+def in_use(source: ConfigurationFile, authority: Authority) -> bool:
+    """Whether `authority` is what this process loaded last. Reads memory only and takes no lock."""
+    stored = source._database_configuration
+    return authority == (Authority("file", source._config_revision) if stored is None else stored.installed)
+
+
 # --- config.json -----------------------------------------------------------------------------
 
 _migrating: bool = False  # Flag to prevent recursive migration
@@ -450,6 +456,12 @@ class DatabaseConfiguration:
         self._current: _Loaded | None = None
         # One switch at a time. Always the innermost lock; `clear_clients` must not load the configuration.
         self._install_lock = threading.Lock()
+
+    @property
+    def installed(self) -> Authority | None:
+        """The generation this process works with, None while it switches to another one."""
+        current = self._current
+        return None if current is None else Authority("database", current.generation)
 
     # Reading takes no configuration lock: the stored generation is compared on every read, so
     # two racing loads cost at most one more reload.
