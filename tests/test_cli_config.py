@@ -587,6 +587,19 @@ def test_writing_a_default_down_is_no_changed_setting(run, write):
     assert any(line.startswith("Settings changed:") and line.endswith(" disable_deletion") for line in changed.lines)
 
 
+def test_a_changed_sso_policy_is_listed_as_an_operator_setting(run, write):
+    store(TEAM)
+    auth = {
+        "local_login": "admins",
+        "oidc": {"role_mapping": {"rules": [{"claim": "sub", "value": "a", "admit": True}]}},
+    }
+    result = run("config", "validate", "--from", write(settings(TEAM, auth=auth)))
+    assert [line for line in result.lines if line.startswith("Operator setting:")] == [
+        "Operator setting: auth.local_login",
+        "Operator setting: auth.oidc.role_mapping",
+    ]
+
+
 def test_apply_keeps_the_secrets_that_a_redacted_export_leaves_out(run, write, tmp_path, monkeypatch):
     store_pinned(monkeypatch)
     exported = tmp_path / "redacted.json"

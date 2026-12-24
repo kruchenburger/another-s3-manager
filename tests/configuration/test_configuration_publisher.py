@@ -344,6 +344,8 @@ def test_an_exhausted_generation_is_refused(open_store, boss):
     [
         ({"mcp_oauth": {"enabled": True}}, "CONFIG_OPERATOR_ONLY"),
         ({"auth": {"oidc": {"email_linking": True}}}, "CONFIG_OPERATOR_ONLY"),
+        ({"auth": {"local_login": "off"}}, "CONFIG_OPERATOR_ONLY"),
+        ({"auth": {"oidc": {"role_mapping": {"rules": []}}}}, "CONFIG_OPERATOR_ONLY"),
         ({"protection": {}}, "CONFIG_RUNTIME_FIELD"),
         ({"control": {}}, "CONFIG_RUNTIME_FIELD"),
         ({"roles": [{**KEYED, "secret_access_key": {"encrypted": {}}}]}, "CONFIG_RUNTIME_FIELD"),

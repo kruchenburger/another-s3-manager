@@ -1612,7 +1612,7 @@ class Console:
             settings=tuple(
                 key
                 for key in _changed_settings(self._source, new.config, old_config)
-                if key not in ("roles", "mcp_oauth")
+                if key not in ("roles", "auth", "mcp_oauth")
             ),
             operator_settings=document.changed_operator_settings(new.config, old_config),
             secrets=tuple(secrets),

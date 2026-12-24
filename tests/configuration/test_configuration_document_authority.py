@@ -90,15 +90,26 @@ def edited(**changes):
     ("new", "paths"),
     [
         (edited(), ()),
-        (edited(auth={"local_login": "off", "oidc": {"email_linking": False, "display_name": "x"}}), ()),
-        (edited(auth={"oidc": {"email_linking": True}}), ("auth.oidc.email_linking",)),
-        (edited(auth={"oidc": {"email_linking": 0}}), ("auth.oidc.email_linking",)),
-        (edited(auth={}), ("auth.oidc.email_linking",)),
+        (
+            edited(auth={"local_login": "off", "oidc": {"email_linking": False, "display_name": "x"}}),
+            ("auth.local_login", "auth.oidc.display_name"),
+        ),
+        (edited(auth={"local_login": "all", "oidc": {"email_linking": True}}), ("auth.oidc.email_linking",)),
+        (edited(auth={"local_login": "all", "oidc": {"email_linking": 0}}), ("auth.oidc.email_linking",)),
+        (edited(auth={}), ("auth.local_login", "auth.oidc.email_linking")),
         (edited(mcp_oauth={**OPERATOR["mcp_oauth"], "grant_days": 30}), ("mcp_oauth.grant_days",)),
         (edited(mcp_oauth={**OPERATOR["mcp_oauth"], "enabled": 1}), ("mcp_oauth.enabled",)),
         (edited(mcp_oauth={"enabled": True, "grant_days": 7}), ("mcp_oauth.clients",)),
         (edited(mcp_oauth=None), ("mcp_oauth",)),
-        (edited(auth={}, mcp_oauth={}), tuple(["auth.oidc.email_linking", "mcp_oauth.clients", "mcp_oauth.enabled"])),
+        (
+            edited(auth={}, mcp_oauth={}),
+            (
+                "auth.local_login",
+                "auth.oidc.email_linking",
+                "mcp_oauth.clients",
+                "mcp_oauth.enabled",
+            ),
+        ),
     ],
 )
 def test_changed_operator_settings_names_each_path(new, paths):
@@ -113,12 +124,14 @@ def test_the_empty_object_shown_for_an_absent_mcp_oauth_is_no_change():
 
 
 def test_a_web_save_cannot_change_an_operator_setting_but_may_change_others():
-    candidate = edited(auth={"local_login": "admins", "oidc": {"email_linking": False}})
+    candidate = edited(max_file_size=4096)
     document.enforce_web_authority(candidate, OPERATOR, set())
-    assert candidate["auth"]["local_login"] == "admins"
-    with pytest.raises(DocumentError) as caught:
-        document.enforce_web_authority(edited(mcp_oauth={}), OPERATOR, set())
-    assert caught.value.code == "CONFIG_OPERATOR_ONLY"
+    assert candidate["max_file_size"] == 4096
+    local_login = {"local_login": "admins", "oidc": {"email_linking": False}}
+    for refused_edit in (edited(mcp_oauth={}), edited(auth=local_login)):
+        with pytest.raises(DocumentError) as caught:
+            document.enforce_web_authority(refused_edit, OPERATOR, set())
+        assert caught.value.code == "CONFIG_OPERATOR_ONLY"
 
 
 # --- Approved SSE-C roles ---
