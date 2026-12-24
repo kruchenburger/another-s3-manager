@@ -285,7 +285,12 @@ NOT_MIGRATING = (
 )
 
 
-def behind():
+@pytest.fixture
+def behind(request):
+    """A schema that is behind, in a database of the test's own: the server's shared one stays at head."""
+    if database.get_engine().dialect.name != "sqlite":
+        request.getfixturevalue("disposable_database")
+        schema.ensure_schema()
     schema.downgrade_schema("c180a001")
 
 
@@ -293,8 +298,7 @@ def revision():
     return schema.database_status().revision
 
 
-def test_a_schema_behind_says_that_asm_may_still_be_starting(run):
-    behind()
+def test_a_schema_behind_says_that_asm_may_still_be_starting(run, behind):
     for command in (("status",), ("export", "--output", "unused.json")):
         assert run("config", *command, code=1).err.rstrip() == BEHIND
     assert revision() == "c180a001"
@@ -304,8 +308,7 @@ def test_a_schema_behind_says_that_asm_may_still_be_starting(run):
     ("setting", "message"),
     [("false", NOT_MIGRATING), ("no", "ASM_DB_MIGRATE_ON_START must be true or false.")],
 )
-def test_a_schema_behind_follows_the_migration_setting(run, monkeypatch, setting, message):
-    behind()
+def test_a_schema_behind_follows_the_migration_setting(run, behind, monkeypatch, setting, message):
     monkeypatch.setenv("ASM_DB_MIGRATE_ON_START", setting)
     assert run("config", "status", code=1).err.rstrip() == message
     assert revision() == "c180a001"
