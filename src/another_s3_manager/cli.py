@@ -259,8 +259,13 @@ def _print_stored(publication: configuration.Publication) -> None:
 
 
 def _config_status(args, parser) -> int:
-    if args.wait is not None and not _wait_for_server(args.wait):
-        return _WAIT_TIMED_OUT
+    if args.wait is not None:
+        try:
+            if not _wait_for_server(args.wait):
+                return _WAIT_TIMED_OUT
+        except KeyboardInterrupt:
+            print("Stopped waiting. ASM was not touched.", file=sys.stderr)
+            return 130
     status = _console().status()
     if args.json:
         print(json.dumps(status, indent=2))

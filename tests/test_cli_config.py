@@ -394,6 +394,16 @@ def test_wait_asks_where_the_server_listens(monkeypatch, host, reached):
     assert constants.local_server_address() == (reached, 8080)
 
 
+def test_ctrl_c_ends_the_wait_without_a_traceback(run, monkeypatch):
+    def interrupted(*args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "_answers", interrupted)
+    result = run("config", "status", "--json", "--wait", code=130)
+    assert result.out == ""
+    assert result.err == "Stopped waiting. ASM was not touched.\n"
+
+
 @pytest.mark.parametrize("seconds", ["0", "-1", "soon", "1.5"])
 def test_wait_takes_whole_seconds(run, seconds):
     assert "--wait" in run("config", "status", f"--wait={seconds}", code=2).err

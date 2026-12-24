@@ -43,6 +43,8 @@ it does only once its start is complete, then prints the status. It asks the ASM
 own container, on `PORT` and `UVICORN_HOST`, so run it with `docker compose exec` or
 `kubectl exec`, not with `docker compose run`. It waits 300 seconds, or the number you
 give (`--wait 600`), and exits with code 3 if ASM has not answered by then.
+If you run ASM from source with `PORT` or `UVICORN_HOST` in a `.env` file, set them in
+the environment too: `asm` commands do not read that file.
 
 ## Upgrade from 1.x
 
