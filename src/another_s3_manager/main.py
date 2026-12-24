@@ -90,6 +90,7 @@ from another_s3_manager.constants import (
     LocationError,
     data_dir_line,
     resolve_data_dir,
+    server_address,
 )
 from another_s3_manager.errors import (
     MoveError,
@@ -3623,9 +3624,8 @@ def serve() -> None:
 
     run_startup_tasks()
     _startup_done = True
-    port = int(os.getenv("PORT", "8080"))
+    host, port = server_address()
     log_level = str(os.getenv("LOG_LEVEL", "info")).lower()
-    host = str(os.getenv("UVICORN_HOST", "0.0.0.0"))
     uvicorn.run(app, host=host, port=port, log_level=log_level)
 
 

@@ -5,9 +5,11 @@ Parses, asks and prints. Every rule lives behind it, in `schema`, `database_copy
 """
 
 import argparse
+import http.client
 import json
 import shlex
 import sys
+import time
 from pathlib import Path
 
 from another_s3_manager import config, configuration, constants, database, database_copy, schema
@@ -189,8 +191,46 @@ def _require_schema() -> None:
     status = schema.database_status()
     if status.revision is None:
         raise schema.DatabaseStartupError("The database is not initialised. Start ASM, or run asm db migrate.")
-    if status.revision != database.SCHEMA_HEAD:
-        raise schema.DatabaseStartupError(f"The database schema is at {status.revision}. Run asm db migrate first.")
+    schema.require_current(status)
+
+
+# `status --wait`. The server listens only once its start is over, so /health answering is the proof.
+_WAIT_SECONDS = 300
+_WAIT_POLL_SECONDS = 2
+_WAIT_REQUEST_SECONDS = 5
+_WAIT_TIMED_OUT = 3
+
+
+def _answers(host: str, port: int, timeout: float) -> bool:
+    """GET /health, directly: http.client takes no proxy from the environment and follows no redirect."""
+    connection = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        connection.request("GET", "/health")
+        return connection.getresponse().status == 200
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        connection.close()
+
+
+def _wait_for_server(seconds: int) -> bool:
+    """Ask until ASM answers or the time is over. Reads no database."""
+    host, port = constants.local_server_address()
+    deadline = time.monotonic() + seconds
+    announced = False
+    while (left := deadline - time.monotonic()) > 0:
+        if _answers(host, port, min(_WAIT_REQUEST_SECONDS, left)):
+            return True
+        if not announced:
+            print("Waiting for ASM to finish starting.", file=sys.stderr)
+            announced = True
+        time.sleep(max(0, min(_WAIT_POLL_SECONDS, deadline - time.monotonic())))
+    print(
+        f"ASM did not answer within {seconds} s (GET /health on {host}, port {port}). Check its log. --wait asks "
+        "the ASM of its own container: run this command in the container where ASM runs.",
+        file=sys.stderr,
+    )
+    return False
 
 
 def _print_review(review: configuration.Review) -> None:
@@ -219,6 +259,8 @@ def _print_stored(publication: configuration.Publication) -> None:
 
 
 def _config_status(args, parser) -> int:
+    if args.wait is not None and not _wait_for_server(args.wait):
+        return _WAIT_TIMED_OUT
     status = _console().status()
     if args.json:
         print(json.dumps(status, indent=2))
@@ -413,6 +455,12 @@ def _generation(text: str) -> int:
     return int(text)
 
 
+def _seconds(text: str) -> int:
+    if not (text.isascii() and text.isdigit() and len(text) <= 6 and int(text)):
+        raise argparse.ArgumentTypeError("expected a number of seconds, at least 1")
+    return int(text)
+
+
 def _add(commands, name: str, run, text: str) -> argparse.ArgumentParser:
     command = commands.add_parser(name, help=text, description=text, allow_abbrev=False)
     command.set_defaults(run=run, parser=command)
@@ -464,6 +512,15 @@ def _add_db_commands(commands) -> None:
 def _add_config_commands(commands) -> None:
     status = _add(commands, "status", _config_status, "Show the configuration mode, key and roles without writing.")
     status.add_argument("--json", action="store_true", help="Print JSON.")
+    status.add_argument(
+        "--wait",
+        type=_seconds,
+        nargs="?",
+        const=_WAIT_SECONDS,
+        metavar="SECONDS",
+        help=f"First wait until ASM in this container answers GET /health, which it does once it has started "
+        f"(at most {_WAIT_SECONDS} s by default). Exit code {_WAIT_TIMED_OUT} on timeout.",
+    )
 
     validate = _add(commands, "validate", _validate, "Check a configuration file without changing anything.")
     _add_source(validate)

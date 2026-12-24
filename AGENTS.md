@@ -555,7 +555,7 @@ Configuration commands. Before the first start of 2.0 only `status`, `validate` 
 The first six are safe while ASM runs, the others need it stopped.
 
 ```bash
-asm config status [--json]
+asm config status [--json] [--wait [SECONDS]]   # --wait: until the local ASM answers /health; exit 3 on timeout
 asm config validate --from FILE [--legacy] [--managed]
 asm config export --output FILE [--include-secrets] [--resolve-references] [--yes]
 asm config apply --from FILE [--legacy] (--if-generation N | --force) [--endpoint-default strict] [--yes]

@@ -83,6 +83,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   value of `access_key_id`, `secret_access_key` or `sse_kms_key_id`.
 - The plaintext `config.json.migrated.bak` is private (0600), and the Settings page warns until
   you secure or remove it.
+- `asm config status --wait [SECONDS]` waits until ASM in the same container answers `/health`,
+  then shows the status (exit code 3 on timeout). While ASM upgrades the database, `asm config`
+  commands say that it may still be starting.
 
 ### Changed
 

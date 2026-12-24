@@ -37,9 +37,8 @@ _COUNT_ORDER = (
     "oidc_login_transactions",
     "oauth_grants",
 )
-_NEEDS_MIGRATION = (
-    "The database schema is not up to date and ASM_DB_MIGRATE_ON_START is false. Stop ASM and run: asm db migrate"
-)
+_UPGRADE_IS_OFF = "ASM_DB_MIGRATE_ON_START is false. Stop ASM and run: asm db migrate"
+_NEEDS_MIGRATION = f"The database schema is not up to date and {_UPGRADE_IS_OFF}"
 _NO_CONTROL = "The table app_config has no control record. Restore a complete ASM backup."
 _CONFIGURATION_NOT_EXPORTED = (
     "The database holds configuration, which the older release cannot read. Export it with asm config "
@@ -113,6 +112,20 @@ def _migrate_on_start() -> bool:
     if value not in ("true", "false"):
         raise DatabaseStartupError("ASM_DB_MIGRATE_ON_START must be true or false.")
     return value == "true"
+
+
+def require_current(status: DatabaseStatus) -> None:
+    """For a command that uses the current schema and never upgrades it: refuse an older one."""
+    if status.revision == database.SCHEMA_HEAD:
+        return
+    if _migrate_on_start():
+        advice = (
+            ". ASM upgrades it when it starts, so it may still be starting: asm config status --wait waits "
+            "for it. If ASM is not running, start it; if it stops, its log says why."
+        )
+    else:
+        advice = f" and {_UPGRADE_IS_OFF}"
+    raise DatabaseStartupError(f"The database schema is at {status.revision}{advice}")
 
 
 def check_startup_database() -> None:

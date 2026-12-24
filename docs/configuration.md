@@ -35,14 +35,26 @@ Kubernetes, see [the runbooks](#kubernetes).
 Run them in Bash, in the directory of your `docker-compose.yml`. In Git Bash on Windows
 run `export MSYS_NO_PATHCONV=1` first, or it rewrites paths such as `/app/data`.
 
+## Wait for ASM to start
+
+While ASM upgrades the database, `asm config` commands answer that the schema is not
+up to date yet. `asm config status --wait` waits until ASM answers `GET /health`, which
+it does only once its start is complete, then prints the status. It asks the ASM of its
+own container, on `PORT` and `UVICORN_HOST`, so run it with `docker compose exec` or
+`kubectl exec`, not with `docker compose run`. It waits 300 seconds, or the number you
+give (`--wait 600`), and exits with code 3 if ASM has not answered by then.
+
 ## Upgrade from 1.x
 
 1. [Back up](database.md#backups) the data directory, the database and `config.json`,
    wherever it is.
 2. Keep the same volume and environment. Change the image tag to the new
    version and run `docker compose pull && docker compose up -d`.
-3. Run `docker compose exec app asm config status`. Check the mode, and look for
-   `unavailable role` and `Warning` lines.
+3. Wait for the first start to finish: `docker compose ps` shows the container as
+   `healthy`. Then run `docker compose exec app asm config status`, check the mode, and
+   look for `unavailable role` and `Warning` lines. `asm config status --wait` does the
+   waiting for you ([details](#wait-for-asm-to-start)). The first start can take a few
+   minutes under a small CPU limit.
 4. Open a bucket of every role.
 5. [Back up](database.md#backups) again. The first start created `config.key`, and
    [you need it](#the-configuration-key) to read the credentials in the database.
