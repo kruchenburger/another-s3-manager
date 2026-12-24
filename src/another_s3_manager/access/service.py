@@ -17,7 +17,7 @@ from sqlalchemy.exc import IntegrityError
 from another_s3_manager.access import passwords, policies, sessions, tokens, users
 from another_s3_manager.access.errors import AccessDenied, AuthenticationError, ConfigurationChanged, TokenError
 from another_s3_manager.access.principal import BearerAuthentication, Principal, account_identity
-from another_s3_manager.constants import BAN_DURATION_MINUTES, MAX_LOGIN_ATTEMPTS
+from another_s3_manager.constants import BAN_DURATION_MINUTES, MAX_LOGIN_ATTEMPTS, PASSWORD_SET_VIA_UI
 from another_s3_manager.models import ApiToken
 
 logger = logging.getLogger("another_s3_manager.auth")
@@ -603,11 +603,12 @@ def _lifecycle(actor, username, changes, *, deleting=False, config=None):
         if deleting:
             session.delete(row)
             return None
-        updated = users.update_user(username, _session=session, **changes)
+        changes = dict(changes)
         if "password_hash" in changes:
             # A reset, also of the actor's own password: only change_own_password keeps the tokens.
-            tokens.revoke_active_tokens(session, row.id)
-        return updated
+            provenance = changes.pop("password_set_via", PASSWORD_SET_VIA_UI)
+            users.reset_password(session, row, changes.pop("password_hash"), provenance)
+        return users.update_user(username, _session=session, **changes)
 
 
 def update_account(actor, username, changes, *, config=None):
@@ -909,8 +910,7 @@ def recover_local_account(username, *, password=None, enable=False, expected_ide
             if enable:
                 row.is_disabled = False
             else:
-                users.become_local(row, new_hash, "cli", must_change_password=False)
-                tokens.revoke_active_tokens(session, row.id)
+                users.become_local(session, row, new_hash, "cli", must_change_password=False)
 
     if enable:
         write(None)
@@ -1270,8 +1270,7 @@ def unlink_sso(actor, user_id, *, confirm, password_hash=None, password=None) ->
             passwords.require_password_policy(password, config)
         links.delete_identity(session, identity)
         if action == "unlink":
-            users.become_local(row, password_hash, "ui", must_change_password=True)
-            revoked = tokens.revoke_active_tokens(session, row.id, now)
+            revoked = users.become_local(session, row, password_hash, "ui", must_change_password=True)
             session.flush()
         logger.info("OIDC link action=%s user=%s", action, row.id)
         return {

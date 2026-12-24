@@ -30,7 +30,8 @@ from the workspace root when shared tooling is required.
   cap apply to initial discovery, refresh, JWKS and token exchange.
 - A password reset (admin route, own account included, or console) revokes the
   account's personal tokens in the writer transaction; `change_own_password` keeps
-  them (`access.tokens.revoke_active_tokens`, the one bulk revocation).
+  them. A start that applies a new `ADMIN_PASSWORD` is a reset too. Every reset is
+  `users.reset_password` (password and `tokens.revoke_active_tokens` together).
 - `LOCAL_LOGIN` overrides `auth.local_login` (`all`, `admins`, `off`; default all).
   Discovery outages never change that policy. Off without OIDC is a startup error.
   Stored `auth.oidc` supports display_name, scopes, username_claim, groups_claim,

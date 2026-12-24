@@ -383,6 +383,10 @@ def _preserve_kms_key_id(role: dict, old: Optional[dict], *, clear: bool) -> Non
         role.pop("sse_kms_key_id", None)
 
 
+# The top-level settings that only the operator changes (`changed_operator_settings`).
+OPERATOR_KEYS = ("auth", "mcp_oauth")
+
+
 def preserve_auth_fields(new, old):
     """Shared omission semantics for every publication entrance."""
 
@@ -401,7 +405,7 @@ def preserve_auth_fields(new, old):
         raise ValueError("Configuration must be an object")
     result = ConfigUpdate(deepcopy(new))
     result.pop("auth_runtime", None)
-    for key in ("auth", "mcp_oauth"):
+    for key in OPERATOR_KEYS:
         if key not in result and key in old:
             result[key] = deepcopy(old[key])
     if "auth" in result:
@@ -1067,15 +1071,16 @@ def _changed_keys(before: Any, after: Any, path: str) -> list[str]:
 
 def changed_operator_settings(new: dict, old: dict) -> tuple[str, ...]:
     """Paths of the operator-only settings that differ: the SSO policy (`auth`) and `mcp_oauth`."""
-    before, after = old.get("auth", {}), new.get("auth", {})
+    sso, apps = OPERATOR_KEYS
+    before, after = old.get(sso, {}), new.get(sso, {})
     changed, nested = [], []
     if isinstance(before, dict) and isinstance(after, dict):
         # `oidc` key by key, so that the refusal names the setting.
         nested = _changed_keys(before.get("oidc", {}), after.get("oidc", {}), "auth.oidc")
         before = {key: value for key, value in before.items() if key != "oidc"}
         after = {key: value for key, value in after.items() if key != "oidc"}
-    changed += [*_changed_keys(before, after, "auth"), *nested]
-    changed += _changed_keys(old.get("mcp_oauth", {}), new.get("mcp_oauth", {}), "mcp_oauth")
+    changed += [*_changed_keys(before, after, sso), *nested]
+    changed += _changed_keys(old.get(apps, {}), new.get(apps, {}), apps)
     return tuple(changed)
 
 
