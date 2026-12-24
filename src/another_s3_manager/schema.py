@@ -632,7 +632,9 @@ def _ensure_server(
         if previous is None:
             if not migrate:
                 raise DatabaseStartupError(_NEEDS_MIGRATION)
+            _log_upgrade(previous)
             Base.metadata.create_all(connection, checkfirst=False)
+            logger.info("Verifying the database schema.")
             _verify_schema(connection)
             # Before the stamp, like the revision does for an upgrade.
             insert_control(connection, control_record.FRESH)
@@ -647,7 +649,9 @@ def _ensure_server(
             # each DDL statement commits on its own; the lock still excludes other ASM.
             cfg.attributes["server_upgrade"] = True
             cfg.attributes["app_config_origin"] = _control(connection, state).origin
+            _log_upgrade(previous)
             command.upgrade(cfg, "head")
+            logger.info("Verifying the database schema.")
             _verify_schema(connection)
             if schema_state(connection) != database.SCHEMA_HEAD:
                 _incomplete("alembic_version")
@@ -659,6 +663,14 @@ def _ensure_server(
     target = database.database_target(connection.engine.url).split("://", 1)[1]
     logger.info("database: %s %s at %s", connection.dialect.name, version, target)
     return previous
+
+
+def _log_upgrade(previous: str | None) -> None:
+    """Before the upgrade, which can take long on a large or slow database."""
+    if previous is None:
+        logger.info("Creating the database schema at %s.", database.SCHEMA_HEAD)
+    else:
+        logger.info("Upgrading the database schema from %s to %s.", previous, database.SCHEMA_HEAD)
 
 
 def insert_control(connection: Connection, origin: str) -> None:
@@ -745,6 +757,7 @@ def ensure_schema(
                     cfg.attributes["app_config_origin"] = _control(connection, state).origin
                     # End reflection's autobegin before Alembic changes foreign_keys.
                     connection.rollback()
+                    _log_upgrade(previous)
                     command.upgrade(cfg, "head")
                 logger.info("database: sqlite at %s", connection.engine.url.database)
                 return previous

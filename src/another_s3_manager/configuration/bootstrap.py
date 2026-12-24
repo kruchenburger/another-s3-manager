@@ -229,6 +229,8 @@ def _import(
     *,
     package: bool,
 ) -> None:
+    if file.state != "missing":
+        logger.info("Importing the configuration from %s.", file.path)
     prepared = _prepare_import(source, key_source, file, origin)
     imported = None
     if prepared.sha256 is not None:

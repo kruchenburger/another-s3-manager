@@ -86,6 +86,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `asm config status --wait [SECONDS]` waits until ASM in the same container answers `/health`,
   then shows the status (exit code 3 on timeout). While ASM upgrades the database, `asm config`
   commands say that it may still be starting.
+- The log says when ASM starts, upgrades or checks the database schema and imports the
+  configuration.
 
 ### Changed
 
