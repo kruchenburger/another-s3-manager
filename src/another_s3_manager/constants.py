@@ -53,6 +53,17 @@ APP_DESCRIPTION = "Lightweight S3 file management interface"
 APP_VERSION = os.environ.get("APP_VERSION", "dev")
 
 
+def server_address() -> tuple[str, int]:
+    """Where the server listens (UVICORN_HOST, PORT)."""
+    return os.getenv("UVICORN_HOST", "0.0.0.0"), int(os.getenv("PORT", "8080"))
+
+
+def local_server_address() -> tuple[str, int]:
+    """Where a process in the same container reaches the server: the loopback for "every address"."""
+    host, port = server_address()
+    return {"": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host), port
+
+
 class LocationError(RuntimeError):
     """The data directory is not certain. Nothing was opened or created; the text is for the operator."""
 

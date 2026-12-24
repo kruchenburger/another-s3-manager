@@ -752,6 +752,29 @@ def test_a_key_that_can_not_be_created_imports_nothing(monkeypatch):
     assert untouched() and config.CONFIG_FILE.exists()
 
 
+def test_the_start_that_imports_warns_once_about_the_plaintext_backup(monkeypatch, caplog):
+    write(KEYED)
+    backup = config.CONFIG_FILE.with_name("config.json.migrated.bak").absolute()
+    with caplog.at_level(logging.INFO):
+        start(monkeypatch)
+    warned = [record for record in caplog.records if "plaintext credentials" in record.getMessage()]
+    assert [record.levelno for record in warned] == [logging.WARNING]
+    assert warned[0].getMessage().endswith(f"File: {backup}")
+    assert f"Importing the configuration from {config.CONFIG_FILE}." in caplog.messages
+    assert SECRET not in caplog.text
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        start(monkeypatch)
+    assert "plaintext" not in caplog.text and "Importing" not in caplog.text
+
+
+def test_a_backup_without_credentials_is_not_called_plaintext(monkeypatch, caplog):
+    write(TEAM)
+    with caplog.at_level(logging.INFO):
+        start(monkeypatch)
+    assert backups() == ["config.json.migrated.bak"] and "plaintext" not in caplog.text
+
+
 def test_a_start_between_the_commit_and_the_rename_finishes_the_rename(monkeypatch):
     content = write(TEAM)
     start(monkeypatch, retire=False)

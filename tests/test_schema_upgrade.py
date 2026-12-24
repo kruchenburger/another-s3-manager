@@ -91,7 +91,9 @@ def test_upgrade_from_previous_release(empty_database, monkeypatch, capsys, capl
     monkeypatch.setenv("ASM_DB_MIGRATE_ON_START", "true")
     with caplog.at_level(logging.INFO, logger=schema.logger.name):
         assert schema.ensure_schema() == PREVIOUS
+    assert f"Upgrading the database schema from {PREVIOUS} to {HEAD}." in caplog.messages
     if engine.name != "sqlite":
+        assert "Verifying the database schema." in caplog.messages
         assert f"Schema upgraded from {PREVIOUS} to {HEAD}." in caplog.messages
     lines = run(capsys, "status").splitlines()
     assert lines[1] == f"schema:    {HEAD} (up to date)"

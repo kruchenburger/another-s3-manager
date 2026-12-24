@@ -82,7 +82,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A managed file can take credentials from the environment: write `${NAME}` as the
   value of `access_key_id`, `secret_access_key` or `sse_kms_key_id`.
 - The plaintext `config.json.migrated.bak` is private (0600), and the Settings page warns until
-  you secure or remove it.
+  you secure or remove it. The start that imports the file also logs a warning with its full path.
+- `asm config status --wait [SECONDS]` waits until ASM in the same container answers `/health`,
+  then shows the status (exit code 3 on timeout). While ASM upgrades the database, `asm config`
+  commands say that it may still be starting.
+- The log says when ASM starts, upgrades or checks the database schema and imports the
+  configuration.
+- The documentation has a Kubernetes example of the startup, readiness and liveness probes.
+- ASM starts much faster under a small CPU limit: the image ships compiled Python files.
+  It is about 11 MB larger to download.
 
 ### Changed
 

@@ -1,6 +1,7 @@
 """Tests for one-shot JSON → SQLite migration."""
 
 import json
+import logging
 import time
 
 import pytest
@@ -86,6 +87,14 @@ def test_migration_no_json_files_no_op(db_session, tmp_path):
     from another_s3_manager.migration import migrate_json_if_needed
 
     migrate_json_if_needed()  # should not raise
+
+
+def test_the_line_without_json_files_is_about_the_1_x_accounts(db_session, caplog):
+    from another_s3_manager.migration import migrate_json_if_needed
+
+    with caplog.at_level(logging.INFO):
+        migrate_json_if_needed()
+    assert "No users.json or bans.json from 1.x to import." in caplog.messages
 
 
 def test_migration_corrupt_users_json_raises(db_session, tmp_path):

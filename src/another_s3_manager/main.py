@@ -3,15 +3,17 @@ Another S3 Manager - Lightweight S3 file management interface
 Provides file browsing, upload, and deletion capabilities for S3 buckets
 """
 
-from another_s3_manager import access as access_service
-from another_s3_manager.access import AccessDenied
+import logging
+
+from another_s3_manager.constants import APP_VERSION
 from another_s3_manager.logging_setup import configure_logging, install_access_log_filter
 
 configure_logging()
+# The imports below take many seconds under a small CPU limit: say something before them.
+logging.getLogger(__name__).info("Another S3 Manager %s is starting.", APP_VERSION)
 
 import base64
 import json
-import logging
 import os
 import re
 import secrets as _secrets
@@ -23,6 +25,9 @@ from typing import Annotated, Any, Dict, Literal, NoReturn, Optional
 from urllib.parse import parse_qsl
 
 from alembic import command as command  # Preserve the main.command.upgrade patch point.
+
+from another_s3_manager import access as access_service
+from another_s3_manager.access import AccessDenied
 
 # Load environment variables from .env file (if it exists)
 # This must be done before importing modules that use environment variables
@@ -90,6 +95,7 @@ from another_s3_manager.constants import (
     LocationError,
     data_dir_line,
     resolve_data_dir,
+    server_address,
 )
 from another_s3_manager.errors import (
     MoveError,
@@ -3623,9 +3629,8 @@ def serve() -> None:
 
     run_startup_tasks()
     _startup_done = True
-    port = int(os.getenv("PORT", "8080"))
+    host, port = server_address()
     log_level = str(os.getenv("LOG_LEVEL", "info")).lower()
-    host = str(os.getenv("UVICORN_HOST", "0.0.0.0"))
     uvicorn.run(app, host=host, port=port, log_level=log_level)
 
 

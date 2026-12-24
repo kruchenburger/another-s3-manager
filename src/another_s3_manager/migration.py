@@ -117,7 +117,7 @@ def _backup_file(path: Path) -> None:
 def _nothing_to_import() -> tuple[int, str] | None:
     """Why no account waits in users.json or bans.json, as a log level and a message. None: some do."""
     if not get_users_file().exists() and not get_bans_file().exists():
-        return logging.INFO, "Migration: no JSON files found, nothing to migrate."
+        return logging.INFO, "No users.json or bans.json from 1.x to import."
 
     from another_s3_manager import database
 

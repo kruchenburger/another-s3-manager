@@ -229,6 +229,8 @@ def _import(
     *,
     package: bool,
 ) -> None:
+    if file.state != "missing":
+        logger.info("Importing the configuration from %s.", file.path)
     prepared = _prepare_import(source, key_source, file, origin)
     imported = None
     if prepared.sha256 is not None:
@@ -320,4 +322,7 @@ def retire_source(source: ConfigurationFile, stored: DatabaseConfiguration) -> P
             "configuration authority."
         )
     stored.record_source(imported, {**imported, "retirement": retirement})
+    # Not repeated after a rename. While the rename keeps failing, every start warns: the file is still there.
+    if leftovers := source_file.plaintext_leftovers(path):
+        logger.warning("%s File: %s", source_file.PLAINTEXT_LEFT, ", ".join(str(left.absolute()) for left in leftovers))
     return path

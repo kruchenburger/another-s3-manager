@@ -35,14 +35,28 @@ Kubernetes, see [the runbooks](#kubernetes).
 Run them in Bash, in the directory of your `docker-compose.yml`. In Git Bash on Windows
 run `export MSYS_NO_PATHCONV=1` first, or it rewrites paths such as `/app/data`.
 
+## Wait for ASM to start
+
+While ASM upgrades the database, `asm config` commands answer that the schema is not
+up to date yet. `asm config status --wait` waits until ASM answers `GET /health`, which
+it does only once its start is complete, then prints the status. It asks the ASM of its
+own container, on `PORT` and `UVICORN_HOST`, so run it with `docker compose exec` or
+`kubectl exec`, not with `docker compose run`. It waits 300 seconds, or the number you
+give (`--wait 600`), and exits with code 3 if ASM has not answered by then.
+If you run ASM from source with `PORT` or `UVICORN_HOST` in a `.env` file, set them in
+the environment too: `asm` commands do not read that file.
+
 ## Upgrade from 1.x
 
 1. [Back up](database.md#backups) the data directory, the database and `config.json`,
    wherever it is.
 2. Keep the same volume and environment. Change the image tag to the new
    version and run `docker compose pull && docker compose up -d`.
-3. Run `docker compose exec app asm config status`. Check the mode, and look for
-   `unavailable role` and `Warning` lines.
+3. Wait for the first start to finish: `docker compose ps` shows the container as
+   `healthy`. Then run `docker compose exec app asm config status`, check the mode, and
+   look for `unavailable role` and `Warning` lines. `asm config status --wait` does the
+   waiting for you ([details](#wait-for-asm-to-start)). The first start can take a few
+   minutes under a small CPU limit.
 4. Open a bucket of every role.
 5. [Back up](database.md#backups) again. The first start created `config.key`, and
    [you need it](#the-configuration-key) to read the credentials in the database.
@@ -50,6 +64,7 @@ run `export MSYS_NO_PATHCONV=1` first, or it rewrites paths such as `/app/data`.
    credentials in plain text. If you upgraded, went back and upgraded again, there is also a
    `config.json.migrated.bak.2`. With the standard path, this deletes all of them:
    `docker compose exec app sh -c 'rm /app/data/config.json.migrated.bak*'`
+   The log of the first start has a warning with the full path of the file.
 
 The first start reads `config.json`, stores it in the database and renames the
 file to `config.json.migrated.bak`. Users and grants stay as they are. From then
@@ -508,6 +523,41 @@ volumes:
   changed Secret needs `kubectl rollout restart deployment/asm`.
 - To upgrade an existing ConfigMap installation from 1.x, change the image. The
   same file keeps working, also without `schema_version` and with credentials in it.
+
+### Probes
+
+ASM starts listening only when its start is complete: the database is upgraded and the
+configuration is loaded. So `GET /health` also works as a readiness probe.
+
+```yaml
+# Deployment, spec.template.spec
+containers:
+  - name: app
+    startupProbe:
+      httpGet:
+        path: /health
+        port: 8080
+      periodSeconds: 5
+      failureThreshold: 60 # up to 5 minutes to start
+    readinessProbe:
+      httpGet:
+        path: /health
+        port: 8080
+      periodSeconds: 10
+    livenessProbe:
+      httpGet:
+        path: /health
+        port: 8080
+      periodSeconds: 10
+      failureThreshold: 3
+```
+
+Keep the `startupProbe`. The first start after an upgrade migrates the database, and a
+small CPU limit makes every start slow. A `livenessProbe` without a `startupProbe` can
+kill the pod in the middle of the migration, again and again. Raise `failureThreshold`
+of the `startupProbe` for a large database or a very small CPU limit.
+
+The paths stay the same when ASM [serves under a path prefix](path-prefix.md).
 
 ### Run commands with ASM stopped
 

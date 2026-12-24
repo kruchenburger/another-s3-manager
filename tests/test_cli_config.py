@@ -1,12 +1,16 @@
 """The `asm config` commands: grammar, exit codes, prompts, texts and what they store (ASM-14)."""
 
 import builtins
+import http.server
 import io
 import json
 import logging
 import os
 import shlex
+import socket
 import sys
+import threading
+import time
 from copy import deepcopy
 from types import SimpleNamespace
 
@@ -268,6 +272,144 @@ def test_a_missing_database_is_not_created(run, monkeypatch, tmp_path):
     refused = run("config", "status", code=1)
     assert refused.err.rstrip() == "The database is not initialised. Start ASM, or run asm db migrate."
     assert not path.parent.exists()
+
+
+# --- status while ASM starts ---
+
+BEHIND = (
+    "The database schema is at c180a001. ASM upgrades it when it starts, so it may still be starting: "
+    "asm config status --wait waits for it. If ASM is not running, start it; if it stops, its log says why."
+)
+NOT_MIGRATING = (
+    "The database schema is at c180a001 and ASM_DB_MIGRATE_ON_START is false. Stop ASM and run: asm db migrate"
+)
+
+
+@pytest.fixture
+def behind(request):
+    """A schema that is behind, in a database of the test's own: the server's shared one stays at head."""
+    if database.get_engine().dialect.name != "sqlite":
+        request.getfixturevalue("disposable_database")
+        schema.ensure_schema()
+    schema.downgrade_schema("c180a001")
+
+
+def revision():
+    return schema.database_status().revision
+
+
+def test_a_schema_behind_says_that_asm_may_still_be_starting(run, behind):
+    for command in (("status",), ("export", "--output", "unused.json")):
+        assert run("config", *command, code=1).err.rstrip() == BEHIND
+    assert revision() == "c180a001"
+
+
+@pytest.mark.parametrize(
+    ("setting", "message"),
+    [("false", NOT_MIGRATING), ("no", "ASM_DB_MIGRATE_ON_START must be true or false.")],
+)
+def test_a_schema_behind_follows_the_migration_setting(run, behind, monkeypatch, setting, message):
+    monkeypatch.setenv("ASM_DB_MIGRATE_ON_START", setting)
+    assert run("config", "status", code=1).err.rstrip() == message
+    assert revision() == "c180a001"
+
+
+class _Health(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.server.paths.append(self.path)
+        self.send_response(self.server.answers.pop(0))
+        self.send_header("Location", "/elsewhere")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def port(monkeypatch):
+    """A free port that nothing listens on yet, configured as the server's."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        number = probe.getsockname()[1]
+    monkeypatch.setenv("PORT", str(number))
+    monkeypatch.delenv("UVICORN_HOST", raising=False)
+    return number
+
+
+def test_wait_asks_health_until_it_answers_200(run, monkeypatch, port):
+    """Refused, then 503, then a redirect it does not follow, then 200; a proxy in the environment is ignored."""
+    store(DEFAULT)
+    for name in ("HTTP_PROXY", "http_proxy"):
+        monkeypatch.setenv(name, "http://127.0.0.1:1")
+    servers = []
+
+    def sleep(_seconds):
+        if not servers:
+            server = http.server.HTTPServer(("127.0.0.1", port), _Health)
+            server.answers, server.paths = [503, 302, 200], []
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            servers.append(server)
+
+    monkeypatch.setattr(cli, "time", SimpleNamespace(monotonic=time.monotonic, sleep=sleep))
+    try:
+        result = run("config", "status", "--json", "--wait", "60")
+    finally:
+        for server in servers:
+            server.shutdown()
+            server.server_close()
+    assert servers[0].paths == ["/health"] * 3
+    assert json.loads(result.out)["mode"] == "database"
+    assert result.err.rstrip() == "Waiting for ASM to finish starting."
+
+
+@pytest.mark.parametrize("listening", [False, True], ids=["refused", "never-answers"])
+def test_wait_gives_up_at_its_deadline_without_touching_the_database(run, monkeypatch, port, listening):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("--wait must not open the database")
+
+    for name in ("get_engine", "sqlite_reader", "server_reader", "migration_connection"):
+        monkeypatch.setattr(database, name, forbidden)
+    with socket.socket() as silent:
+        if listening:  # The connection is accepted by the system and never answered.
+            silent.bind(("127.0.0.1", port))
+            silent.listen()
+        started = time.monotonic()
+        result = run("config", "status", "--json", "--wait", "2", code=3)
+    assert 2 <= time.monotonic() - started < 4.5
+    assert result.out == ""
+    assert result.err.rstrip().splitlines()[-1] == (
+        f"ASM did not answer within 2 s (GET /health on 127.0.0.1, port {port}). Check its log. --wait asks the "
+        "ASM of its own container: run this command in the container where ASM runs."
+    )
+
+
+@pytest.mark.parametrize(
+    ("host", "reached"),
+    [(None, "127.0.0.1"), ("0.0.0.0", "127.0.0.1"), ("::", "::1"), ("10.0.0.7", "10.0.0.7")],
+)
+def test_wait_asks_where_the_server_listens(monkeypatch, host, reached):
+    monkeypatch.delenv("PORT", raising=False)
+    if host is None:
+        monkeypatch.delenv("UVICORN_HOST", raising=False)
+    else:
+        monkeypatch.setenv("UVICORN_HOST", host)
+    assert constants.local_server_address() == (reached, 8080)
+
+
+def test_ctrl_c_ends_the_wait_without_a_traceback(run, monkeypatch):
+    def interrupted(*args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "_answers", interrupted)
+    result = run("config", "status", "--json", "--wait", code=130)
+    assert result.out == ""
+    assert result.err == "Stopped waiting. ASM was not touched.\n"
+
+
+@pytest.mark.parametrize("seconds", ["0", "-1", "soon", "1.5"])
+def test_wait_takes_whole_seconds(run, seconds):
+    assert "--wait" in run("config", "status", f"--wait={seconds}", code=2).err
 
 
 def test_an_unusable_stored_configuration_has_no_fallback(run):

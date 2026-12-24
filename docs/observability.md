@@ -221,9 +221,10 @@ Two messages are worth an alert, because ASM keeps running:
 ## Health check
 
 `GET /health` returns `{"status": "ok", "version": "<semver>"}` — used by the
-Docker `HEALTHCHECK` and suitable for k8s liveness/readiness probes. It is
-always unauthenticated. It says that ASM runs, not that its settings are usable: with a
-missing or invalid [managed file](configuration.md#managed-file) or a lost key it stays
-`ok`. Check those with `asm config status`.
+Docker `HEALTHCHECK` and suitable for k8s liveness/readiness probes
+([example](configuration.md#probes)). It is always unauthenticated. It answers only
+after the start is complete, database upgrade included. It says that ASM runs, not that
+its settings are usable: with a missing or invalid
+[managed file](configuration.md#managed-file) or a lost key it stays `ok`. Check those with `asm config status`.
 
 [Deployment FAQ](faq.md)

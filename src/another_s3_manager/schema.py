@@ -37,9 +37,8 @@ _COUNT_ORDER = (
     "oidc_login_transactions",
     "oauth_grants",
 )
-_NEEDS_MIGRATION = (
-    "The database schema is not up to date and ASM_DB_MIGRATE_ON_START is false. Stop ASM and run: asm db migrate"
-)
+_UPGRADE_IS_OFF = "ASM_DB_MIGRATE_ON_START is false. Stop ASM and run: asm db migrate"
+_NEEDS_MIGRATION = f"The database schema is not up to date and {_UPGRADE_IS_OFF}"
 _NO_CONTROL = "The table app_config has no control record. Restore a complete ASM backup."
 _CONFIGURATION_NOT_EXPORTED = (
     "The database holds configuration, which the older release cannot read. Export it with asm config "
@@ -113,6 +112,20 @@ def _migrate_on_start() -> bool:
     if value not in ("true", "false"):
         raise DatabaseStartupError("ASM_DB_MIGRATE_ON_START must be true or false.")
     return value == "true"
+
+
+def require_current(status: DatabaseStatus) -> None:
+    """For a command that uses the current schema and never upgrades it: refuse an older one."""
+    if status.revision == database.SCHEMA_HEAD:
+        return
+    if _migrate_on_start():
+        advice = (
+            ". ASM upgrades it when it starts, so it may still be starting: asm config status --wait waits "
+            "for it. If ASM is not running, start it; if it stops, its log says why."
+        )
+    else:
+        advice = f" and {_UPGRADE_IS_OFF}"
+    raise DatabaseStartupError(f"The database schema is at {status.revision}{advice}")
 
 
 def check_startup_database() -> None:
@@ -619,7 +632,9 @@ def _ensure_server(
         if previous is None:
             if not migrate:
                 raise DatabaseStartupError(_NEEDS_MIGRATION)
+            _log_upgrade(previous)
             Base.metadata.create_all(connection, checkfirst=False)
+            logger.info("Verifying the database schema.")
             _verify_schema(connection)
             # Before the stamp, like the revision does for an upgrade.
             insert_control(connection, control_record.FRESH)
@@ -634,7 +649,9 @@ def _ensure_server(
             # each DDL statement commits on its own; the lock still excludes other ASM.
             cfg.attributes["server_upgrade"] = True
             cfg.attributes["app_config_origin"] = _control(connection, state).origin
+            _log_upgrade(previous)
             command.upgrade(cfg, "head")
+            logger.info("Verifying the database schema.")
             _verify_schema(connection)
             if schema_state(connection) != database.SCHEMA_HEAD:
                 _incomplete("alembic_version")
@@ -646,6 +663,14 @@ def _ensure_server(
     target = database.database_target(connection.engine.url).split("://", 1)[1]
     logger.info("database: %s %s at %s", connection.dialect.name, version, target)
     return previous
+
+
+def _log_upgrade(previous: str | None) -> None:
+    """Before the upgrade, which can take long on a large or slow database."""
+    if previous is None:
+        logger.info("Creating the database schema at %s.", database.SCHEMA_HEAD)
+    else:
+        logger.info("Upgrading the database schema from %s to %s.", previous, database.SCHEMA_HEAD)
 
 
 def insert_control(connection: Connection, origin: str) -> None:
@@ -732,6 +757,7 @@ def ensure_schema(
                     cfg.attributes["app_config_origin"] = _control(connection, state).origin
                     # End reflection's autobegin before Alembic changes foreign_keys.
                     connection.rollback()
+                    _log_upgrade(previous)
                     command.upgrade(cfg, "head")
                 logger.info("database: sqlite at %s", connection.engine.url.database)
                 return previous

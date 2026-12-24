@@ -1,5 +1,7 @@
 import builtins
 import importlib
+import os
+import subprocess
 import sys
 
 import pytest
@@ -22,6 +24,37 @@ def test_main_import_without_dotenv(monkeypatch, restore_jwt_secret):
     import another_s3_manager.main as main
 
     importlib.reload(main)
+
+
+def test_main_says_that_it_is_starting_before_the_slow_imports(tmp_path):
+    """In a process of its own: here `main` and Access are imported already."""
+    script = """
+import logging, sys
+
+seen = []
+
+
+class Order(logging.Handler):
+    def emit(self, record):
+        if record.getMessage().endswith("is starting."):
+            seen.append("another_s3_manager.access" in sys.modules)
+
+
+logging.getLogger().addHandler(Order())
+import another_s3_manager.main
+
+print("ACCESS IMPORTED AT THE START LINE:", seen)
+"""
+    environment = {
+        **os.environ,
+        "JWT_SECRET_KEY": "test-secret-key",
+        "LOG_LEVEL": "INFO",
+        "DATA_DIR": str(tmp_path),
+        "S3_FILE_MANAGER_CONFIG": str(tmp_path / "config.json"),
+    }
+    done = subprocess.run([sys.executable, "-c", script], env=environment, capture_output=True, text=True, timeout=120)
+
+    assert "ACCESS IMPORTED AT THE START LINE: [False]" in done.stdout, done.stderr
 
 
 def test_main_import_missing_jwt_secret(monkeypatch):
