@@ -1004,7 +1004,7 @@ MANAGED_SOURCE_REQUIRED = "Managed mode requires a readable configuration file."
 
 
 def settable_paths() -> tuple[str, ...]:
-    """The paths `asm config set` accepts: the settings only the operator may change."""
+    """The paths `asm config set` accepts: some of the settings only the operator may change."""
     names = sorted(access.mcp_oauth_setting_names())
     return ("/mcp_oauth", *(f"/mcp_oauth/{name}" for name in names), "/auth/oidc/email_linking")
 
@@ -1612,7 +1612,7 @@ class Console:
             settings=tuple(
                 key
                 for key in _changed_settings(self._source, new.config, old_config)
-                if key not in ("roles", "mcp_oauth")
+                if key not in ("roles", *document.OPERATOR_KEYS)
             ),
             operator_settings=document.changed_operator_settings(new.config, old_config),
             secrets=tuple(secrets),

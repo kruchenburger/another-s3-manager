@@ -147,6 +147,21 @@ def revoke_token(token_id: int, by_user_id: Optional[int], by_is_admin: bool, gu
             mcp_tokens_revoked_total.inc()
 
 
+def active_token_ids(session, user_id: int) -> list[int]:
+    return sorted(
+        session.scalars(select(ApiToken.id).where(ApiToken.user_id == user_id, ApiToken.revoked_at.is_(None)))
+    )
+
+
+def revoke_active_tokens(session, user_id: int, now: Optional[datetime] = None) -> int:
+    """Revoke every active token of an account in the caller's writer transaction; how many."""
+    rows = session.scalars(select(ApiToken).where(ApiToken.user_id == user_id, ApiToken.revoked_at.is_(None))).all()
+    now = now or _utcnow()
+    for token in rows:
+        token.revoked_at = now
+    return len(rows)
+
+
 def update_token(
     token_id: int,
     by_user_id: Optional[int],

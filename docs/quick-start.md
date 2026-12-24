@@ -56,7 +56,8 @@ To change settings from the command line or keep them in a file, see
 - `ADMIN_PASSWORD` seeds `admin` and is reapplied on restart until you change
   the password in the UI or CLI.
 - Reset: `docker exec -it asm python -m another_s3_manager.reset_admin_password`
-  (Compose: `docker compose exec app …`).
+  (Compose: `docker compose exec app …`). A reset revokes the account's
+  [personal MCP tokens](mcp.md#passwords-and-personal-tokens).
 - OIDC accounts: see [SSO recovery](sso.md).
 
 <!-- prettier-ignore -->

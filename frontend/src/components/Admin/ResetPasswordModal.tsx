@@ -56,7 +56,8 @@ export function ResetPasswordModal({
         <Stack gap="md">
           <Alert color="yellow">
             This will overwrite the user&apos;s password — they will need the
-            new value to sign in.
+            new value to sign in. Their personal MCP tokens are revoked and
+            connected apps are disconnected.
           </Alert>
           <Stack gap={4}>
             <PasswordInput

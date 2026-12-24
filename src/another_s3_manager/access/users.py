@@ -93,6 +93,19 @@ def write_password(user, new_hash, provenance):
         user.password_set_via = provenance
 
 
+def reset_password(session, user, new_hash, provenance) -> int:
+    """A reset: the new password, and no personal tokens.
+
+    Every reset goes through here, an administrator's reset of their own account included; only
+    `change_own_password` uses `write_password` and keeps the tokens. In the caller's writer
+    transaction; how many tokens it revoked.
+    """
+    from another_s3_manager.access import tokens  # tokens.py imports this module
+
+    write_password(user, new_hash, provenance)
+    return tokens.revoke_active_tokens(session, user.id)
+
+
 def count_enabled_local_admins(session) -> int:
     """The one count behind every last-enabled-local-admin guard (lifecycle and SSO linking)."""
     return session.scalar(
@@ -102,17 +115,19 @@ def count_enabled_local_admins(session) -> int:
     )
 
 
-def become_local(user, new_hash, provenance, *, must_change_password):
+def become_local(session, user, new_hash, provenance, *, must_change_password) -> int:
     """Turn an account into a local one: console recovery (--local) and SSO Unlink.
 
-    The password writer bumps the session epoch exactly once; nothing here bumps it again.
-    Grants, admin and disabled stay as they are.
+    A reset (`reset_password`): how many personal tokens it revoked. The password writer bumps
+    the session epoch exactly once; nothing here bumps it again. Grants, admin and disabled stay
+    as they are.
     """
-    write_password(user, new_hash, provenance)
+    revoked = reset_password(session, user, new_hash, provenance)
     user.auth_source = "local"
     user.must_change_password = must_change_password
     user.mapping_mode_applied = None
     user.sso_authz_valid_until = None
+    return revoked
 
 
 def _grant_names(user: User) -> list[str]:
@@ -313,6 +328,10 @@ def sync_admin_password_from_env() -> bool:
     own input. This also means a policy-violating env password lands with must_change_password
     cleared (no forced change at next login), matching the seed's posture.
 
+    A rewrite is a reset by the operator: it revokes the admin's personal MCP tokens. A start
+    that finds the password already applied writes and revokes nothing; the writer lock makes
+    replicas starting together see each other's write.
+
     Returns True iff the password was rewritten.
     """
     from another_s3_manager.access.passwords import hash_password, verify_password
@@ -344,7 +363,7 @@ def sync_admin_password_from_env() -> bool:
                 )
                 return False
             previous = admin.password_set_via
-            write_password(admin, hash_password(env_password), PASSWORD_SET_VIA_ENV)
+            reset_password(session, admin, hash_password(env_password), PASSWORD_SET_VIA_ENV)
             admin.must_change_password = False
             admin.password_set_via = PASSWORD_SET_VIA_ENV
             logger.warning(
@@ -410,7 +429,7 @@ def sync_admin_password_from_env() -> bool:
         if already_synced or verify_password(env_password, admin.password_hash):
             return False  # env value unchanged since it was last applied
 
-        write_password(admin, hash_password(env_password), PASSWORD_SET_VIA_ENV)
+        reset_password(session, admin, hash_password(env_password), PASSWORD_SET_VIA_ENV)
         admin.must_change_password = False
         # Security-relevant event: say WHAT happened, never the password itself.
         logger.warning(
@@ -464,6 +483,8 @@ def reset_admin_password(new_password_hash: str, *, config: Mapping | None = Non
 
     `config` is the configuration whose password policy accepted the password.
 
+    A reset revokes the account's personal MCP tokens.
+
     Returns "updated" or "created".
     """
     with write_scope(config) as session:
@@ -483,7 +504,7 @@ def reset_admin_password(new_password_hash: str, *, config: Mapping | None = Non
             return "created"
         if admin.auth_source != "local":
             raise AccessDenied("NO_LOCAL_PASSWORD", "Use --local for an OIDC account")
-        write_password(admin, new_password_hash, PASSWORD_SET_VIA_CLI)
+        reset_password(session, admin, new_password_hash, PASSWORD_SET_VIA_CLI)
         admin.must_change_password = False
         admin.password_set_via = PASSWORD_SET_VIA_CLI
         return "updated"

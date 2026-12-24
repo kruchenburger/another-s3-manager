@@ -23,10 +23,10 @@ from urllib.parse import urlsplit
 
 from sqlalchemy import delete, func, select
 
-from another_s3_manager.access import users
+from another_s3_manager.access import tokens, users
 from another_s3_manager.access.errors import AccessDenied
 from another_s3_manager.access.sessions import get_jwt_secret_key
-from another_s3_manager.models import ApiToken, User, UserIdentity
+from another_s3_manager.models import User, UserIdentity
 
 logger = logging.getLogger("another_s3_manager.auth")
 
@@ -201,19 +201,6 @@ def delete_identity(session, identity):
     session.flush()
 
 
-def active_token_ids(session, user_id):
-    return sorted(
-        session.scalars(select(ApiToken.id).where(ApiToken.user_id == user_id, ApiToken.revoked_at.is_(None)))
-    )
-
-
-def revoke_active_tokens(session, user_id, now):
-    tokens = session.scalars(select(ApiToken).where(ApiToken.user_id == user_id, ApiToken.revoked_at.is_(None))).all()
-    for token in tokens:
-        token.revoked_at = now
-    return len(tokens)
-
-
 def become_sso(session, user, mode, now):
     """L1 merge and L2 consumption: the account signs in with SSO only from now on.
 
@@ -234,8 +221,8 @@ def become_sso(session, user, mode, now):
         user.mapping_mode_applied = None
         user.sso_authz_valid_until = None
     if revoke:
-        return revoke_active_tokens(session, user.id, now), 0
-    return 0, len(active_token_ids(session, user.id))
+        return tokens.revoke_active_tokens(session, user.id, now), 0
+    return 0, len(tokens.active_token_ids(session, user.id))
 
 
 def purge_expired_pending(session, issuer, now, *, keep_id=None):
@@ -300,7 +287,7 @@ def confirm_token(session, action, *, mode, issuer, target, identity, source=Non
         "mode": mode,
         "issuer": issuer,
         "target": _user_part(session, target),
-        "target_pats": active_token_ids(session, target.id),
+        "target_pats": tokens.active_token_ids(session, target.id),
         "identity": _identity_part(identity),
     }
     if source is not None:
@@ -311,7 +298,7 @@ def confirm_token(session, action, *, mode, issuer, target, identity, source=Non
             "is_admin": bool(source.is_admin),
             "roles": sorted(role.role_name for role in source.roles),
             "identity": {"id": source_identity.id, "subject": source_identity.subject},
-            "pats": active_token_ids(session, source.id),
+            "pats": tokens.active_token_ids(session, source.id),
         }
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     digest = hmac.new(_confirm_key(), canonical, hashlib.sha256).digest()

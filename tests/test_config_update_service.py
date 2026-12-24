@@ -181,6 +181,41 @@ def test_email_linking_belongs_to_the_operator(stored):
         assert merge_update(same, old)["auth"]["oidc"]["email_linking"] is stored
 
 
+@pytest.mark.parametrize(
+    "path,sent",
+    [
+        ("auth.local_login", {"local_login": "off"}),
+        ("auth.local_login", {"local_login": "admins"}),
+        ("auth.oidc.role_mapping", {"oidc": {"role_mapping": {"rules": []}}}),
+        ("auth.oidc.role_mapping", {"oidc": {"role_mapping": {"mode": "initial"}}}),
+        ("auth.oidc.groups_claim", {"oidc": {"groups_claim": "roles"}}),
+        ("auth.oidc.session_max_minutes", {"oidc": {"session_max_minutes": 60}}),
+        ("auth.oidc.display_name", {"oidc": {"display_name": "Other"}}),
+    ],
+)
+def test_the_sso_policy_belongs_to_the_operator(path, sent):
+    rules = [{"claim": "groups", "value": "staff", "admit": True}]
+    old = {"roles": [], "auth": {"local_login": "all", "oidc": {"role_mapping": {"mode": "sync", "rules": rules}}}}
+    with pytest.raises(document.DocumentError, match=path) as caught:
+        web_save({"roles": [], "auth": sent}, old)
+    assert caught.value.code == "CONFIG_OPERATOR_ONLY"
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        None,
+        {},
+        {"local_login": "admins", "oidc": {"display_name": "SSO", "role_mapping": {"mode": "initial", "rules": []}}},
+    ],
+)
+def test_a_save_that_leaves_the_sso_policy_alone_passes(stored):
+    old = {"roles": []} if stored is None else {"roles": [], "auth": stored}
+    # The admin pages send back what GET answered ({} for an absent block); a client may omit any of it.
+    for sent in ({"roles": []}, {"roles": [], "auth": stored or {}}, {"roles": [], "auth": {}}):
+        assert web_save(sent, old).get("auth", {}) == (stored or {})
+
+
 @pytest.mark.parametrize("stored", [None, {}, {"personal_tokens": "admins"}])
 def test_mcp_oauth_belongs_to_the_operator(stored):
     old = {"roles": []} if stored is None else {"roles": [], "mcp_oauth": stored}

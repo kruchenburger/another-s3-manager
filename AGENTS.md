@@ -28,6 +28,10 @@ from the workspace root when shared tooling is required.
   All DNS answers and the pinned connected peer are checked before request bytes;
   verified TLS/SNI, no redirects/proxy environment, 5s timeout and 1 MiB streamed
   cap apply to initial discovery, refresh, JWKS and token exchange.
+- A password reset (admin route, own account included, or console) revokes the
+  account's personal tokens in the writer transaction; `change_own_password` keeps
+  them. A start that applies a new `ADMIN_PASSWORD` is a reset too. Every reset is
+  `users.reset_password` (password and `tokens.revoke_active_tokens` together).
 - `LOCAL_LOGIN` overrides `auth.local_login` (`all`, `admins`, `off`; default all).
   Discovery outages never change that policy. Off without OIDC is a startup error.
   Stored `auth.oidc` supports display_name, scopes, username_claim, groups_claim,
@@ -123,7 +127,8 @@ from the workspace root when shared tooling is required.
   `LINK_EMAIL_PENDING`, `LINK_EMAIL_IN_USE`, `NOT_LINKED`,
   `LOCAL_LOGIN_UNAVAILABLE` (409); `INVALID_LINK_DAYS`, `INVALID_LINK_EMAIL`
   (422). Pre-linking needs `auth.oidc.email_linking: true`, which only the
-  operator changes (web saves keep it and refuse a change); admins link by merge
+  operator changes (web saves keep it and refuse a change, as for every key of
+  `auth`: the whole SSO policy, `local_login` included); admins link by merge
   only. `users.count_enabled_local_admins` and `users.become_local` are shared
   with console recovery. Mapping rules accept boolean `admit`;
   `access.rule_has_effect` (admin, roles or admit) is the one "rule has an

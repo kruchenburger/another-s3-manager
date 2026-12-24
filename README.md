@@ -307,6 +307,7 @@ Reset it from inside the container:
     docker compose exec -T app python -m another_s3_manager.reset_admin_password 'NewPassword1' --yes
 
 It enforces the same password policy as the UI and recreates the `admin` user if it was deleted.
+The reset also revokes that account's personal MCP tokens.
 
 ### Brute-force defense
 

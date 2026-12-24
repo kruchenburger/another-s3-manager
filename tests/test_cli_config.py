@@ -35,6 +35,7 @@ from tests.configuration.test_configuration_protection import (
     envelope,
 )
 from tests.configuration.test_configuration_publisher import failing_commit, failing_prune, failing_statement
+from tests.test_config_auth import REFUSED_AUTH
 
 DEFAULT = {"name": "Default", "type": "default"}
 TEAM = {"name": "Team", "type": "default"}
@@ -546,6 +547,18 @@ def test_validate_refuses(run, write, text, options, message):
     assert message in result.err and not result.out
 
 
+@pytest.mark.parametrize("auth,detail", REFUSED_AUTH)
+@pytest.mark.parametrize("command", ["validate", "apply"])
+def test_refused_auth_names_the_reason_and_writes_nothing(run, write, command, auth, detail):
+    store(DEFAULT)
+    before = table()
+    options = ("--if-generation", 3, "--yes") if command == "apply" else ()
+    result = run("config", command, "--from", write(settings(DEFAULT, auth=auth)), *options, code=1)
+    assert result.err.strip() == f"Configuration refused: {detail.rstrip('.')}."
+    assert "canary" not in result.out + result.err
+    assert table() == before
+
+
 def test_validate_reads_a_1x_file(run, write):
     source = write({"roles": [{**TEAM, "allowed_buckets": []}]})
     assert "Roles added:      Team" in run("config", "validate", "--from", source, "--legacy").lines
@@ -585,6 +598,19 @@ def test_writing_a_default_down_is_no_changed_setting(run, write):
     assert "disable_deletion" not in same.out
     changed = run("config", "validate", "--from", write(settings(TEAM, disable_deletion=True)))
     assert any(line.startswith("Settings changed:") and line.endswith(" disable_deletion") for line in changed.lines)
+
+
+def test_a_changed_sso_policy_is_listed_as_an_operator_setting(run, write):
+    store(TEAM)
+    auth = {
+        "local_login": "admins",
+        "oidc": {"role_mapping": {"rules": [{"claim": "sub", "value": "a", "admit": True}]}},
+    }
+    result = run("config", "validate", "--from", write(settings(TEAM, auth=auth)))
+    assert [line for line in result.lines if line.startswith("Operator setting:")] == [
+        "Operator setting: auth.local_login",
+        "Operator setting: auth.oidc.role_mapping",
+    ]
 
 
 def test_apply_keeps_the_secrets_that_a_redacted_export_leaves_out(run, write, tmp_path, monkeypatch):

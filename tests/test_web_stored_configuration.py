@@ -347,6 +347,8 @@ def test_a_body_over_the_limit_is_refused(api, store):
         ({"schema_version": 3}, (422, "CONFIG_VERSION_UNSUPPORTED")),
         ({"schema_version": "2"}, (422, "CONFIG_VERSION_UNSUPPORTED")),
         ({"schema_version": 2, "mcp_oauth": {"enabled": True}}, (422, "CONFIG_OPERATOR_ONLY")),
+        ({"schema_version": 2, "auth": {"local_login": "off"}}, (422, "CONFIG_OPERATOR_ONLY")),
+        ({"schema_version": 2, "auth": {"oidc": {"groups_claim": "roles"}}}, (422, "CONFIG_OPERATOR_ONLY")),
         ({"schema_version": 2, "generation": "1"}, (422, "CONFIG_RUNTIME_FIELD")),
         ({"schema_version": 2, "roles": [{**DEFAULT, "sse_approved": True}]}, (422, "CONFIG_RUNTIME_FIELD")),
     ],

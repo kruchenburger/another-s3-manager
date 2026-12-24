@@ -115,7 +115,7 @@ _PUBLIC_MESSAGES = {
         "This configuration contains No buckets access rules. Use a client that sends schema_version 2."
     ),
     "CONFIG_OPERATOR_ONLY": (
-        "This setting is controlled by the operator. Use the configuration console or the managed file."
+        "This setting is controlled by the operator. Change it with `asm config` or in the managed file."
     ),
     "CONFIG_RUNTIME_FIELD": "Runtime and protection metadata cannot be saved as configuration.",
     "CONFIG_INTERPOLATION_FORBIDDEN": (
@@ -383,6 +383,10 @@ def _preserve_kms_key_id(role: dict, old: Optional[dict], *, clear: bool) -> Non
         role.pop("sse_kms_key_id", None)
 
 
+# The top-level settings that only the operator changes (`changed_operator_settings`).
+OPERATOR_KEYS = ("auth", "mcp_oauth")
+
+
 def preserve_auth_fields(new, old):
     """Shared omission semantics for every publication entrance."""
 
@@ -401,7 +405,7 @@ def preserve_auth_fields(new, old):
         raise ValueError("Configuration must be an object")
     result = ConfigUpdate(deepcopy(new))
     result.pop("auth_runtime", None)
-    for key in ("auth", "mcp_oauth"):
+    for key in OPERATOR_KEYS:
         if key not in result and key in old:
             result[key] = deepcopy(old[key])
     if "auth" in result:
@@ -409,15 +413,6 @@ def preserve_auth_fields(new, old):
             raise ValueError("auth must be an object")
         result["auth"] = merge(result["auth"], old.get("auth", {}))
     return result
-
-
-_ABSENT = object()
-
-
-def _email_linking(config):
-    auth = config.get("auth")
-    oidc = auth.get("oidc") if isinstance(auth, dict) else None
-    return oidc.get("email_linking", _ABSENT) if isinstance(oidc, dict) else _ABSENT
 
 
 def merge_update(new: dict, old: dict, env: UpdateEnvironment) -> ConfigUpdate:
@@ -1063,18 +1058,29 @@ def dump_stored(document: StoredDocument) -> str:
 # --- Who may change what ---------------------------------------------------------------------
 
 
-def changed_operator_settings(new: dict, old: dict) -> tuple[str, ...]:
-    """Paths of the operator-only settings that differ; an absent key differs from any value."""
-    changed = []
-    before, after = _email_linking(old), _email_linking(new)
-    if before is not after and (before is _ABSENT or after is _ABSENT or not same_json(before, after)):
-        changed.append("auth.oidc.email_linking")
-    before, after = old.get("mcp_oauth", {}), new.get("mcp_oauth", {})
+def _changed_keys(before: Any, after: Any, path: str) -> list[str]:
+    """Paths of the keys of one block that differ; an absent key differs from any value."""
     if not isinstance(before, dict) or not isinstance(after, dict):
-        return (*changed, *(() if same_json(before, after) else ("mcp_oauth",)))
-    for key in sorted(before.keys() | after.keys()):
-        if key not in before or key not in after or not same_json(before[key], after[key]):
-            changed.append(f"mcp_oauth.{key}")
+        return [] if same_json(before, after) else [path]
+    return [
+        f"{path}.{key}"
+        for key in sorted(before.keys() | after.keys())
+        if key not in before or key not in after or not same_json(before[key], after[key])
+    ]
+
+
+def changed_operator_settings(new: dict, old: dict) -> tuple[str, ...]:
+    """Paths of the operator-only settings that differ: the SSO policy (`auth`) and `mcp_oauth`."""
+    sso, apps = OPERATOR_KEYS
+    before, after = old.get(sso, {}), new.get(sso, {})
+    changed, nested = [], []
+    if isinstance(before, dict) and isinstance(after, dict):
+        # `oidc` key by key, so that the refusal names the setting.
+        nested = _changed_keys(before.get("oidc", {}), after.get("oidc", {}), "auth.oidc")
+        before = {key: value for key, value in before.items() if key != "oidc"}
+        after = {key: value for key, value in after.items() if key != "oidc"}
+    changed += [*_changed_keys(before, after, sso), *nested]
+    changed += _changed_keys(old.get(apps, {}), new.get(apps, {}), apps)
     return tuple(changed)
 
 
@@ -1211,7 +1217,11 @@ def prepare_web_publication(
     except ValueError as error:
         raise ConfigUpdateError(422, str(error)) from None
     update = _prepare_publication(sent, old, env, unavailable, old, compatible=compatible, accepted=old)
-    enforce_web_authority(update, old, locked)
+    # Removing a role takes it out of the SSO rules (`merge_update`): that change is not the client's.
+    expected = deepcopy(old)
+    kept = env.env_role_names() | {role.get("name") for role in update["roles"]}
+    drop_role_references(expected, {role.get("name") for role in old["roles"]} - kept, env.access.rule_has_effect)
+    enforce_web_authority(update, expected, locked)
     update["roles"] = without_env_roles(update["roles"], env.env_role_names(), old["roles"])
     return update
 

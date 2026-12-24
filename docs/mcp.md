@@ -66,6 +66,20 @@ printf '"admins"' | docker compose exec -T app \
 - Only the operator can change it, as [every `mcp_oauth` setting](#settings).
 - Rolling back to 1.7.x re-enables every token ([Going back](database.md#going-back)).
 
+## Passwords and personal tokens
+
+- A password **reset** revokes all personal tokens of the account: an
+  administrator's reset (through the API also of their own account) or
+  `reset_admin_password` on the server. Create new ones and update the clients.
+- A start that applies a new `ADMIN_PASSWORD` (with or without
+  `ADMIN_PASSWORD_FORCE`) is a reset of `admin`. A start that finds the password
+  already applied revokes nothing.
+- **Changing your own password** keeps your personal tokens.
+- [Unlinking SSO](sso.md#unlink-and-remove) revokes them too.
+
+Apps connected by sign-in end in both cases:
+[What ends a connection](#what-ends-a-connection).
+
 ## Sign in through ASM (OAuth)
 
 With `mcp_oauth.enabled`, an MCP app connects with nothing but the server
@@ -154,7 +168,7 @@ app's next request:
 | --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Disconnect in Connected apps                                                            | That app ends.                                                                                                                                                                             |
 | Account disabled, deleted or replaced                                                   | Ends all. Enabling the account again does not bring them back.                                                                                                                             |
-| Password changed or reset by an admin, all sessions ended, SSO linked or unlinked       | Ends all.                                                                                                                                                                                  |
+| Password changed or reset, all sessions ended, SSO linked or unlinked                   | Ends all.                                                                                                                                                                                  |
 | `LOCAL_LOGIN` tightened so the account may no longer sign in with a password            | Ends the apps approved after a password sign-in. Apps approved through SSO keep working.                                                                                                   |
 | SSO access expired (`sync` mapping, no SSO sign-in for 7 days)                          | Ends all.                                                                                                                                                                                  |
 | The app removed from `clients` or `trusted_client_hosts`, or `clients_allowed` narrowed | Ends that app.                                                                                                                                                                             |
@@ -163,6 +177,9 @@ app's next request:
 | `enabled: false`, or MCP turned off                                                     | **Pauses** all: `/mcp` refuses them. Connected apps shows "Paused", with Disconnect, for the ones that would work again; expired or ended ones show that. They are kept until they expire. |
 | `PUBLIC_URL` changed                                                                    | All refused: everyone connects again.                                                                                                                                                      |
 | Role grants changed                                                                     | Nothing ends: the app follows the new roles on its next request.                                                                                                                           |
+
+Personal tokens follow a different rule for passwords: a reset revokes them,
+changing your own password doesn't ([Passwords and personal tokens](#passwords-and-personal-tokens)).
 
 After OAuth is turned back on, paused connections work again on the server,
 but most apps have dropped them already: an app that tries to refresh while

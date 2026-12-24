@@ -45,7 +45,7 @@ they do not change an existing deployment's infrastructure.
    Never store a client secret in the ASM settings, exports, logs or public examples.
 
 The policy is part of the ASM settings, under `auth`. The admin pages show it but
-can't change it. Export the settings, add the block and apply them with
+can't change it, and neither can `/api/config`. Export the settings, add the block and apply them with
 [`asm config`](configuration.md#with-asm-config), or add it to the
 [managed file](configuration.md#managed-file).
 
@@ -233,7 +233,8 @@ python -m another_s3_manager.reset_admin_password --local USER --yes
 `--enable USER` is standalone: no password, reset, source change, epoch bump or
 freshness renewal. `--local USER [PASSWORD]` validates a usable password, then
 atomically writes local source/hash/CLI provenance, clears applied mode/deadline
-and increments epoch, preserving disabled and grants. Enabling is separate.
+and increments epoch, preserving disabled and grants. It revokes the account's
+[personal MCP tokens](mcp.md#passwords-and-personal-tokens). Enabling is separate.
 Prefer the interactive password prompt; positional passwords are visible in
 process arguments. `--enable` and `--local` are mutually exclusive; repeated
 target flags are usage errors. Named users must exist and are never created.

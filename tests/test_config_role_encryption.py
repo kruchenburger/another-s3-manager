@@ -141,7 +141,7 @@ def test_post_file_role_with_its_own_unset_variable_saves(app_client, stored_set
 MANAGED = {"sse_type": "SSE-C", "sse_customer_key_env": "ASM_SSE_KEY_MINIO"}
 OPERATOR_ONLY = {
     "code": "CONFIG_OPERATOR_ONLY",
-    "message": "This setting is controlled by the operator. Use the configuration console or the managed file.",
+    "message": "This setting is controlled by the operator. Change it with `asm config` or in the managed file.",
 }
 
 
