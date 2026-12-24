@@ -94,10 +94,11 @@ def write_password(user, new_hash, provenance):
 
 
 def reset_password(session, user, new_hash, provenance) -> int:
-    """Every reset by somebody other than the person: the new password, and no personal tokens.
+    """A reset: the new password, and no personal tokens.
 
-    In the caller's writer transaction; how many tokens it revoked. A person's own change uses
-    `write_password` and keeps them.
+    Every reset goes through here, an administrator's reset of their own account included; only
+    `change_own_password` uses `write_password` and keeps the tokens. In the caller's writer
+    transaction; how many tokens it revoked.
     """
     from another_s3_manager.access import tokens  # tokens.py imports this module
 

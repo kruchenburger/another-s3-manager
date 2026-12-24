@@ -167,12 +167,22 @@ def test_a_reset_that_fails_after_revoking_changes_nothing(reset, monkeypatch):
 @pytest.mark.parametrize("first", ["issuance", "reset"])
 def test_a_reset_and_a_token_issued_at_the_same_time(first, monkeypatch):
     """Both commit orders, serialized by the database alone, as between two replicas."""
+    # `users` here is the compatibility module: write_scope reads the globals of access.users.
     from another_s3_manager.access import tokens
+    from another_s3_manager.access import users as access_users
 
     actor = account("operator", is_admin=True)
     owner = account("alice")
-    monkeypatch.setattr(users, "role_grants_lock", nullcontext())
-    inside, release = Event(), Event()
+    monkeypatch.setattr(access_users, "role_grants_lock", nullcontext())
+    inside, reached, release = Event(), Event(), Event()
+    begin_write = access_users.begin_write
+
+    def watched_begin_write(session):
+        if inside.is_set():  # the leader is past its own call: this is the follower
+            reached.set()
+        begin_write(session)
+
+    monkeypatch.setattr(access_users, "begin_write", watched_begin_write)
 
     def pause():
         inside.set()
@@ -207,6 +217,7 @@ def test_a_reset_and_a_token_issued_at_the_same_time(first, monkeypatch):
         leading = pool.submit(leader)
         assert inside.wait(timeout=10)
         following = pool.submit(follower)
+        assert reached.wait(timeout=10)
         with pytest.raises(TimeoutError):
             following.result(timeout=0.5)  # waits for the writer lock
         release.set()
