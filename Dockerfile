@@ -30,6 +30,9 @@ RUN uv sync --frozen --no-dev --no-editable
 # Trim the venv (ASM-67). botocore ships models for every AWS service (~21 MB);
 # ASM only builds s3 and sts clients, plus sso / sso-oidc for SSO profiles.
 # Guarded by tests/test_botocore_pruning.py (keep the list in sync).
+# Then compile what is left: the runtime writes no bytecode, so every start would
+# compile all dependencies again, tens of seconds under a small CPU limit. Costs
+# ~11 MB compressed.
 ARG BOTOCORE_KEEP="s3 sts sso sso-oidc"
 RUN set -eu; \
     SP=/app/.venv/lib/python3.13/site-packages; \
@@ -39,7 +42,8 @@ RUN set -eu; \
     done; \
     for d in "$SP"/boto3/data/*/; do [ "$(basename "$d")" = s3 ] || rm -rf "$d"; done; \
     find "$SP" -depth -type d \( -name tests -o -name test -o -name __pycache__ \) \
-        -not -path "*/another_s3_manager/*" -exec rm -rf {} +
+        -not -path "*/another_s3_manager/*" -exec rm -rf {} +; \
+    python -m compileall -q "$SP"
 
 # Stage 3: Runtime
 FROM python:3.13-slim

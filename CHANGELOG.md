@@ -89,6 +89,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The log says when ASM starts, upgrades or checks the database schema and imports the
   configuration.
 - The documentation has a Kubernetes example of the startup, readiness and liveness probes.
+- ASM starts much faster under a small CPU limit: the image ships compiled Python files.
+  It is about 11 MB larger to download.
 
 ### Changed
 
