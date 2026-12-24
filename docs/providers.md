@@ -19,8 +19,9 @@ plus the buckets it exposes.
 | Other S3-compatible service | `s3_compatible` | Both keys and a required `endpoint_url`                            |
 
 Only **Other S3-compatible service** shows the endpoint, SSL and addressing
-fields. The other types accept `endpoint_url` only in a file that you
-[apply or manage](configuration.md).
+fields. The other types accept `endpoint_url` too, in a file that you
+[apply or manage](configuration.md) or through `POST /api/config`, under the same
+[endpoint policy](endpoint-policy.md).
 
 On a new installation the operator must first
 [allow endpoints on private addresses](endpoint-policy.md#choose-a-mode), such as

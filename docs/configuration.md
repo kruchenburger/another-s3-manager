@@ -106,6 +106,14 @@ names the reason and leaves the file and the database as they are, so 1.8 still 
 [messages at startup](#asm-does-not-start). To return to 1.8 later, see
 [Going back](database.md#going-back).
 
+Two rules are new in 2.0:
+
+- A password reset, by an administrator or from the console, revokes the account's
+  [personal MCP tokens](mcp.md#what-ends-a-connection). Create new ones after it.
+- The sign-in policy under `auth` can only be changed by the operator:
+  [Operator settings](#with-asm-config). Scripts that changed it through
+  `/api/config` get `CONFIG_OPERATOR_ONLY`.
+
 ## Change settings
 
 ### On the admin pages
@@ -123,8 +131,13 @@ the file as a secret and correct those endpoints.
 These commands work while ASM runs, and ASM follows the change without a restart:
 `status`, `validate`, `export`, `apply`, `set` and `approve-sse`.
 
-**One operator setting.** `mcp_oauth` and `auth.oidc.email_linking` can't be
-changed on the admin pages. The value is JSON:
+**Operator settings.** `mcp_oauth` and the sign-in policy under `auth`
+(`auth.local_login` and everything under [`auth.oidc`](sso.md)) can't be changed
+on the admin pages or through `/api/config`: a save that changes one of them is
+refused. Removing a role on the admin pages still takes it out of the SSO mapping
+rules. `asm config set` changes one setting of `mcp_oauth`, or
+`auth.oidc.email_linking`; change the rest of `auth` with
+[`export` and `apply`](#with-asm-config) as below. The value is JSON:
 
 ```bash
 printf '"admins"' | docker compose exec -T app \
@@ -208,7 +221,8 @@ without either it ends with exit code 2. Exit code 1 is a refusal.
 
 ## The configuration key
 
-In database mode, access keys and KMS key IDs are encrypted. ASM takes the key
+In database mode, secret access keys and KMS key IDs are encrypted; access key IDs
+are not. ASM takes the key
 from the first of these that is set:
 
 1. `ASM_CONFIG_KEY_FILE`: path of a file with the key, for example a mounted secret.

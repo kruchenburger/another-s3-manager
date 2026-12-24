@@ -56,6 +56,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with `code` and `message`, not a text. A body that is not valid JSON answers 400
   `CONFIG_INVALID_JSON` instead of 422. A change of a setting that only the operator may change
   answers 422 `CONFIG_OPERATOR_ONLY`, and every save in managed mode 403 `CONFIG_MANAGED`.
+- **The sign-in policy is the operator's.** `auth.local_login` and `auth.oidc`, the SSO mapping
+  rules included, can't be changed through `POST /api/config` any more. Change them with
+  `asm config` or in the managed file. A save that keeps or omits them works as before, and
+  removing a role still takes it out of the mapping rules.
+- **A password reset revokes personal MCP tokens.** A reset by an administrator or with
+  `reset_admin_password` revokes all personal tokens of the account. Changing your own password
+  keeps them.
 - **Changing the mode and maintenance of the key need downtime**: stop ASM for
   `asm config switch-mode`, `rekey` and `recover`.
 - **Going back to 1.8** needs a current plaintext export and a schema downgrade, both
