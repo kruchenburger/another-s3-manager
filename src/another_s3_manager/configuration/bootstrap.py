@@ -322,4 +322,7 @@ def retire_source(source: ConfigurationFile, stored: DatabaseConfiguration) -> P
             "configuration authority."
         )
     stored.record_source(imported, {**imported, "retirement": retirement})
+    # Not repeated after a rename. While the rename keeps failing, every start warns: the file is still there.
+    if leftovers := source_file.plaintext_leftovers(path):
+        logger.warning("%s File: %s", source_file.PLAINTEXT_LEFT, ", ".join(str(left.absolute()) for left in leftovers))
     return path

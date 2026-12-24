@@ -62,6 +62,7 @@ give (`--wait 600`), and exits with code 3 if ASM has not answered by then.
    credentials in plain text. If you upgraded, went back and upgraded again, there is also a
    `config.json.migrated.bak.2`. With the standard path, this deletes all of them:
    `docker compose exec app sh -c 'rm /app/data/config.json.migrated.bak*'`
+   The log of the first start has a warning with the full path of the file.
 
 The first start reads `config.json`, stores it in the database and renames the
 file to `config.json.migrated.bak`. Users and grants stay as they are. From then
