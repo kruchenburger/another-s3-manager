@@ -71,6 +71,9 @@ printf '"admins"' | docker compose exec -T app \
 - A password **reset** revokes all personal tokens of the account: an
   administrator's reset (through the API also of their own account) or
   `reset_admin_password` on the server. Create new ones and update the clients.
+- A start that applies a new `ADMIN_PASSWORD` (with or without
+  `ADMIN_PASSWORD_FORCE`) is a reset of `admin`. A start that finds the password
+  already applied revokes nothing.
 - **Changing your own password** keeps your personal tokens.
 - [Unlinking SSO](sso.md#unlink-and-remove) revokes them too.
 

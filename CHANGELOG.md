@@ -62,7 +62,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   removing a role still takes it out of the mapping rules.
 - **A password reset revokes personal MCP tokens.** A reset by an administrator or with
   `reset_admin_password` revokes all personal tokens of the account. Changing your own password
-  keeps them.
+  keeps them. A start that applies a new `ADMIN_PASSWORD` is a reset too.
 - **Changing the mode and maintenance of the key need downtime**: stop ASM for
   `asm config switch-mode`, `rekey` and `recover`.
 - **Going back to 1.8** needs a current plaintext export and a schema downgrade, both

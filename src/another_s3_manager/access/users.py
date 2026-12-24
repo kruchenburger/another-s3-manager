@@ -313,8 +313,13 @@ def sync_admin_password_from_env() -> bool:
     own input. This also means a policy-violating env password lands with must_change_password
     cleared (no forced change at next login), matching the seed's posture.
 
+    A rewrite is a reset by the operator: it revokes the admin's personal MCP tokens. A start
+    that finds the password already applied writes and revokes nothing; the writer lock makes
+    replicas starting together see each other's write.
+
     Returns True iff the password was rewritten.
     """
+    from another_s3_manager.access import tokens
     from another_s3_manager.access.passwords import hash_password, verify_password
 
     env_password = os.getenv("ADMIN_PASSWORD", DEFAULT_ADMIN_PASSWORD)
@@ -345,6 +350,7 @@ def sync_admin_password_from_env() -> bool:
                 return False
             previous = admin.password_set_via
             write_password(admin, hash_password(env_password), PASSWORD_SET_VIA_ENV)
+            tokens.revoke_active_tokens(session, admin.id)
             admin.must_change_password = False
             admin.password_set_via = PASSWORD_SET_VIA_ENV
             logger.warning(
@@ -411,6 +417,7 @@ def sync_admin_password_from_env() -> bool:
             return False  # env value unchanged since it was last applied
 
         write_password(admin, hash_password(env_password), PASSWORD_SET_VIA_ENV)
+        tokens.revoke_active_tokens(session, admin.id)
         admin.must_change_password = False
         # Security-relevant event: say WHAT happened, never the password itself.
         logger.warning(
