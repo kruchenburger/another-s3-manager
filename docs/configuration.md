@@ -522,6 +522,41 @@ volumes:
 - To upgrade an existing ConfigMap installation from 1.x, change the image. The
   same file keeps working, also without `schema_version` and with credentials in it.
 
+### Probes
+
+ASM starts listening only when its start is complete: the database is upgraded and the
+configuration is loaded. So `GET /health` also works as a readiness probe.
+
+```yaml
+# Deployment, spec.template.spec
+containers:
+  - name: app
+    startupProbe:
+      httpGet:
+        path: /health
+        port: 8080
+      periodSeconds: 5
+      failureThreshold: 60 # up to 5 minutes to start
+    readinessProbe:
+      httpGet:
+        path: /health
+        port: 8080
+      periodSeconds: 10
+    livenessProbe:
+      httpGet:
+        path: /health
+        port: 8080
+      periodSeconds: 10
+      failureThreshold: 3
+```
+
+Keep the `startupProbe`. The first start after an upgrade migrates the database, and a
+small CPU limit makes every start slow. A `livenessProbe` without a `startupProbe` can
+kill the pod in the middle of the migration, again and again. Raise `failureThreshold`
+of the `startupProbe` for a large database or a very small CPU limit.
+
+The paths stay the same when ASM [serves under a path prefix](path-prefix.md).
+
 ### Run commands with ASM stopped
 
 Give the container another command, so that the pod has the same volumes and

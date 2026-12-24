@@ -88,6 +88,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   commands say that it may still be starting.
 - The log says when ASM starts, upgrades or checks the database schema and imports the
   configuration.
+- The documentation has a Kubernetes example of the startup, readiness and liveness probes.
 
 ### Changed
 
