@@ -603,7 +603,11 @@ def _lifecycle(actor, username, changes, *, deleting=False, config=None):
         if deleting:
             session.delete(row)
             return None
-        return users.update_user(username, _session=session, **changes)
+        updated = users.update_user(username, _session=session, **changes)
+        if "password_hash" in changes:
+            # A reset, also of the actor's own password: only change_own_password keeps the tokens.
+            tokens.revoke_active_tokens(session, row.id)
+        return updated
 
 
 def update_account(actor, username, changes, *, config=None):
@@ -906,6 +910,7 @@ def recover_local_account(username, *, password=None, enable=False, expected_ide
                 row.is_disabled = False
             else:
                 users.become_local(row, new_hash, "cli", must_change_password=False)
+                tokens.revoke_active_tokens(session, row.id)
 
     if enable:
         write(None)
@@ -1058,7 +1063,7 @@ def sso_link_preview(actor, user_id) -> dict:
             "sso_configured": settings.enabled,
             "email_linking": settings.email_linking,
             "local_login": settings.local_login,
-            "active_pats": len(links.active_token_ids(session, row.id)),
+            "active_pats": len(tokens.active_token_ids(session, row.id)),
             "actions": actions,
             "confirm": confirm,
             "pending_unavailable_reason": _pending_unavailable(settings, row),
@@ -1131,7 +1136,7 @@ def sso_link_candidates(actor, user_id) -> dict:
                     "created_at": links.iso(source.created_at),
                     **links.identity_summary(identity),
                     "is_disabled": source.is_disabled,
-                    "active_pats": len(links.active_token_ids(session, source.id)),
+                    "active_pats": len(tokens.active_token_ids(session, source.id)),
                     "roles": users._grant_names(source),
                     "is_admin": source.is_admin,
                     "confirm": links.confirm_token(
@@ -1178,7 +1183,7 @@ def link_sso_merge(actor, user_id, *, source_id, confirm, confirm_username=None)
             raise _link_denied("CONFIRM_USERNAME_MISMATCH", "The typed username does not match the SSO account.")
         if dead is not None:
             links.delete_identity(session, dead)
-        removed_tokens = len(links.active_token_ids(session, source.id))
+        removed_tokens = len(tokens.active_token_ids(session, source.id))
         removed_username, removed_id = source.username, source.id
         # Move the identity first, flush, then delete the source: no cascade can reach the row.
         links.move_identity(session, source_identity, row)
@@ -1266,7 +1271,7 @@ def unlink_sso(actor, user_id, *, confirm, password_hash=None, password=None) ->
         links.delete_identity(session, identity)
         if action == "unlink":
             users.become_local(row, password_hash, "ui", must_change_password=True)
-            revoked = links.revoke_active_tokens(session, row.id, now)
+            revoked = tokens.revoke_active_tokens(session, row.id, now)
             session.flush()
         logger.info("OIDC link action=%s user=%s", action, row.id)
         return {

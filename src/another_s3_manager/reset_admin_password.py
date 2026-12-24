@@ -209,7 +209,8 @@ def main(argv: list[str] | None = None) -> int:
             _fail(error.public_message())
         except SQLAlchemyError:
             _fail("database recovery failed")
-        print(f"Recovery completed for user '{target}'.")
+        revoked = "" if args.enable else " Its personal MCP tokens are revoked."
+        print(f"Recovery completed for user '{target}'.{revoked}")
         return EXIT_OK
 
     password = _resolve_password(args.password)
@@ -263,7 +264,10 @@ def main(argv: list[str] | None = None) -> int:
             "log in as 'admin' with it now."
         )
     else:
-        print("the password for user 'admin' has been reset. No restart needed — log in as 'admin' with it now.")
+        print(
+            "the password for user 'admin' has been reset and its personal MCP tokens revoked. "
+            "No restart needed — log in as 'admin' with it now."
+        )
     _warn_about_environment()
     return EXIT_OK
 

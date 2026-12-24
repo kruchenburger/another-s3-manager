@@ -39,6 +39,7 @@ DB_ENGINE_FILES = {
     "tests/test_database_write_lock.py",
     "tests/test_startup_database.py",
     "tests/access/test_access_account_tokens.py",
+    "tests/access/test_access_password_reset_tokens.py",
     "tests/access/test_access_identity_exactness.py",
     "tests/access/test_access_bans.py",
     "tests/access/test_access_oidc_transactions.py",

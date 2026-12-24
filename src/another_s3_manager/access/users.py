@@ -464,8 +464,12 @@ def reset_admin_password(new_password_hash: str, *, config: Mapping | None = Non
 
     `config` is the configuration whose password policy accepted the password.
 
+    A reset revokes the account's personal MCP tokens.
+
     Returns "updated" or "created".
     """
+    from another_s3_manager.access import tokens
+
     with write_scope(config) as session:
         admin = session.execute(select(User).where(User.username == "admin")).scalar_one_or_none()
         if admin is None:
@@ -484,6 +488,7 @@ def reset_admin_password(new_password_hash: str, *, config: Mapping | None = Non
         if admin.auth_source != "local":
             raise AccessDenied("NO_LOCAL_PASSWORD", "Use --local for an OIDC account")
         write_password(admin, new_password_hash, PASSWORD_SET_VIA_CLI)
+        tokens.revoke_active_tokens(session, admin.id)
         admin.must_change_password = False
         admin.password_set_via = PASSWORD_SET_VIA_CLI
         return "updated"

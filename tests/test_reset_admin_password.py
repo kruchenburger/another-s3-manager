@@ -182,6 +182,15 @@ def test_cli_resets_with_arg_and_yes(capsys):
     assert "NewPassword1" not in captured.out + captured.err  # never echo the password
 
 
+def test_cli_says_that_the_reset_revoked_the_tokens(capsys):
+    from another_s3_manager.reset_admin_password import main
+
+    _seed_admin("OldPassword1", provenance="env")
+
+    assert main(["NewPassword1", "--yes"]) == 0
+    assert "personal MCP tokens revoked" in capsys.readouterr().out
+
+
 def test_cli_warns_when_admin_password_env_is_set(monkeypatch, capsys):
     """The operator must learn that their env var is now inert for this user (plan D4)."""
     from another_s3_manager.reset_admin_password import main
