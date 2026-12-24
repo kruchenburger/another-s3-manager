@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from another_s3_manager import access, config
@@ -76,8 +78,6 @@ def test_secret_canaries_absent_from_config_save_get_and_export(app_client, stor
 
 @pytest.mark.parametrize("force", [True, False])
 def test_an_invalid_reload_never_publishes_defaults_or_older_settings(force):
-    import json
-
     previous = config.load_config()
     bad = {**previous, "auth": {"oidc": {"role_mapping": {"mode": "wrong"}}}}
     config.CONFIG_FILE.write_text(json.dumps(bad))
@@ -139,38 +139,44 @@ PREFERRED_USERNAME_DETAIL = (
 )
 
 
-@pytest.mark.parametrize(
-    "auth,detail",
-    [
-        ({"local_login": "private-input-canary"}, "Invalid local login policy"),
-        ({"oidc": {"role_mapping": {"mode": "private-input-canary"}}}, "Invalid mapping mode"),
-        ({"oidc": {"role_mapping": {"require_match": False}}}, "require_match must be true"),
-        (
-            {"oidc": {"role_mapping": {"rules": [{"claim": "preferred_username", "value": "boss", "admin": True}]}}},
-            PREFERRED_USERNAME_DETAIL,
-        ),
-        (
-            {
-                "oidc": {
-                    "role_mapping": {
-                        "rules": [
-                            {"claim": "groups", "value": "readers", "roles": ["Default"]},
-                            {"claim": "department", "value": "private-input-canary", "admin": True},
-                        ]
-                    }
+# A refused `auth` section and the reason the operator is told. The web can't change
+# these rules, so the reason is given by the managed file and by `asm config`.
+REFUSED_AUTH = [
+    ({"local_login": "private-input-canary"}, "Invalid local login policy"),
+    ({"oidc": {"role_mapping": {"mode": "private-input-canary"}}}, "Invalid mapping mode"),
+    ({"oidc": {"role_mapping": {"require_match": False}}}, "require_match must be true"),
+    (
+        {"oidc": {"role_mapping": {"rules": [{"claim": "preferred_username", "value": "boss", "admin": True}]}}},
+        PREFERRED_USERNAME_DETAIL,
+    ),
+    (
+        {
+            "oidc": {
+                "role_mapping": {
+                    "rules": [
+                        {"claim": "groups", "value": "readers", "roles": ["Default"]},
+                        {"claim": "department", "value": "private-input-canary", "admin": True},
+                    ]
                 }
-            },
-            "auth.oidc.role_mapping.rules[1]: claim 'department' is not allowed, "
-            "the user may be able to set it themselves. " + ALLOWED_CLAIMS_TEXT,
-        ),
-        (
-            {"oidc": {"groups_claim": "preferred_username"}},
-            "auth.oidc.groups_claim 'preferred_username' is not allowed: the user may be able to set it "
-            "themselves. Name the IdP-controlled group claim, for example groups or cognito:groups.",
-        ),
-    ],
-)
-def test_config_post_reports_specific_secret_free_auth_error(app_client, stored_settings, monkeypatch, auth, detail):
+            }
+        },
+        "auth.oidc.role_mapping.rules[1]: claim 'department' is not allowed, "
+        "the user may be able to set it themselves. " + ALLOWED_CLAIMS_TEXT,
+    ),
+    (
+        {"oidc": {"groups_claim": "preferred_username"}},
+        "auth.oidc.groups_claim 'preferred_username' is not allowed: the user may be able to set it "
+        "themselves. Name the IdP-controlled group claim, for example groups or cognito:groups.",
+    ),
+]
+OPERATOR_ONLY = {
+    "code": "CONFIG_OPERATOR_ONLY",
+    "message": "This setting is controlled by the operator. Change it with `asm config` or in the managed file.",
+}
+
+
+@pytest.mark.parametrize("auth", [auth for auth, _ in REFUSED_AUTH])
+def test_config_post_refuses_auth_change_without_secrets(app_client, stored_settings, monkeypatch, auth):
     from another_s3_manager import users
     from tests.test_web_user_lifecycle import authenticate
 
@@ -181,15 +187,25 @@ def test_config_post_reports_specific_secret_free_auth_error(app_client, stored_
     monkeypatch.setenv("OIDC_CLIENT_SECRET", "client-secret-canary")
     response = app_client.post("/api/config", json={**previous, "auth": auth}, headers=headers)
     assert response.status_code == 422
-    assert response.json() == {"detail": detail}
+    assert response.json() == {"detail": OPERATOR_ONLY}
     assert "canary" not in response.text
     assert rows() == stored
     assert config.load_config() == previous
 
 
-def test_preferred_username_rule_in_the_file_is_refused_and_nothing_older_is_used():
-    import json
+@pytest.mark.parametrize("auth,detail", REFUSED_AUTH)
+def test_managed_file_reports_specific_secret_free_auth_error(monkeypatch, auth, detail):
+    previous = config.load_config()
+    monkeypatch.setenv("OIDC_CLIENT_SECRET", "client-secret-canary")
+    config.CONFIG_FILE.write_text(json.dumps({**previous, "auth": auth}))
+    with pytest.raises(config.ConfigInvalid) as refused:
+        config.load_config(force_reload=True)
+    assert str(refused.value) == detail
+    assert "canary" not in refused.value.public_message()
+    assert config._managed is None
 
+
+def test_preferred_username_rule_in_the_file_is_refused_and_nothing_older_is_used():
     previous = config.load_config()
     bad = {
         **previous,

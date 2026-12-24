@@ -35,6 +35,7 @@ from tests.configuration.test_configuration_protection import (
     envelope,
 )
 from tests.configuration.test_configuration_publisher import failing_commit, failing_prune, failing_statement
+from tests.test_config_auth import REFUSED_AUTH
 
 DEFAULT = {"name": "Default", "type": "default"}
 TEAM = {"name": "Team", "type": "default"}
@@ -544,6 +545,18 @@ def test_validate_shows_the_change_and_writes_nothing(run, write):
 def test_validate_refuses(run, write, text, options, message):
     result = run("config", "validate", "--from", write(text), *options, code=1)
     assert message in result.err and not result.out
+
+
+@pytest.mark.parametrize("auth,detail", REFUSED_AUTH)
+@pytest.mark.parametrize("command", ["validate", "apply"])
+def test_refused_auth_names_the_reason_and_writes_nothing(run, write, command, auth, detail):
+    store(DEFAULT)
+    before = table()
+    options = ("--if-generation", 3, "--yes") if command == "apply" else ()
+    result = run("config", command, "--from", write(settings(DEFAULT, auth=auth)), *options, code=1)
+    assert result.err.strip() == f"Configuration refused: {detail.rstrip('.')}."
+    assert "canary" not in result.out + result.err
+    assert table() == before
 
 
 def test_validate_reads_a_1x_file(run, write):
